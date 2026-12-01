@@ -11,6 +11,12 @@ GUI, terminal UI, and an MCP server that lets AI agents compose, mix, and
 
 ![First Light in the dark theme with the beat ruler, mixer, and piano roll visible](assets/screenshots/desktop-workspace.png)
 
+## Hear what it makes
+
+Listen to five short original pieces made inside daw-ai, each with the prompt
+that started it, the editable project and the measurements from daw-ai's
+listening tools: **[hrubiian.github.io/daw-ai](https://hrubiian.github.io/daw-ai/)**.
+
 ## Why this exists
 
 Text-to-music models return a finished audio file you cannot edit. MIDI and
