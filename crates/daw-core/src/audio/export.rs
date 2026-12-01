@@ -942,7 +942,7 @@ mod sampler_variation_render_tests {
     #[test]
     fn seven_four_meter_tempo_map_and_pitch_bends_render_accurately() {
         let dir = std::env::temp_dir().join(format!(
-            "daw-whiplash-core-{}-{}",
+            "daw-export-core-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
