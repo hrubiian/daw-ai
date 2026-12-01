@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="en">
+    <title>daw-ai</title>
+    <subtitle>The LLM-native DAW — an experimental test bench for AI music-making</subtitle>
+    <link rel="self" type="application/atom+xml" href="https://hrubiian.github.io/daw-ai/atom.xml"/>
+    <link rel="alternate" type="text/html" href="https://hrubiian.github.io/daw-ai"/>
+    <generator uri="https://www.getzola.org/">Zola</generator>
+    
+    <id>https://hrubiian.github.io/daw-ai/atom.xml</id>
+</feed>

@@ -1,0 +1,119 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf8;
+  --fg: #1f1d1a;
+  --muted: #6b665e;
+  --accent: #0b6e6e;
+  --rule: #dcd8d0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161513;
+    --fg: #ebe8e2;
+    --muted: #a19b90;
+    --accent: #5fc4c0;
+    --rule: #34312c;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0 auto;
+  padding: 0 16px;
+  max-width: 46rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  line-height: 1.6;
+}
+
+a { color: var(--accent); }
+
+.site-header,
+.site-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 1rem 0;
+}
+
+.site-header { border-bottom: 1px solid var(--rule); }
+.site-footer { border-top: 1px solid var(--rule); margin-top: 3rem; color: var(--muted); font-size: 0.9rem; }
+.site-footer p { margin: 0; }
+
+.brand { font-weight: 700; font-size: 1.2rem; text-decoration: none; color: var(--fg); }
+.site-header nav { display: flex; flex-wrap: wrap; }
+.site-header nav a:not(:last-child) { margin-right: 1.25rem; }
+
+.tagline { font-size: 1.15rem; color: var(--muted); }
+
+img { display: block; max-width: 100%; height: auto; border: 1px solid var(--rule); border-radius: 6px; }
+
+.hero { padding: 2rem 0 0.5rem; }
+.hero h1 { margin: 0 0 0.25rem; font-size: 2.2rem; line-height: 1.2; }
+.hero img { margin-top: 1.25rem; }
+.hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0;
+  list-style: none;
+  font-weight: 600;
+}
+.hero-links li:not(:last-child) { margin-right: 1.25rem; }
+
+.topic { padding-top: 2rem; scroll-margin-top: 1rem; }
+.topic h2 { margin: 0 0 0.5rem; font-size: 1.4rem; line-height: 1.3; }
+.topic p { margin: 0 0 1rem; }
+.topic img { margin: 1rem 0; }
+code { font-size: 0.92em; overflow-wrap: anywhere; }
+
+.clip { margin: 1rem 0; }
+.clip audio { display: block; width: 100%; }
+.clip figcaption { margin-top: 0.35rem; font-size: 0.9rem; color: var(--muted); }
+
+.site-header nav a[aria-current="page"] { font-weight: 700; }
+
+.music-example {
+  margin-top: 1.5rem;
+  padding: clamp(1rem, 3vw, 1.5rem);
+  border: 1px solid var(--rule);
+  border-radius: 0.6rem;
+}
+
+.music-example h2 { margin: 0; line-height: 1.25; }
+.music-example-details {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.music-example-pair {
+  display: grid;
+  gap: 1.25rem;
+  margin-top: 1rem;
+}
+
+@media (min-width: 42rem) {
+  .music-example-pair { grid-template-columns: 1.15fr 1fr; }
+}
+
+.music-example-pair h3 { margin: 0 0 0.4rem; font-size: 1rem; }
+.music-example blockquote {
+  margin: 0;
+  padding-left: 0.85rem;
+  border-left: 2px solid var(--rule);
+}
+
+.music-example audio { display: block; width: 100%; margin: 0.25rem 0 0.5rem; }
+.music-example a[download] { font-size: 0.9rem; }
+.music-example-clip { margin: 0 0 0.85rem; }
+.music-example-clip figcaption { color: var(--muted); font-size: 0.9rem; }
+.music-example-notes { margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--rule); }
+.music-example-notes summary { cursor: pointer; }
+.music-example-notes h3 { font-size: 1rem; }
+.music-example-notes pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.85rem; }

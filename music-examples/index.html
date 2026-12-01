@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>From prompt to music - daw-ai</title>
+  <meta name="description" content="Five prompts and their results in daw-ai, with before-and-after audio for two examples.">
+  <link rel="stylesheet" href="https://hrubiian.github.io/daw-ai/style.css">
+</head>
+<body>
+  
+  <header class="site-header">
+    <a class="brand" href="https://hrubiian.github.io/daw-ai">daw-ai</a>
+    <nav>
+      
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/" aria-current="page">Music examples</a>
+      
+      
+      <a href="https://github.com/hrubiian/daw-ai">GitHub</a>
+      <a href="https://github.com/hrubiian/daw-ai/releases">Releases</a>
+      <a href="https://github.com/hrubiian/daw-ai/tree/main/docs">Docs</a>
+    </nav>
+  </header>
+  <main>
+    
+<header class="hero">
+  <h1>From prompt to music</h1>
+  <p>Five projects made with daw-ai, including expressive jazz MIDI, CLAP sound design, and minimal techno. Read the prompts and hear the renders. Harbor Glass and Glass Meridian include the original and revised versions.</p>
+<p>To re-render a download, extract it into your daw-ai checkout and install the instruments and effects listed in its production notes.</p>
+
+</header>
+
+
+
+<section class="music-example" aria-labelledby="01-jazz-midi">
+  <header>
+    <h2 id="01-jazz-midi">Blue Neon Express</h2>
+    <p class="music-example-details">D minor · 4/4 · 216 → 168 BPM</p>
+  </header>
+  <div class="music-example-pair">
+    <div>
+      <h3>Prompt</h3>
+      <blockquote>Compose a 60-second uptempo hard-bop jazz tune in D minor around 216 BPM for upright bass, brushed/ride kit, piano, and a small horn section. Give the alto sax and trumpet human phrasing—swung eighths, ghosted comping, pitch-bent brass falls, and a tight shout chorus at the end.</blockquote>
+    </div>
+    <div>
+      <h3>Final result</h3>
+      
+      <figure class="music-example-clip">
+        
+        <audio controls preload="none" aria-label="Blue Neon Express — Rendered Mix" src="https://hrubiian.github.io/daw-ai/music-examples/midnight-express.mp3"></audio>
+      </figure>
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/01-jazz-midi-project.zip" download>Download project (ZIP)</a>
+    </div>
+  </div>
+  <details class="music-example-notes">
+    <summary>Production notes</summary>
+    <p>Uptempo hard-bop jazz quartet &amp; mini horn section</p>
+    <ul>
+      <li>0.58 pattern swing + per-track micro-timing (24% on-grid, 5.7-tick RMS spread across 1,884 notes)</li><li>Pitch-bend brass scoops &amp; falls (-280 cents) plus CC11 expression swells &amp; CC64 sustain pedaling</li><li>16-bar head, alto &amp; trumpet trading solos, 12-bar shout chorus, and a ramped ritardando tag</li><li>25 recurring 4-note motivic cells verified by analyze_melody across 5 breathing phrases</li>
+    </ul>
+    <h3>Instruments and effects</h3>
+    <ul>
+      <li>AVL Black Pearl 5pc (SFZ)</li><li>Caravan Meatbass (SFZ)</li><li>VSCO2 Upright Piano (SFZ)</li><li>Weresax Alto Sax (SFZ)</li><li>Bear-Sax Bari Sax (SFZ)</li><li>VSCO2 Trumpet &amp; Trombone (SFZ)</li>
+    </ul>
+    
+  </details>
+</section>
+
+<section class="music-example" aria-labelledby="02-audio-arrangement">
+  <header>
+    <h2 id="02-audio-arrangement">Harbor Glass</h2>
+    <p class="music-example-details">E minor · 6/8 · 92 BPM (rubato)</p>
+  </header>
+  <div class="music-example-pair">
+    <div>
+      <h3>Prompt</h3>
+      <blockquote>I imported a raw solo acoustic guitar sketch (seed-acoustic-motif.wav) with natural rubato around 92 BPM in 6/8 E minor. Map the tempo to its phrasing and build a warm, understated arrangement around it—soft brushed percussion, upright bass, and sparse cello/flute counter-melodies—leaving the original audio untouched in front.</blockquote>
+    </div>
+    <div>
+      <h3>Before and after</h3>
+      
+      <figure class="music-example-clip">
+        <figcaption>Before · Imported Audio Seed</figcaption>
+        <audio controls preload="none" aria-label="Harbor Glass — Before · Imported Audio Seed" src="https://hrubiian.github.io/daw-ai/music-examples/before-seed.mp3"></audio>
+      </figure>
+      
+      <figure class="music-example-clip">
+        <figcaption>After · Full Band Arrangement</figcaption>
+        <audio controls preload="none" aria-label="Harbor Glass — After · Full Band Arrangement" src="https://hrubiian.github.io/daw-ai/music-examples/after-arranged.mp3"></audio>
+      </figure>
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/02-audio-arrangement-project.zip" download>Download project (ZIP)</a>
+    </div>
+  </div>
+  <details class="music-example-notes">
+    <summary>Production notes</summary>
+    <p>Tempo-mapped chamber band built around an imported solo guitar clip</p>
+    <ul>
+      <li>5-point ramped 6/8 tempo map (92.0 → 94.5 → 90.5 → 93.5 → 85.0 BPM) locked to the imported WAV</li><li>Staggered entry: guitar solo (bars 0–3) → contrabass (4) → percussion (8) → cello (12) → flute (16) → harp (20) → solo release</li><li>Flute counter-melody verified with zero melodic lint warnings (7 breathing phrases, 2 recurring motifs)</li><li>Full-band Lead-to-Accompaniment Ratio (LAR) on the seed guitar sits cleanly at +3.7 dB</li>
+    </ul>
+    <h3>Instruments and effects</h3>
+    <ul>
+      <li>Imported Audio Clip (seed-acoustic-motif.wav)</li><li>Caravan Meatbass (SFZ)</li><li>AVL Black Pearl 5pc (SFZ)</li><li>MuseScore Cello, Flute &amp; Harp (SF2)</li>
+    </ul>
+    
+  </details>
+</section>
+
+<section class="music-example" aria-labelledby="03-clap-electronic">
+  <header>
+    <h2 id="03-clap-electronic">Solar Drift</h2>
+    <p class="music-example-details">A minor / C major · 4/4 · 124 BPM</p>
+  </header>
+  <div class="music-example-pair">
+    <div>
+      <h3>Prompt</h3>
+      <blockquote>Create a 60-second uplifting melodic EDM / progressive house track at 124 BPM in A minor / C major. Use Surge XT CLAP patches shaped for a driving saw bass, warm LFO pad, wide supersaw drop chords, and a bright Anjunabeats-style pluck hook; add Room Reverb, Selene, a 4-bar noise riser, and crisp EDM drums.</blockquote>
+    </div>
+    <div>
+      <h3>Final result</h3>
+      
+      <figure class="music-example-clip">
+        
+        <audio controls preload="none" aria-label="Solar Drift — Rendered Mix" src="https://hrubiian.github.io/daw-ai/music-examples/solar-drift.mp3"></audio>
+      </figure>
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/03-clap-electronic-project.zip" download>Download project (ZIP)</a>
+    </div>
+  </div>
+  <details class="music-example-notes">
+    <summary>Production notes</summary>
+    <p>Uplifting melodic EDM built with Surge XT, Room Reverb &amp; Selene CLAP plugins</p>
+    <ul>
+      <li>4 Surge XT CLAP instruments loaded from patches and sculpted via shape_sound (amp attack/decay/release)</li><li>Intro arp → 4-bar snare roll &amp; white-noise sweep riser → euphoric supersaw drop → melodic breakdown</li><li>Room Reverb &amp; Selene CLAP insert effects plus synced dotted-8th ping-pong delay &amp; LFO pad sweep</li><li>Balanced EDM mix with 0 clips and +1.3 dB pluck lead LAR</li>
+    </ul>
+    <h3>Instruments and effects</h3>
+    <ul>
+      <li>Surge XT CLAP × 4 (Lord Sawtooth, MKS-70 Pad, Anthemish 1, Anjunabeats 2007)</li><li>Room Reverb &amp; Auburn Selene (CLAP FX)</li><li>EDM Kick, Clap, Buildup Snare &amp; Hats (Sampler)</li><li>4-Bar Filter Sweep Riser (Audio Clip)</li>
+    </ul>
+    
+  </details>
+</section>
+
+<section class="music-example" aria-labelledby="05-mix-rescue">
+  <header>
+    <h2 id="05-mix-rescue">Glass Meridian</h2>
+    <p class="music-example-details">A minor · 5/4 · 108 BPM</p>
+  </header>
+  <div class="music-example-pair">
+    <div>
+      <h3>Prompt</h3>
+      <blockquote>Listen to before-rough.daw.json and diagnose what&#39;s wrong with the mix and arrangement using analyze_mix and analyze_arrangement. Keep the melody and chords intact, but fix the low-end mud, bring the flute lead into the foreground, sculpt a real dynamic build across the 5/4 form, and show me the exact diff_project changelog.</blockquote>
+    </div>
+    <div>
+      <h3>Before and after</h3>
+      
+      <figure class="music-example-clip">
+        <figcaption>Before · Muddy Rough Mix</figcaption>
+        <audio controls preload="none" aria-label="Glass Meridian — Before · Muddy Rough Mix" src="https://hrubiian.github.io/daw-ai/music-examples/before-rough.mp3"></audio>
+      </figure>
+      
+      <figure class="music-example-clip">
+        <figcaption>After · Rescued Mix &amp; Arc</figcaption>
+        <audio controls preload="none" aria-label="Glass Meridian — After · Rescued Mix &amp; Arc" src="https://hrubiian.github.io/daw-ai/music-examples/after-rescued.mp3"></audio>
+      </figure>
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/05-mix-rescue-project.zip" download>Download both projects (ZIP)</a>
+    </div>
+  </div>
+  <details class="music-example-notes">
+    <summary>Production notes</summary>
+    <p>Surgical 5/4 revision guided by daw-mcp&#39;s ears &amp; diff_project</p>
+    <ul>
+      <li>Flute Lead LAR rescued from -24.5 dB (BURIAL) → +0.3 dB</li><li>Low-mid masking on Cello &amp; Harp carved by ~14–18 dB via EQ low-cuts &amp; stereo panning (-0.46 / +0.42)</li><li>Flat wall-of-sound (&#39;no intro build&#39;) reshaped into a staggered 5/4 arc verified clean by analyze_arrangement</li><li>Verified regression-free with daw-mcp Music-CI snapshot/check and full diff_project changelog</li>
+    </ul>
+    <h3>Instruments and effects</h3>
+    <ul>
+      <li>MuseScore Flute Lead (SF2) + Room Reverb (CLAP FX)</li><li>MuseScore Cello Bed &amp; Harp Arpeggio (SF2)</li><li>Caravan Meatbass (SFZ)</li><li>AVL Black Pearl 5pc 5/4 Drums (SFZ)</li>
+    </ul>
+    
+    <h3>Changes from the rough mix</h3>
+    <pre>changes from before-rough.daw.json to current project:
+  humanize: 0.06 -&gt; 0.08
+  timing: 0.03 -&gt; 0.04
+  Flute Lead: volume 0.30 -&gt; 1.36
+  Flute Lead: pan +0.00 -&gt; -0.06
+  Flute Lead: volume_automation 0 -&gt; 3 points
+  Flute Lead: reverb 0.05 -&gt; 0.28
+  Flute Lead: send_delay 0.00 -&gt; 0.22
+  Cello Bed: volume 1.35 -&gt; 0.86
+  Cello Bed: pan +0.00 -&gt; +0.42
+  Cello Bed: volume_automation 0 -&gt; 3 points
+  Cello Bed: reverb 0.10 -&gt; 0.28
+  Harp Arp: volume 1.25 -&gt; 0.98
+  Harp Arp: pan +0.00 -&gt; -0.46
+  Harp Arp: volume_automation 0 -&gt; 4 points
+  Harp Arp: reverb 0.10 -&gt; 0.26
+  Harp Arp: send_delay 0.00 -&gt; 0.18
+  Upright Bass: volume 0.96 -&gt; 0.82
+  Upright Bass: reverb 0.45 -&gt; 0.00
+  5/4 Drums: volume 0.56 -&gt; 0.64
+  5/4 Drums: pan +0.00 -&gt; +0.10
+  5/4 Drums: reverb 0.08 -&gt; 0.16
+  pattern &quot;Upright Bass (Bars 2-17)&quot;: 43 -&gt; 32 notes
+  pattern &quot;Cello Bed (Bars 8-17)&quot;: 64 -&gt; 30 notes
+  pattern &quot;5/4 Drums (Bars 8-17)&quot;: 283 -&gt; 144 notes
+  pattern &quot;Flute Lead (Bars 4-21)&quot;: 60 -&gt; 53 notes
+  clip p_bass on upright_bass: moved bar 1 -&gt; 3
+  clip p_bass on upright_bass: length Some(22) -&gt; Some(16)
+  clip p_flute on flute_lead: moved bar 1 -&gt; 5
+  clip p_flute on flute_lead: length Some(22) -&gt; Some(18)
+  clip p_cello on cello_bed: moved bar 1 -&gt; 9
+  clip p_cello on cello_bed: length Some(22) -&gt; Some(10)
+  clip p_drums on drums: moved bar 1 -&gt; 9
+  clip p_drums on drums: length Some(22) -&gt; Some(10)</pre>
+    
+  </details>
+</section>
+
+<section class="music-example" aria-labelledby="06-rave-techno">
+  <header>
+    <h2 id="06-rave-techno">Shibuya Voltage</h2>
+    <p class="music-example-details">F# minor · 4/4 · 136 → 138 BPM</p>
+  </header>
+  <div class="music-example-pair">
+    <div>
+      <h3>Prompt</h3>
+      <blockquote>Build a hypnotic 60-second minimal &amp; dub techno track at 136 -&gt; 138 BPM in F# minor. Pair a clean punchy 909 kick and tight off-beat sub-rumble with Surge XT Rubber Bass, sparse FM Pluck bleeps, echoing Old Skool Detroit minor stabs, Room Reverb, Selene, and dotted-8th ping-pong delay.</blockquote>
+    </div>
+    <div>
+      <h3>Final result</h3>
+      
+      <figure class="music-example-clip">
+        
+        <audio controls preload="none" aria-label="Shibuya Voltage — Rendered Mix" src="https://hrubiian.github.io/daw-ai/music-examples/shibuya-voltage.mp3"></audio>
+      </figure>
+      
+      <a href="https://hrubiian.github.io/daw-ai/music-examples/06-rave-techno-project.zip" download>Download project (ZIP)</a>
+    </div>
+  </div>
+  <details class="music-example-notes">
+    <summary>Production notes</summary>
+    <p>136 → 138 BPM hypnotic minimal &amp; dub techno with Surge XT FM plucks</p>
+    <ul>
+      <li>Minimalist groove built on 909 kick + tight off-beat sub-rumble, 16th hats, and ramped 136 → 138 BPM shift</li><li>3 Surge XT CLAP synths sculpted via shape_sound: Rubber Bass (sine LFO sweep), FM Pluck, and Detroit Minor Stabs</li><li>Room Reverb, Selene CLAP FX, and synced dotted-8th ping-pong delay creating wide warehouse space</li><li>Balanced minimal mix (RMS -19.8 dBFS, 0 clips, LAR +1.4 dB)</li>
+    </ul>
+    <h3>Instruments and effects</h3>
+    <ul>
+      <li>Surge XT CLAP × 3 (Rubber Bass, FM Pluck, Old Skool Detroit Minor Stab)</li><li>Room Reverb &amp; Auburn Selene (CLAP FX)</li><li>Minimal 909 Kick, Sub Rumble, Clap, Snare &amp; Metallic Ride (Sampler)</li><li>4-Bar Filtered Sweep Riser (Audio Clip)</li>
+    </ul>
+    
+  </details>
+</section>
+
+
+  </main>
+  <footer class="site-footer">
+    <p>Licensed under MIT OR Apache-2.0.
+      Contact: <a href="mailto:nazariihrubiian@gmail.com">nazariihrubiian@gmail.com</a>.
+      <a href="https://github.com/hrubiian/daw-ai">Repository</a>.</p>
+  </footer>
+</body>
+</html>

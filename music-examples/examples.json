@@ -1,0 +1,160 @@
+{
+  "examples": [
+    {
+      "id": "01-jazz-midi",
+      "title": "Blue Neon Express",
+      "subtitle": "Uptempo hard-bop jazz quartet & mini horn section",
+      "prompt": "Compose a 60-second uptempo hard-bop jazz tune in D minor around 216 BPM for upright bass, brushed/ride kit, piano, and a small horn section. Give the alto sax and trumpet human phrasing—swung eighths, ghosted comping, pitch-bent brass falls, and a tight shout chorus at the end.",
+      "time_signature": "4/4",
+      "key": "D minor",
+      "highlights": [
+        "0.58 pattern swing + per-track micro-timing (24% on-grid, 5.7-tick RMS spread across 1,884 notes)",
+        "Pitch-bend brass scoops & falls (-280 cents) plus CC11 expression swells & CC64 sustain pedaling",
+        "16-bar head, alto & trumpet trading solos, 12-bar shout chorus, and a ramped ritardando tag",
+        "25 recurring 4-note motivic cells verified by analyze_melody across 5 breathing phrases"
+      ],
+      "instruments": [
+        "AVL Black Pearl 5pc (SFZ)",
+        "Caravan Meatbass (SFZ)",
+        "VSCO2 Upright Piano (SFZ)",
+        "Weresax Alto Sax (SFZ)",
+        "Bear-Sax Bari Sax (SFZ)",
+        "VSCO2 Trumpet & Trombone (SFZ)"
+      ],
+      "tempo": "216 → 168 BPM",
+      "audio": [
+        {
+          "label": "Rendered Mix",
+          "src": "midnight-express.mp3"
+        }
+      ],
+      "download": "01-jazz-midi-project.zip",
+      "project_count": 1
+    },
+    {
+      "id": "02-audio-arrangement",
+      "title": "Harbor Glass",
+      "subtitle": "Tempo-mapped chamber band built around an imported solo guitar clip",
+      "prompt": "I imported a raw solo acoustic guitar sketch (seed-acoustic-motif.wav) with natural rubato around 92 BPM in 6/8 E minor. Map the tempo to its phrasing and build a warm, understated arrangement around it—soft brushed percussion, upright bass, and sparse cello/flute counter-melodies—leaving the original audio untouched in front.",
+      "time_signature": "6/8",
+      "key": "E minor",
+      "highlights": [
+        "5-point ramped 6/8 tempo map (92.0 → 94.5 → 90.5 → 93.5 → 85.0 BPM) locked to the imported WAV",
+        "Staggered entry: guitar solo (bars 0–3) → contrabass (4) → percussion (8) → cello (12) → flute (16) → harp (20) → solo release",
+        "Flute counter-melody verified with zero melodic lint warnings (7 breathing phrases, 2 recurring motifs)",
+        "Full-band Lead-to-Accompaniment Ratio (LAR) on the seed guitar sits cleanly at +3.7 dB"
+      ],
+      "instruments": [
+        "Imported Audio Clip (seed-acoustic-motif.wav)",
+        "Caravan Meatbass (SFZ)",
+        "AVL Black Pearl 5pc (SFZ)",
+        "MuseScore Cello, Flute & Harp (SF2)"
+      ],
+      "tempo": "92 BPM (rubato)",
+      "audio": [
+        {
+          "label": "Before · Imported Audio Seed",
+          "src": "before-seed.mp3"
+        },
+        {
+          "label": "After · Full Band Arrangement",
+          "src": "after-arranged.mp3"
+        }
+      ],
+      "download": "02-audio-arrangement-project.zip",
+      "project_count": 1
+    },
+    {
+      "id": "03-clap-electronic",
+      "title": "Solar Drift",
+      "subtitle": "Uplifting melodic EDM built with Surge XT, Room Reverb & Selene CLAP plugins",
+      "prompt": "Create a 60-second uplifting melodic EDM / progressive house track at 124 BPM in A minor / C major. Use Surge XT CLAP patches shaped for a driving saw bass, warm LFO pad, wide supersaw drop chords, and a bright Anjunabeats-style pluck hook; add Room Reverb, Selene, a 4-bar noise riser, and crisp EDM drums.",
+      "time_signature": "4/4",
+      "key": "A minor / C major",
+      "highlights": [
+        "4 Surge XT CLAP instruments loaded from patches and sculpted via shape_sound (amp attack/decay/release)",
+        "Intro arp → 4-bar snare roll & white-noise sweep riser → euphoric supersaw drop → melodic breakdown",
+        "Room Reverb & Selene CLAP insert effects plus synced dotted-8th ping-pong delay & LFO pad sweep",
+        "Balanced EDM mix with 0 clips and +1.3 dB pluck lead LAR"
+      ],
+      "instruments": [
+        "Surge XT CLAP × 4 (Lord Sawtooth, MKS-70 Pad, Anthemish 1, Anjunabeats 2007)",
+        "Room Reverb & Auburn Selene (CLAP FX)",
+        "EDM Kick, Clap, Buildup Snare & Hats (Sampler)",
+        "4-Bar Filter Sweep Riser (Audio Clip)"
+      ],
+      "tempo": "124 BPM",
+      "audio": [
+        {
+          "label": "Rendered Mix",
+          "src": "solar-drift.mp3"
+        }
+      ],
+      "download": "03-clap-electronic-project.zip",
+      "project_count": 1
+    },
+    {
+      "id": "05-mix-rescue",
+      "title": "Glass Meridian",
+      "subtitle": "Surgical 5/4 revision guided by daw-mcp's ears & diff_project",
+      "prompt": "Listen to before-rough.daw.json and diagnose what's wrong with the mix and arrangement using analyze_mix and analyze_arrangement. Keep the melody and chords intact, but fix the low-end mud, bring the flute lead into the foreground, sculpt a real dynamic build across the 5/4 form, and show me the exact diff_project changelog.",
+      "time_signature": "5/4",
+      "key": "A minor",
+      "highlights": [
+        "Flute Lead LAR rescued from -24.5 dB (BURIAL) → +0.3 dB",
+        "Low-mid masking on Cello & Harp carved by ~14–18 dB via EQ low-cuts & stereo panning (-0.46 / +0.42)",
+        "Flat wall-of-sound ('no intro build') reshaped into a staggered 5/4 arc verified clean by analyze_arrangement",
+        "Verified regression-free with daw-mcp Music-CI snapshot/check and full diff_project changelog"
+      ],
+      "instruments": [
+        "MuseScore Flute Lead (SF2) + Room Reverb (CLAP FX)",
+        "MuseScore Cello Bed & Harp Arpeggio (SF2)",
+        "Caravan Meatbass (SFZ)",
+        "AVL Black Pearl 5pc 5/4 Drums (SFZ)"
+      ],
+      "tempo": "108 BPM",
+      "audio": [
+        {
+          "label": "Before · Muddy Rough Mix",
+          "src": "before-rough.mp3"
+        },
+        {
+          "label": "After · Rescued Mix & Arc",
+          "src": "after-rescued.mp3"
+        }
+      ],
+      "download": "05-mix-rescue-project.zip",
+      "project_count": 2,
+      "diff": "changes from before-rough.daw.json to current project:\n  humanize: 0.06 -> 0.08\n  timing: 0.03 -> 0.04\n  Flute Lead: volume 0.30 -> 1.36\n  Flute Lead: pan +0.00 -> -0.06\n  Flute Lead: volume_automation 0 -> 3 points\n  Flute Lead: reverb 0.05 -> 0.28\n  Flute Lead: send_delay 0.00 -> 0.22\n  Cello Bed: volume 1.35 -> 0.86\n  Cello Bed: pan +0.00 -> +0.42\n  Cello Bed: volume_automation 0 -> 3 points\n  Cello Bed: reverb 0.10 -> 0.28\n  Harp Arp: volume 1.25 -> 0.98\n  Harp Arp: pan +0.00 -> -0.46\n  Harp Arp: volume_automation 0 -> 4 points\n  Harp Arp: reverb 0.10 -> 0.26\n  Harp Arp: send_delay 0.00 -> 0.18\n  Upright Bass: volume 0.96 -> 0.82\n  Upright Bass: reverb 0.45 -> 0.00\n  5/4 Drums: volume 0.56 -> 0.64\n  5/4 Drums: pan +0.00 -> +0.10\n  5/4 Drums: reverb 0.08 -> 0.16\n  pattern \"Upright Bass (Bars 2-17)\": 43 -> 32 notes\n  pattern \"Cello Bed (Bars 8-17)\": 64 -> 30 notes\n  pattern \"5/4 Drums (Bars 8-17)\": 283 -> 144 notes\n  pattern \"Flute Lead (Bars 4-21)\": 60 -> 53 notes\n  clip p_bass on upright_bass: moved bar 1 -> 3\n  clip p_bass on upright_bass: length Some(22) -> Some(16)\n  clip p_flute on flute_lead: moved bar 1 -> 5\n  clip p_flute on flute_lead: length Some(22) -> Some(18)\n  clip p_cello on cello_bed: moved bar 1 -> 9\n  clip p_cello on cello_bed: length Some(22) -> Some(10)\n  clip p_drums on drums: moved bar 1 -> 9\n  clip p_drums on drums: length Some(22) -> Some(10)"
+    },
+    {
+      "id": "06-rave-techno",
+      "title": "Shibuya Voltage",
+      "subtitle": "136 → 138 BPM hypnotic minimal & dub techno with Surge XT FM plucks",
+      "prompt": "Build a hypnotic 60-second minimal & dub techno track at 136 -> 138 BPM in F# minor. Pair a clean punchy 909 kick and tight off-beat sub-rumble with Surge XT Rubber Bass, sparse FM Pluck bleeps, echoing Old Skool Detroit minor stabs, Room Reverb, Selene, and dotted-8th ping-pong delay.",
+      "time_signature": "4/4",
+      "key": "F# minor",
+      "highlights": [
+        "Minimalist groove built on 909 kick + tight off-beat sub-rumble, 16th hats, and ramped 136 → 138 BPM shift",
+        "3 Surge XT CLAP synths sculpted via shape_sound: Rubber Bass (sine LFO sweep), FM Pluck, and Detroit Minor Stabs",
+        "Room Reverb, Selene CLAP FX, and synced dotted-8th ping-pong delay creating wide warehouse space",
+        "Balanced minimal mix (RMS -19.8 dBFS, 0 clips, LAR +1.4 dB)"
+      ],
+      "instruments": [
+        "Surge XT CLAP × 3 (Rubber Bass, FM Pluck, Old Skool Detroit Minor Stab)",
+        "Room Reverb & Auburn Selene (CLAP FX)",
+        "Minimal 909 Kick, Sub Rumble, Clap, Snare & Metallic Ride (Sampler)",
+        "4-Bar Filtered Sweep Riser (Audio Clip)"
+      ],
+      "tempo": "136 → 138 BPM",
+      "audio": [
+        {
+          "label": "Rendered Mix",
+          "src": "shibuya-voltage.mp3"
+        }
+      ],
+      "download": "06-rave-techno-project.zip",
+      "project_count": 1
+    }
+  ]
+}
