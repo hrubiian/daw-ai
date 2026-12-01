@@ -114,6 +114,28 @@ problems; it cannot verify feeling or musical quality. Record only the user's
 own ratings. Ask for focused feedback on groove, phrasing or timbre, then make
 one coherent revision.
 
+### Blending sustained leads (violin, sax, trumpet)
+
+Sustained bowed, woodwind, and brass instruments concentrate continuous energy
+in the 1.5–6 kHz ear-sensitivity region, so they read much louder and harsher
+than decaying rhythm instruments (drums, bass, piano, harp) at the same peak
+or RMS level:
+
+- **Aim for the `+0.5` to `+4.5 dB` LAR sweet spot** in `analyze_mix`:
+  higher ratios (`> +4.5 dB`) feel pasted on top of the rhythm section rather
+  than playing inside the same room.
+- **Prefer `p` / `mp` velocity layers and warm filtering**: avoid close-miked
+  `f` glare or upper-mid EQ boosts; roll off gently (`cutoff` `0.65–0.82`) and
+  dip `2–3 kHz` (`-1.5` to `-3.0 dB`) so the bow, reed, or brass edge melts
+  into the piano and bass bed.
+- **Share the room**: give sustained leads slightly more send reverb than the
+  rhythm pulse so they sit back into a natural acoustic stage.
+- **Smooth peaks with gentle per-track compression**: use `set_effects` (e.g.
+  `comp_threshold: -26..-18`, `comp_ratio: 2.5..4.0`, `comp_attack_ms: 8..15`,
+  `comp_release_ms: 120..180`) on dynamic solo leads so resonant high notes and
+  bow/breath surges are tucked down smoothly without forcing the whole fader
+  down.
+
 Current limits include persisted sustain/expression curves, tempo maps, plugin
 transport/latency support and hardware MIDI timing qualification. These should
 be addressed through specific musical use cases and playback tests. A framework

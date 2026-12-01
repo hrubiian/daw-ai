@@ -4,7 +4,8 @@
 //! here is testable without MCP plumbing.
 
 use crate::store::{summary, ProjectStore};
-use daw_core::project::{Note, Pattern, Project, TrackType};
+use daw_core::project::{format::resolve_asset_path, Note, Pattern, Project, TrackType};
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub struct DawTools {
@@ -652,8 +653,38 @@ impl DawTools {
 
     // ── Audio clips ──────────────────────────────────────────────────────────
 
+    pub fn reamp_nam(
+        &self,
+        input: String,
+        output: String,
+        capture: Option<String>,
+        cabinet_ir: Option<String>,
+    ) -> Result<String, String> {
+
+        let (project, base) = if self.store.live_socket.is_some() {
+            let session = self.store.inspect_live()?;
+            (session.project, session.project_directory.unwrap_or_default())
+        } else {
+            let base = self.store.path.parent().unwrap_or_else(|| Path::new("."));
+            (self.store.load()?, base.to_path_buf())
+        };
+        let capture = capture.or(project.nam_capture)
+            .ok_or("load a NAM capture in the project or supply capture_path")?;
+        let resolve = |path: &str| resolve_asset_path(path, &base, Path::new("."));
+        let ir = cabinet_ir.map(|path| {
+            if path.starts_with("builtin:") { path }
+            else { resolve(&path).to_string_lossy().into_owned() }
+        });
+        let output = base.join(output);
+        let frames = daw_io::nam::reamp_wav(&resolve(&input), &output, &resolve(&capture), ir.as_deref())
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(format!("Reamped {frames} frames to {}", output.display()))
+    }
+
     pub fn add_audio_clip(&self, track_id: String, path: String, start_sec: f64) -> Result<String, String> {
-        let src_len = daw_core::audio::wav_duration_sec(std::path::Path::new(&path))
+        let base = self.store.path.parent().unwrap_or_else(|| Path::new("."));
+        let resolved = resolve_asset_path(&path, base, Path::new("."));
+        let src_len = daw_core::audio::sample_duration_sec(&resolved)
             .map_err(|e| format!("cannot read {path}: {e}"))?;
         let idx = self.store.mutate(|p| {
             if !p.tracks.iter().any(|t| t.id == track_id) {
@@ -958,7 +989,7 @@ impl DawTools {
         start_bar: Option<u32>,
         end_bar: Option<u32>,
         tracks: Option<Vec<String>>,
-    ) -> Result<(std::path::PathBuf, Project), String> {
+    ) -> Result<(std::path::PathBuf, Project, std::sync::Arc<(Vec<f32>, u32)>), String> {
         let mut p = self.store.load()?;
         if let Some(keep) = &tracks {
             for id in keep {
@@ -997,12 +1028,13 @@ impl DawTools {
         let out = dir.join(format!("{stem}-{s}-{e_label}-{}.wav", daw_io::session::operation_id()));
         let p = self.runtime_project(&p)?;
         let range = if start_bar.is_some() || end_bar.is_some() { Some((s, end_bar.unwrap_or_else(|| p.song_bars()))) } else { None };
-        let (samples, sr) = daw_core::audio::export::render_range_samples(&p, &self.sf2_path, false, range, &Default::default()).map_err(|e| e.to_string())?;
+        let rendered = crate::render_cache::render_cached(&p, &self.sf2_path, range).map_err(|e| e.to_string())?;
+        let (samples, sr) = (&rendered.0, rendered.1);
         let spec = hound::WavSpec { channels: 2, sample_rate: sr, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let mut writer = hound::WavWriter::create(&out, spec).map_err(|e| e.to_string())?;
-        for sample in samples { writer.write_sample(sample).map_err(|e| e.to_string())?; }
+        for &sample in samples { writer.write_sample(sample).map_err(|e| e.to_string())?; }
         writer.finalize().map_err(|e| e.to_string())?;
-        Ok((out, p))
+        Ok((out, p, rendered))
     }
 
     pub fn render(
@@ -1011,7 +1043,7 @@ impl DawTools {
         end_bar: Option<u32>,
         tracks: Option<Vec<String>>,
     ) -> Result<String, String> {
-        let (path, _p) = self.render_range(start_bar, end_bar, tracks)?;
+        let (path, _p, _rendered) = self.render_range(start_bar, end_bar, tracks)?;
         let dur = daw_core::audio::wav_duration_sec(&path).unwrap_or(0.0);
         Ok(format!("rendered {} ({dur:.2}s) — play it to audition", path.display()))
     }
@@ -1022,13 +1054,18 @@ impl DawTools {
         end_bar: Option<u32>,
         tracks: Option<Vec<String>>,
     ) -> Result<String, String> {
-        let (path, p) = self.render_range(start_bar, end_bar, tracks)?;
-        let rep = crate::analysis::analyze_wav_file_with_timing(
-            &path,
+        let (path, p, rendered) = self.render_range(start_bar, end_bar, tracks)?;
+        let (samples, sr) = (&rendered.0, rendered.1);
+        let l: Vec<f32> = samples.iter().step_by(2).copied().collect();
+        let r: Vec<f32> = samples.iter().skip(1).step_by(2).copied().collect();
+        let rep = crate::analysis::analyze_with_timing(
+            &l,
+            &r,
+            sr,
             p.project.bpm,
             p.project.time_signature,
             &p.tempo_changes,
-        )?;
+        );
         Ok(format!("render: {}\n{}", path.display(), rep.to_text()))
     }
 

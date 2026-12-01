@@ -37,6 +37,9 @@ pub struct GuitarConfig {
     /// Cached external tone, retained while the built-in rack is selected.
     pub ampforge: Option<daw_core::project::ClapSlot>,
     pub ampforge_enabled: bool,
+    /// The selected native capture, if the guitar rack is using NAM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nam_path: Option<PathBuf>,
     /// Requested device buffer in frames (smaller = lower latency).
     pub buffer_frames: u32,
     /// Play through the input device's own outputs (the interface the
@@ -64,7 +67,7 @@ impl GuitarConfig {
 
 impl Default for GuitarConfig {
     fn default() -> Self {
-        GuitarConfig { input: None, amp: Default::default(), ampforge: None, ampforge_enabled: false, buffer_frames: 128, output_same_as_input: true, ir_path: None, cabinet: Default::default() }
+        GuitarConfig { input: None, amp: Default::default(), ampforge: None, ampforge_enabled: false, nam_path: None, buffer_frames: 128, output_same_as_input: true, ir_path: None, cabinet: Default::default() }
     }
 }
 
@@ -83,6 +86,10 @@ impl Default for UserConfig {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("APPDATA") {
+        return PathBuf::from(base).join("daw-ai/config.json");
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))

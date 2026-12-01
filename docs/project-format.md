@@ -14,6 +14,7 @@ serde-defaulted: files from older versions always load.
   "project": { "name": "Demo", "bpm": 126.0, "time_signature": [4, 4],
                "key": "B", "scale": "minor", "swing": 0.12,
                "metronome": false, "humanize": 0.0 },
+  "nam_capture": "models/amp.nam", // optional default for offline reamping
 
   "tracks": [{
     "id": "t1", "name": "Drums", "type": "drum",   // drum | melodic | audio  ← key is "type" (not "track_type")

@@ -460,9 +460,21 @@ struct LoopRegionArgs {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct AddAudioClipArgs {
     track_id: String,
-    /// Path to a WAV file.
+    /// Path to a WAV or MP3 file.
     path: String,
     start_sec: f64,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReampNamArgs {
+    /// Dry mono WAV, relative to the project or absolute.
+    input_path: String,
+    /// New WAV path, relative to the project or absolute. Must not exist.
+    output_path: String,
+    /// Optional .nam override. Defaults to the project's saved capture.
+    capture_path: Option<String>,
+    /// Optional cabinet WAV path or built-in IR ID. Omit for full-rig captures.
+    cabinet_ir: Option<String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -864,9 +876,15 @@ impl DawServer {
         reply(self.tools.set_loop_region(a.start_bar, a.end_bar, a.enabled, a.punch_in, a.punch_out))
     }
 
-    #[tool(description = "Add a WAV file as an audio clip on a track at start_sec.")]
+    #[tool(description = "Add a WAV or MP3 file as an audio clip on a track at start_sec.")]
     fn add_audio_clip(&self, Parameters(a): Parameters<AddAudioClipArgs>) -> Result<CallToolResult, McpError> {
         reply(self.tools.add_audio_clip(a.track_id, a.path, a.start_sec))
+    }
+
+    #[tool(description = "Print a dry mono WAV through Neural Amp Modeler into a new WAV with the same sample rate and duration. Defaults to the project's capture and accepts an optional cabinet IR. Requires a daw-mcp build with the nam feature.")]
+    async fn reamp_nam(&self, Parameters(a): Parameters<ReampNamArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || tools.reamp_nam(a.input_path, a.output_path, a.capture_path, a.cabinet_ir)).await
     }
 
     #[tool(description = "Move/crop/gain/remove an audio clip by index (see project_summary).")]

@@ -255,6 +255,51 @@ mod tests {
     }
 
     #[test]
+    fn imported_mp3_has_a_waveform_and_renders_at_the_clip_position() {
+        use crate::{
+            audio::{load_sample_stereo, render_project_samples, sample_duration_sec, sample_waveform},
+            project::{Project, TrackType},
+        };
+
+        check_encoder().expect("MP3 integration tests require FFmpeg with libmp3lame");
+        let directory = test_directory();
+        let path = directory.0.join("sample.MP3");
+        let source_rate = 48_000;
+        let samples: Vec<f32> = (0..source_rate / 4)
+            .flat_map(|frame| {
+                let phase = (frame as f32 / source_rate as f32) * 440. * std::f32::consts::TAU;
+                [phase.sin() * 0.2, phase.cos() * 0.3]
+            })
+            .collect();
+        write_mp3(&path, &samples, source_rate, &RenderControl::default()).unwrap();
+
+        let (peaks, duration) = sample_waveform(&path, 32).unwrap();
+        assert_eq!(duration, 0.25);
+        assert_eq!(sample_duration_sec(&path).unwrap(), duration);
+        assert_eq!(peaks.len(), 32);
+        assert!(peaks.iter().all(|peak| *peak > 0.1));
+        let (left, right) = load_sample_stereo(&path, 44_100).unwrap();
+        assert_eq!(left.len(), 11_025);
+        assert_eq!(left.len(), right.len());
+        assert_ne!(left, right);
+
+        let mut project = Project::default_project();
+        project.tracks.clear();
+        project.patterns.clear();
+        project.arrangement.clear();
+        let track = project.add_track(TrackType::Audio);
+        project.add_audio_clip(&track, path.to_str().unwrap(), 0.5, duration);
+        let (render, rate) = render_project_samples(&project, Path::new("/missing.sf2"), false).unwrap();
+        let onset = rate as usize;
+        assert!(render[..onset].iter().all(|sample| sample.abs() < 1e-6));
+        assert!(render[onset..onset + 512].iter().any(|sample| sample.abs() > 0.05));
+
+        let broken = directory.0.join("broken.mp3");
+        fs::write(&broken, b"not an audio file").unwrap();
+        assert!(sample_waveform(&broken, 32).is_err());
+    }
+
+    #[test]
     fn cancellation_invalid_audio_and_missing_encoder_preserve_destination() {
         let directory = test_directory();
         let output = directory.0.join("keep.mp3");

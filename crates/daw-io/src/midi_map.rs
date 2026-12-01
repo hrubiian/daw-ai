@@ -158,8 +158,13 @@ impl MidiMap {
     }
 
     fn config_path() -> std::path::PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        std::path::PathBuf::from(home).join(".config/daw-ai/midi_map.json")
+        #[cfg(windows)]
+        return crate::config::config_path().with_file_name("midi_map.json");
+        #[cfg(not(windows))]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            std::path::PathBuf::from(home).join(".config/daw-ai/midi_map.json")
+        }
     }
 
     /// Returns the knob parameter mapped to `cc`, if any.

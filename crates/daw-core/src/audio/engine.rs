@@ -88,11 +88,20 @@ pub fn load_wav_stereo(path: &Path, target_sr: u32) -> Result<(Vec<f32>, Vec<f32
         left.clone()
     };
 
-    if source_sr == target_sr || target_sr == 0 {
-        return Ok((left, right));
-    }
+    Ok(resample_stereo(left, right, source_sr, target_sr))
+}
 
+pub(super) fn resample_stereo(
+    left: Vec<f32>,
+    right: Vec<f32>,
+    source_sr: u32,
+    target_sr: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    if source_sr == target_sr || target_sr == 0 {
+        return (left, right);
+    }
     let ratio = source_sr as f64 / target_sr as f64;
+    let frames = left.len();
     let out_frames = ((frames as f64 / ratio).ceil() as usize).max(1);
     let resample = |src: &[f32]| -> Vec<f32> {
         (0..out_frames).map(|i| {
@@ -105,7 +114,7 @@ pub fn load_wav_stereo(path: &Path, target_sr: u32) -> Result<(Vec<f32>, Vec<f32
         }).collect()
     };
 
-    Ok((resample(&left), resample(&right)))
+    (resample(&left), resample(&right))
 }
 
 /// Convert seconds to a sample index at `sr` (rounded).
@@ -124,29 +133,28 @@ pub fn wav_duration_sec(path: &Path) -> Result<f64> {
 /// Compute `buckets` waveform peaks (max-abs magnitude, mono mix, 0.0..=1.0),
 /// evenly spaced across the whole file. No resampling — this is for display.
 pub fn wav_peaks(path: &Path, buckets: usize) -> Result<Vec<f32>> {
-    let buckets = buckets.max(1);
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     let ch = spec.channels.max(1) as usize;
 
     let raw = read_samples_f32(&mut reader);
 
-    let frames = raw.len() / ch;
-    if frames == 0 { return Ok(vec![0.0; buckets]); }
+    Ok(peak_buckets(raw.len() / ch, buckets, |frame| {
+        raw[frame * ch..(frame + 1) * ch].iter().sum::<f32>() / ch as f32
+    }))
+}
 
+pub(super) fn peak_buckets(frames: usize, buckets: usize, mono: impl Fn(usize) -> f32) -> Vec<f32> {
+    let buckets = buckets.max(1);
     let mut out = vec![0.0f32; buckets];
-    for b in 0..buckets {
+    for (b, peak) in out.iter_mut().enumerate() {
         let lo = b * frames / buckets;
         let hi = ((b + 1) * frames / buckets).max(lo + 1).min(frames);
-        let mut peak = 0.0f32;
         for f in lo..hi {
-            let mut acc = 0.0f32;
-            for c in 0..ch { acc += raw[f * ch + c]; }
-            peak = peak.max((acc / ch as f32).abs());
+            *peak = peak.max(mono(f).abs());
         }
-        out[b] = peak;
     }
-    Ok(out)
+    out
 }
 
 // ── Audio engine ──────────────────────────────────────────────────────────────
@@ -208,23 +216,64 @@ impl AudioEngine {
     pub fn new(
         sf2_path: &Path,
         vis_buf: Option<Arc<Mutex<crate::dsp::output::OutputHistory>>>,
+        track_vis: Option<(Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
         master_meter: Arc<StripMeter>,
         return_meters: [Arc<StripMeter>; 2],
         clap_garbage: crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
         clock: Arc<super::scheduling::AudioClock>,
     ) -> Result<Self> {
+        Self::new_with_buffer(
+            sf2_path, vis_buf, track_vis, master_meter, return_meters,
+            clap_garbage, clock, None,
+        )
+    }
+
+    pub fn new_with_buffer(
+        sf2_path: &Path,
+        vis_buf: Option<Arc<Mutex<crate::dsp::output::OutputHistory>>>,
+        track_vis: Option<(Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
+        master_meter: Arc<StripMeter>,
+        return_meters: [Arc<StripMeter>; 2],
+        clap_garbage: crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
+        clock: Arc<super::scheduling::AudioClock>,
+        buffer_frames: Option<u32>,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let (device, config) = find_output_device(&host)?;
-        let sample_rate = config.sample_rate().0;
-        clock.sample_rate.store(sample_rate, std::sync::atomic::Ordering::Release);
+        let sound_font = Arc::new(load_soundfont(sf2_path)?);
+        let config: cpal::StreamConfig = config.into();
+        super::monitor::open_with_audio_buffer("playback", buffer_frames, |size| {
+            let mut stream_config = config.clone();
+            stream_config.buffer_size = size;
+            Self::start_stream(
+                &device, &stream_config, &sound_font, vis_buf.clone(), track_vis.clone(),
+                master_meter.clone(), return_meters.clone(), clap_garbage.clone(), clock.clone(),
+            )
+        })
+    }
+
+    fn start_stream(
+        device: &cpal::Device,
+        stream_config: &cpal::StreamConfig,
+        sound_font: &Arc<SoundFont>,
+        vis_buf: Option<Arc<Mutex<crate::dsp::output::OutputHistory>>>,
+        track_vis: Option<(Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
+        master_meter: Arc<StripMeter>,
+        return_meters: [Arc<StripMeter>; 2],
+        clap_garbage: crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
+        clock: Arc<super::scheduling::AudioClock>,
+    ) -> Result<Self> {
+        let sample_rate = stream_config.sample_rate.0;
 
         // ── Utility synth (metronome/previews) on the main soundfont ─────
-        let sound_font = Arc::new(load_soundfont(sf2_path)?);
         let settings   = SynthesizerSettings::new(sample_rate as i32);
-        let utility    = Synthesizer::new(&sound_font, &settings)?;
+        let utility    = Synthesizer::new(sound_font, &settings)?;
 
         // ── The mixer: all strips render through it ───────────────────────
         let mut mixer = Mixer::new(sample_rate, Some(utility), master_meter, return_meters);
+        if let Some((target, buf)) = track_vis {
+            mixer.set_vis_tap(target, buf);
+        }
 
         // ── Ring buffer ───────────────────────────────────────────────────
         let rb = HeapRb::<AudioEvent>::new(4096);
@@ -234,12 +283,6 @@ impl AudioEngine {
         let (mut retire_tx, mut retire_rx) = HeapRb::<AudioEvent>::new(4096).split();
         let retirement_lifetime = Arc::new(());
         let lifetime = Arc::downgrade(&retirement_lifetime);
-        std::thread::spawn(move || {
-            while lifetime.strong_count() > 0 || !retire_rx.is_empty() {
-                while let Some(retired) = retire_rx.try_pop() { drop(retired); }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
 
         // ── Render buffers ────────────────────────────────────────────────
         let max_frames = 8192usize;
@@ -247,14 +290,14 @@ impl AudioEngine {
         let mut right_buf = vec![0f32; max_frames];
 
         // ── Output stream ─────────────────────────────────────────────────
-        let stream_config: cpal::StreamConfig = config.into();
         let channels = stream_config.channels as usize;
         let vis_write = vis_buf;
+        let callback_clock = Arc::clone(&clock);
 
         let mut scheduled = super::scheduling::EventQueue::new(4096);
         let mut device_frame = 0u64;
         let output_stream = device.build_output_stream(
-            &stream_config,
+            stream_config,
             move |data: &mut [f32], _| {
                 let started = std::time::Instant::now();
                 for _ in 0..1024 {
@@ -271,8 +314,8 @@ impl AudioEngine {
                 }
 
                 let total = data.len() / channels;
-                clock.quantum.store(total as u32, std::sync::atomic::Ordering::Relaxed);
-                let generation = clock.generation.load(std::sync::atomic::Ordering::Acquire);
+                callback_clock.quantum.store(total as u32, std::sync::atomic::Ordering::Relaxed);
+                let generation = callback_clock.generation.load(std::sync::atomic::Ordering::Acquire);
                 // Render oversized device buffers in `max_frames` chunks so the
                 // mixer stays in step with the device clock (no silent tail).
                 let mut done = 0;
@@ -293,7 +336,7 @@ impl AudioEngine {
                     done += frames;
                 }
                 device_frame += total as u64;
-                clock.frame.store(device_frame, std::sync::atomic::Ordering::Release);
+                callback_clock.frame.store(device_frame, std::sync::atomic::Ordering::Release);
 
                 let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 CALLBACK_MAX_NS.fetch_max(elapsed, std::sync::atomic::Ordering::Relaxed);
@@ -308,6 +351,13 @@ impl AudioEngine {
             None,
         )?;
         output_stream.play()?;
+        std::thread::spawn(move || {
+            while lifetime.strong_count() > 0 || !retire_rx.is_empty() {
+                while let Some(retired) = retire_rx.try_pop() { drop(retired); }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        clock.sample_rate.store(sample_rate, std::sync::atomic::Ordering::Release);
 
         Ok(AudioEngine {
             _output_stream: output_stream,
@@ -418,7 +468,7 @@ mod tests {
         let sf2 = Path::new("../../assets/GeneralUser.sf2");
         let master = Arc::new(StripMeter::new());
         let mut engine = AudioEngine::new(
-            sf2, None, Arc::clone(&master),
+            sf2, None, None, Arc::clone(&master),
             [Arc::new(StripMeter::new()), Arc::new(StripMeter::new())],
             crossbeam_channel::unbounded().0,
             Arc::new(super::super::scheduling::AudioClock::default()),

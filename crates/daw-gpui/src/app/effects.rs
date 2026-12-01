@@ -67,6 +67,7 @@ impl DawView {
                     }))
                 }),
         )
+        .child(self.no_fx_button("fx-no-fx", cx))
     }
     fn spatial_presets(&self, reverb: bool, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme();
@@ -214,16 +215,8 @@ impl DawView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(26.))
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .w(px(104.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_color(rgb(theme.text_dim))
-                            .child(p.label()),
-                    )
+                    .child(self.return_knob(ri, p, self.accent(), 26.0, cx))
                     .child(
                         theme.cell_btn(format!("rt-{ri}-{}", p.label()), "−", false, theme.panel_alt).on_click(
                             cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
@@ -246,7 +239,7 @@ impl DawView {
                     )
                     .child(
                         div()
-                            .w(px(64.))
+                            .w(px(58.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(rgb(theme.text))
@@ -362,16 +355,8 @@ impl DawView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(26.))
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .w(px(104.))
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_color(rgb(theme.text_dim))
-                                .child(p.label()),
-                        )
+                        .child(self.track_knob(&tid, &track.effects, p, self.accent(), 26.0, cx))
                         .child(
                             theme.cell_btn(format!("fx-{}", p.label()), "−", false, theme.panel_alt).on_click(
                                 cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
@@ -388,7 +373,7 @@ impl DawView {
                         )
                         .child(
                             div()
-                                .w(px(64.))
+                                .w(px(58.))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .text_color(rgb(theme.text))
@@ -564,6 +549,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clap_slot_exposes_open_editor_only_when_plugin_has_gui(cx: &mut gpui::TestAppContext) {
+        let (host, _commands, audio) = Host::headless();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut project = Project::default_project();
+            let tid = project.tracks[0].id.clone();
+            let uid_gui = project.add_clap_fx(&tid, "/tmp/gui.clap", "org.example.gui").unwrap();
+            let uid_nogui = project.add_clap_fx(&tid, "/tmp/nogui.clap", "org.example.nogui").unwrap();
+            let mut view = DawView::new(host, project, None, String::new(), cx);
+            view.sf2_missing = false;
+            view.st.fx_window_open = true;
+            view.st.selected_track = Some(tid);
+            view.st.clap_meta.insert(
+                uid_gui.clone(),
+                daw_core::audio::clap::ClapSlotMeta {
+                    uid: uid_gui,
+                    name: "GUI Synth".into(),
+                    params: Vec::new(),
+                    has_editor: true,
+                },
+            );
+            view.st.clap_meta.insert(
+                uid_nogui.clone(),
+                daw_core::audio::clap::ClapSlotMeta {
+                    uid: uid_nogui,
+                    name: "Headless FX".into(),
+                    params: Vec::new(),
+                    has_editor: false,
+                },
+            );
+            view
+        });
+        cx.simulate_resize(size(px(800.), px(700.)));
+        cx.run_until_parked();
+        let gui_btn = cx.debug_bounds("editor-c1").expect("Open editor button shown for GUI plugin");
+        assert!(cx.debug_bounds("editor-c2").is_none(), "no Open editor button for headless plugin");
+        cx.simulate_click(gui_btn.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let opened = audio.try_iter().any(|ev| {
+            matches!(ev, daw_core::audio::AudioEvent::OpenClapEditor { ref uid, .. } if uid == "c1")
+        });
+        assert!(opened, "clicking Open editor should emit AudioEvent::OpenClapEditor");
+        view.read_with(cx, |v, _| assert!(!v.st.status.is_empty()));
+    }
+
+    #[gpui::test]
     fn spatial_controls_change_the_bus_without_clicking_tracks(cx: &mut gpui::TestAppContext) {
         let (host, commands, _audio) = Host::headless();
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -642,5 +672,182 @@ mod tests {
                 cx.run_until_parked();
             }
         }
+    }
+
+    #[gpui::test]
+    fn visual_fx_panel_shows_track_spectrum_compressor_and_switches_tracks(cx: &mut gpui::TestAppContext) {
+        let (host, _commands, _audio) = Host::headless();
+        host.sample_rate.store(48_000, Ordering::Relaxed);
+        let sine: Vec<_> = (0..12_288)
+            .map(|i| 0.25 * (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin())
+            .collect();
+        host.track_vis_buf.lock().unwrap().push(&sine, Some(&sine));
+        let meters = vec![
+            std::sync::Arc::new(daw_core::audio::StripMeter::new()),
+            std::sync::Arc::new(daw_core::audio::StripMeter::new()),
+        ];
+        meters[0].store(0.35);
+        meters[0].store_comp(-8.0, 4.5);
+        *host.strip_meters.lock().unwrap() = meters;
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
+            v.sf2_missing = false;
+            v.st.fx_window_open = true;
+            v
+        });
+        for (w, h, light) in [(1280., 800., false), (800., 480., true), (1920., 1080., false)] {
+            view.update(cx, |v, cx| {
+                v.config.light_theme = light;
+                cx.notify();
+            });
+            cx.simulate_resize(size(px(w), px(h)));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("fx-spectrum-eq").is_some(), "{w}x{h} missing spectrum card");
+            assert!(cx.debug_bounds("fx-compressor-card").is_some(), "{w}x{h} missing compressor card");
+            assert!(cx.debug_bounds("fx-color-space-card").is_some(), "{w}x{h} missing space card");
+            assert!(cx.debug_bounds("fx-modulation-card").is_some(), "{w}x{h} missing modulation card");
+            assert!(cx.debug_bounds("output-analyzer").is_some(), "{w}x{h} missing master analyzer");
+        }
+
+        // Switching track updates selected_track and vis_tap_target
+        let pick_t2 = cx.debug_bounds("fx-pick-track-t2").expect("t2 chip present");
+        cx.simulate_click(pick_t2.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.st.selected_track.as_deref(), Some("t2"));
+            assert_eq!(v.host.vis_tap_target.load(Ordering::Relaxed), 1);
+            assert!(v.track_analyzer.analysis().dominant_hz.is_none(), "switching clears stale buffer");
+        });
+
+        // Switching to return bus opens the return visualizer and taps VIS_TAP_REVERB
+        let pick_rev = cx.debug_bounds("fx-pick-return-0").expect("reverb chip present");
+        cx.simulate_click(pick_rev.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("fx-return-visual").is_some());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.host.vis_tap_target.load(Ordering::Relaxed), daw_core::audio::mixer::VIS_TAP_REVERB);
+        });
+    }
+
+    #[gpui::test]
+    fn rotary_knob_and_lfo_controls_update_effects_and_push_live(cx: &mut gpui::TestAppContext) {
+        let (host, commands, _audio) = Host::headless();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
+            v.sf2_missing = false;
+            v.st.fx_window_open = true;
+            v
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+
+        // Toggle compressor on via visual card button
+        let toggle = cx.debug_bounds("fx-comp-toggle").unwrap();
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let fx = &v.st.project.tracks[0].effects;
+            assert!(fx.comp_ratio > 1.0 && fx.comp_threshold < 0.0);
+        });
+        assert!(commands.try_iter().any(|c| matches!(c, SequencerCommand::SetTrackEffects { .. })));
+
+        // Scroll wheel on EQ Mid knob adjusts gain; Flat EQ resets EQ + cutoff
+        let mid_knob = cx.debug_bounds("fxk-t1-EQ Mid").expect("EQ Mid knob visible");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: mid_knob.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.st.project.tracks[0].effects.eq_mid_gain > 0.0));
+        // Double-click resets the knob to 0 dB
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: mid_knob.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: mid_knob.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.st.project.tracks[0].effects.eq_mid_gain.abs() < 1e-4));
+
+        // Flat EQ button resets adjusted EQ/cutoff bands
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: mid_knob.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        let flat = cx.debug_bounds("fx-eq-flat").expect("Flat EQ button");
+        cx.simulate_click(flat.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let fx = &v.st.project.tracks[0].effects;
+            assert!(fx.eq_mid_gain.abs() < 1e-4 && (fx.cutoff - 1.0).abs() < 1e-4);
+        });
+
+        // Add & cycle LFO modulator (ensure modulation card is inside viewport)
+        cx.simulate_resize(size(px(1280.), px(1100.)));
+        cx.run_until_parked();
+        let add_lfo = cx.debug_bounds("fx-add-lfo").expect("+ Add LFO button");
+        cx.simulate_click(add_lfo.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.st.project.tracks[0].modulators.len(), 1));
+        assert!(commands.try_iter().any(|c| matches!(c, SequencerCommand::UpdateLive(_))));
+        cx.simulate_resize(size(px(1280.), px(1200.)));
+        cx.run_until_parked();
+        let dest = cx.debug_bounds("lfo-dest-0").expect("LFO dest toggle");
+        cx.simulate_click(dest.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.st.project.tracks[0].modulators[0].dest, daw_core::project::ModDest::Resonance);
+        });
+    }
+
+    #[gpui::test]
+    fn no_fx_button_toggles_global_bypass_without_dirtying_project(cx: &mut gpui::TestAppContext) {
+        let (host, commands, _audio) = Host::headless();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
+            v.sf2_missing = false;
+            v
+        });
+        cx.simulate_resize(size(px(800.), px(480.)));
+        cx.run_until_parked();
+
+        for id in ["no-fx", "toggle-mixer", "toggle-arrange"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!(bounds.left() >= px(0.) && bounds.right() <= px(800.), "{id} out of bounds");
+        }
+        let no_fx = cx.debug_bounds("no-fx").unwrap();
+        cx.simulate_click(no_fx.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, _| {
+            assert!(v.st.fx_bypass);
+            assert!(!v.is_dirty_for_display(), "audition bypass must not dirty project");
+        });
+        assert!(commands.try_iter().any(|c| matches!(c, SequencerCommand::SetFxBypass(true))));
+
+        view.update(cx, |v, cx| {
+            v.st.fx_window_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let fx_no_fx = cx.debug_bounds("fx-no-fx").expect("fx-no-fx visible in overlay");
+        cx.simulate_click(fx_no_fx.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, _| assert!(!v.st.fx_bypass));
+        assert!(commands.try_iter().any(|c| matches!(c, SequencerCommand::SetFxBypass(false))));
     }
 }

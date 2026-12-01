@@ -71,7 +71,19 @@ IR, and off. Closing the setup window leaves monitoring running; use
 
 ## Getting the lowest latency
 
-- **Buffer**: start at 128 frames; go to 64 if it stays clean, up to 256 if
+For an audio track's **Monitor** and its CLAP inserts, restart daw-ai with a
+smaller mixer and capture buffer. Try 256 frames, or 512 if you hear dropouts.
+
+```sh
+./run-gui.sh --cached --audio-buffer 256
+```
+
+The terminal reports the buffer request accepted for playback and capture.
+If a device rejects the requested size, daw-ai tries larger sizes and then
+the device default. This setting lasts for the launch. The dedicated guitar
+rack has its own **Buffer** control.
+
+- **Guitar rack buffer**: start at 128 frames; go to 64 if it stays clean, up to 256 if
   you hear crackles. The settings panel shows the period the device actually
   granted and a dropout count.
 - **Output: the input device's outputs** plays through the interface itself
@@ -112,11 +124,11 @@ for the machine settles after a few clicks instead of crackling for good.
 
 ## How it works
 
-- `crates/daw-core/src/audio/amp.rs` — `GuitarRig`: noise gate → high-pass →
-  drive pedal → gain → two soft-clip stages (2× oversampled) → tone stack → cabinet → modulation → echo → reverb → level
-  → safety clip. All sample-by-sample; a test asserts an impulse comes out on
-  the same sample it went in. The IR cabinet is a direct (time-domain)
-  convolution of up to 2048 taps, so it adds no block delay either.
+- `crates/daw-core/src/audio/amp.rs` — `GuitarRig` runs the gate, the
+  pedalboard's stages, and the output level and safety clip. The built-in amp
+  uses a high-pass filter, two oversampled clipping stages, and a tone stack.
+  The IR cabinet uses direct convolution of up to 2048 taps. Both process
+  without adding block delay.
 - `crates/daw-core/src/audio/monitor.rs` — `MonitorStream`: its own input and
   output streams with a small fixed buffer, joined by a lock-free ring. It is
   separate from the song mixer's stream on purpose: the mixer renders plugins
@@ -172,7 +184,40 @@ not the nonlinear amp or noise gate. A preset referencing a custom WAV still
 needs that source file after restarting; export a cabinet to make a single
 portable WAV. Built-in and Bypass modes leave the recipe available for later.
 
-## CLAP guitar plugin options
+## Guitar processor options
+
+### Native Neural Amp Modeler
+
+Build the NAM-enabled desktop app with a C++20 compiler and the pinned upstream
+sources. On an existing checkout, use `DAW_NAM_CORE` to point Cargo at the same
+version with its submodules initialized.
+
+```bash
+git clone --depth 1 --branch v0.6.0 --recurse-submodules --shallow-submodules \
+  https://github.com/sdatkinson/NeuralAmpModelerCore.git target/nam-core
+./run-gui.sh --nam
+```
+
+In **Amp setup… → Guitar processor**, choose **Load NAM capture…** and pick a
+mono `.nam` file. The capture replaces the amp section. The rack's noise gate,
+pedals, cabinet and output level are available, and **NAM: on** toggles the
+capture. For a full-rig capture that includes a speaker, choose **Cabinet: off**.
+Use **Guitar rack (amp + cab)** on a mono input to print the tone into a take.
+
+The capture path is saved with the guitar configuration and can be included in
+a named rack preset. **Load NAM capture…** also sets the current project's
+capture. Save the project to keep that reference, and use **Use project
+capture** to recall it in the rack. Keep the model file at its saved path.
+
+For offline reamping, build the MCP server with
+`cargo build -p daw-mcp --features nam`. Call `reamp_nam` with a dry mono WAV
+in `input_path` and a new WAV path in `output_path`. Supply `capture_path` to
+override the project capture, or `cabinet_ir` to add a cabinet. The resulting
+WAV retains the input's sample rate and duration.
+
+The bridge uses [NeuralAmpModelerCore v0.6.0](https://github.com/sdatkinson/NeuralAmpModelerCore/tree/v0.6.0)
+and the pinned [AudioDSPTools](https://github.com/sdatkinson/AudioDSPTools)
+resampler. The upstream checkout contains their licenses and dependency notices.
 
 ### AmpForge live backend
 
@@ -240,15 +285,22 @@ this change. Use external plugins through the host rather than bundling their
 source into the app; their licenses differ from this project's license.
 
 
-## Live guitar pedals
+## Guitar pedalboard
 
-The rack now includes pedals in the monitor's actual signal path:
+Open **Amp setup… → Pedalboard**. Drag a block onto another slot or use its
+arrows to change the order. For example, put Echo before Amp for repeats that hit
+the amp's drive, or move it after Cabinet for repeats of the finished sound.
+The board shows the live signal from left to right. **Reset order** restores
+the standard wiring and keeps your knobs and modes.
 
-`input → gate → drive → amp → cabinet → modulation → echo → reverb → level`
+The board routes one of each block in series. The gate stays at the input and
+Level stays at the output. The Cabinet block can use the A/B IR blend, and the
+Amp slot shows NAM when a capture is selected. AmpForge uses the routing in its
+own editor.
 
 - **Drive**: Off, Boost, Overdrive, Distortion or Fuzz. Drive, Tone and Pedal
   level controls. These are generic modeled flavors rather than branded pedal
-  emulations. Boost includes a bass cut before the amp for tighter palm mutes.
+  emulations. Boost cuts bass for tighter palm mutes when placed before the amp.
 - **Modulation**: Off, Flanger, Chorus or Tremolo. Rate (0.05–8 Hz), Depth and
   Mix; Flanger/Chorus also have feedback from −85% to +85%. Negative feedback
   changes the comb-filter character. Tremolo modulates volume.
@@ -268,13 +320,14 @@ The final amp Level controls the whole chain including echoes and reverb.
 
 Controls update the running rig without restarting the interface. Delay
 buffers are allocated once when the monitor opens; audio processing and
-parameter changes do not allocate/free memory. The dry path has no added
-block delay; the audible flanger/chorus/echo/reverb delays are intentional.
+parameter changes do not allocate or free memory. Flanger, chorus, echo, and
+reverb add their effect delays. NAM adds resampling delay when the model and
+device rates differ.
 
-The entire pedal chain saves with **Save current rig**, and restores with a
-factory or user tone. Existing configs and presets with no pedal fields load
-with every pedal off. The **Guitar rack** recording source prints this same
-pedal chain into the WAV; **Dry input** keeps the unprocessed guitar. **Export
+**Save current rig** includes the wiring, pedal settings, amp, and cabinet.
+Older presets use the standard Drive → Amp → Cabinet → Mod → Echo → Reverb
+order. The **Guitar rack** recording source prints this same signal path into
+the WAV. **Dry input** keeps the unprocessed guitar. **Export
 cabinet WAV…** exports only the cabinet IR, excluding pedals and amp distortion.
 
 Suggested starting combinations: **Tight rhythm** for heavy riffs, **Lead

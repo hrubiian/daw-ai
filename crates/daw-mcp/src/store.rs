@@ -103,6 +103,9 @@ pub fn summary(p: &Project) -> String {
         if lr.punch_in { " +punch-in" } else { "" },
         if lr.punch_out { " +punch-out" } else { "" }
     );
+    if let Some(capture) = &p.nam_capture {
+        let _ = writeln!(s, "NAM capture: {capture}");
+    }
     let _ = writeln!(s, "tracks:");
     for t in &p.tracks {
         let inst = match &t.instrument {

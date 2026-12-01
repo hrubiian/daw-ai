@@ -39,6 +39,7 @@ struct LaunchOptions {
     export: Option<(ExportFormat, PathBuf)>,
     doctor: bool,
     headless: bool,
+    audio_buffer_frames: Option<u32>,
     import_plugin: Option<PathBuf>,
 }
 
@@ -53,6 +54,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchOptions> {
         match arg.as_str() {
             "--gui" => options.gui = true,
             "--headless" => options.headless = true,
+            "--audio-buffer" => {
+                anyhow::ensure!(options.audio_buffer_frames.is_none(), "specify only one audio buffer");
+                let frames = args.next().and_then(|value| value.parse().ok())
+                    .filter(|frames| daw_core::audio::monitor::BUFFER_CHOICES.contains(frames))
+                    .ok_or_else(|| anyhow::anyhow!("--audio-buffer expects 64, 128, 256, 512, or 1024 frames"))?;
+                options.audio_buffer_frames = Some(frames);
+            }
             "--import-plugin" => {
                 anyhow::ensure!(options.import_plugin.is_none(), "specify only one plugin to import");
                 let path = args.next().filter(|a| !a.starts_with("--"))
@@ -98,6 +106,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchOptions> {
     anyhow::ensure!(
         options.import_plugin.is_none() || !(options.gui || options.project.is_some() || options.doctor),
         "--import-plugin is a standalone command"
+    );
+    anyhow::ensure!(
+        options.audio_buffer_frames.is_none()
+            || (!options.doctor && options.export.is_none() && options.import_plugin.is_none()),
+        "--audio-buffer applies to live playback and capture"
     );
     Ok(options)
 }
@@ -156,14 +169,19 @@ fn main() -> Result<()> {
         println!("Exported {}: {}", format.label(), output.display());
         return Ok(());
     }
-    let mut host = Host::start(&runtime_project, sf2_path);
-    match daw_io::session::LiveSession::start(project.clone(), project_path.as_deref(), &host) {
-        Ok(session) => host.session = Some(session),
-        Err(e) => {
-            *host.engine_error.lock().unwrap() = Some(format!("live session unavailable: {e}"));
-            eprintln!("live session unavailable: {e}");
+    let host = Host::start_with_audio_buffer(&runtime_project, sf2_path, options.audio_buffer_frames);
+    #[cfg(unix)]
+    let host = {
+        let mut host = host;
+        match daw_io::session::LiveSession::start(project.clone(), project_path.as_deref(), &host) {
+            Ok(session) => host.session = Some(session),
+            Err(e) => {
+                *host.engine_error.lock().unwrap() = Some(format!("live session unavailable: {e}"));
+                eprintln!("live session unavailable: {e}");
+            }
         }
-    }
+        host
+    };
 
     // Dispatch to a frontend.
     if gui {
@@ -232,5 +250,19 @@ mod tests {
         }
         assert!(args(&[]).is_ok());
         assert!(args(&["--gui", "song.json"]).unwrap().gui);
+    }
+
+    #[test]
+    fn playback_accepts_a_monitor_buffer_request() {
+        assert_eq!(args(&["--gui", "--audio-buffer", "256"]).unwrap().audio_buffer_frames, Some(256));
+        for values in [
+            &["--audio-buffer"][..],
+            &["--audio-buffer", "0"],
+            &["--audio-buffer", "999"],
+            &["--audio-buffer", "256", "--audio-buffer", "128"],
+            &["doctor", "--audio-buffer", "256"],
+        ] {
+            assert!(args(values).is_err(), "{values:?}");
+        }
     }
 }

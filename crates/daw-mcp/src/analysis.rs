@@ -32,54 +32,64 @@ pub const BANDS: [(&str, f32, f32); 7] = [
     ("air", 10_000.0, 16_000.0),
 ];
 
+use std::sync::OnceLock;
+
+/// Accumulate raw 64-bin spectrum sums and window count across `mono`.
+pub fn spectral_sum(mono: &[f32], sample_rate: u32) -> (Vec<f32>, usize) {
+    daw_core::dsp::spectrum_sum(mono, sample_rate, SPEC_BINS, SPEC_F_LO, SPEC_F_HI, SPEC_FLOOR_DB)
+}
+
+fn band_bin_slots() -> &'static Vec<Vec<usize>> {
+    static SLOTS: OnceLock<Vec<Vec<usize>>> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        BANDS
+            .iter()
+            .map(|&(_, lo, hi)| {
+                (0..SPEC_BINS)
+                    .filter(|&i| {
+                        let frac = (i as f32 + 0.5) / SPEC_BINS as f32;
+                        let f = SPEC_F_LO * (SPEC_F_HI / SPEC_F_LO).powf(frac);
+                        f >= lo && f < hi
+                    })
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// Convert accumulated `spectral_sum` bins into the 7-band dB balance (sub -> air).
+pub fn spectral_bands_from_sum(acc: &[f32], windows: usize) -> Vec<(&'static str, f32)> {
+    let inv_win = if windows > 0 { 1.0 / windows as f32 } else { 0.0 };
+    BANDS
+        .iter()
+        .zip(band_bin_slots())
+        .map(|((name, _, _), indices)| {
+            if indices.is_empty() {
+                (*name, SPEC_FLOOR_DB)
+            } else {
+                let sum_db: f32 = indices
+                    .iter()
+                    .map(|&i| {
+                        let v = acc.get(i).copied().unwrap_or(0.0) * inv_win;
+                        v * -SPEC_FLOOR_DB + SPEC_FLOOR_DB
+                    })
+                    .sum();
+                (*name, sum_db / indices.len() as f32)
+            }
+        })
+        .collect()
+}
+
 /// Average per-window `daw_core::dsp::spectrum` of a mono signal into a 7-band
 /// dB balance (sub -> air). Shared by whole-mix [`analyze`] and per-track
 /// profiling in `mix_analysis`. Empty input yields the spectral floor.
 pub fn spectral_bands(mono: &[f32], sample_rate: u32) -> Vec<(&'static str, f32)> {
-    let mut acc = vec![0f32; SPEC_BINS];
-    let mut windows = 0usize;
-    let mut pos = 0usize;
-    while pos < mono.len() {
-        let end = (pos + SPEC_WIN).min(mono.len());
-        let spec = daw_core::dsp::spectrum(&mono[pos..end], sample_rate, SPEC_BINS, SPEC_F_LO, SPEC_F_HI, SPEC_FLOOR_DB);
-        for (a, v) in acc.iter_mut().zip(spec) {
-            *a += v;
-        }
-        windows += 1;
-        pos = end;
-    }
-    if windows > 0 {
-        for a in &mut acc {
-            *a /= windows as f32;
-        }
-    }
-    BANDS
-        .iter()
-        .map(|(name, lo, hi)| {
-            // spectrum buckets are log-spaced SPEC_F_LO..SPEC_F_HI.
-            let vals: Vec<f32> = acc
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let frac = (*i as f32 + 0.5) / SPEC_BINS as f32;
-                    let f = SPEC_F_LO * (SPEC_F_HI / SPEC_F_LO).powf(frac);
-                    f >= *lo && f < *hi
-                })
-                .map(|(_, v)| v * -SPEC_FLOOR_DB + SPEC_FLOOR_DB) // 0..1 → dB
-                .collect();
-            let avg = if vals.is_empty() {
-                SPEC_FLOOR_DB
-            } else {
-                vals.iter().sum::<f32>() / vals.len() as f32
-            };
-            (*name, avg)
-        })
-        .collect()
+    let (acc, windows) = spectral_sum(mono, sample_rate);
+    spectral_bands_from_sum(&acc, windows)
 }
 const SPEC_BINS: usize = 64;
 const SPEC_F_LO: f32 = 20.0;
 const SPEC_F_HI: f32 = 16_000.0;
-const SPEC_WIN: usize = 2048;
 
 pub fn analyze(l: &[f32], r: &[f32], sample_rate: u32, bpm: f64) -> AnalysisReport {
     analyze_from_bar_with_timing(l, r, sample_rate, bpm, [4, 4], &[], 0)

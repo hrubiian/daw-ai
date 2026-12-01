@@ -53,6 +53,8 @@ pub struct HeadlessState {
     pub selected_track: Option<String>,
     /// Soloed track ids. Non-empty → only these tracks sound.
     pub soloed: HashSet<String>,
+    /// Global FX bypass toggle (auditions dry signal without modifying project).
+    pub fx_bypass: bool,
     pub active_dock: DockTab,
     pub mixer_open: bool,
     pub browser_open: bool,
@@ -99,8 +101,8 @@ pub struct HeadlessState {
     pub selected_return: Option<usize>,
     /// CLAP discovery results (background scan at startup).
     pub clap_plugins: Vec<daw_core::audio::clap::ClapPluginDesc>,
-    /// Param metadata per live CLAP slot uid: (plugin name, params).
-    pub clap_meta: std::collections::HashMap<String, (String, Vec<daw_core::audio::clap::ClapParamInfo>)>,
+    /// Param & editor metadata per live CLAP slot uid.
+    pub clap_meta: std::collections::HashMap<String, daw_core::audio::clap::ClapSlotMeta>,
     /// Inline rename state: target + edit buffer (double-click a name).
     pub renaming: Option<RenameTarget>,
     pub rename_buf: String,
@@ -194,6 +196,7 @@ impl HeadlessState {
             playhead: 0,
             selected_track,
             soloed: HashSet::new(),
+            fx_bypass: false,
             active_dock: DockTab::Sequencer,
             mixer_open: false,
             browser_open: false,

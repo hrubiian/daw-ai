@@ -32,6 +32,17 @@ last-channel access after scrolling/resizing, and playback/pattern preservation.
 Hardware playback depends on the selected device and compositor.
 After updating the binary, save your work and restart an existing GUI process.
 
+## Import audio samples
+
+Select an **Audio** track, move the playhead to the start position, and choose
+**Import Sample** in the toolbar or **File** menu. Pick a WAV or MP3 file.
+daw-ai creates an Audio track if needed and places the sample at the playhead.
+The clip references the original file, so keep it available when reopening the
+project.
+
+On Sampler tracks, use **Load sample** on a pad to trigger a WAV or MP3 with MIDI
+notes.
+
 ## Laptop keys in the Piano Roll
 
 Open an instrument pattern in **Piano Roll** and click **Laptop keys** or press

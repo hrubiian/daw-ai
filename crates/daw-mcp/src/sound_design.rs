@@ -578,6 +578,7 @@ mod tests {
         assert!(none.as_array().unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn find_patches_survives_symlink_loops() {
         // A folder link back up the tree must not make the patch walk loop
@@ -594,6 +595,7 @@ mod tests {
         assert_eq!(list.as_array().unwrap().len(), 1, "each patch once: {list}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_mode_tools_report_cleanly() {
         // Against a running session (the GUI's live mode), the store's edit

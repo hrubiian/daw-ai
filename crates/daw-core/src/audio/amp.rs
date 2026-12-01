@@ -4,11 +4,11 @@
 //! biquads and the optional impulse response is convolved directly in the
 //! time domain (no FFT blocks). Time-based pedals add intentional wet delays.
 //! The monitor stream in `monitor.rs` owns
-//! one `GuitarRig` and calls `process` per input sample.
+//! one `GuitarRig`. Native NAM substitutes block inference for the amp
+//! section and resamples when a capture's training rate differs.
 //!
-//! Signal path: noise gate → drive pedal → input high-pass → gain → two soft-clip stages
-//! (2× oversampled) → bass/mid/treble → cabinet (built-in model or loaded
-//! IR) → modulation → echo → reverb → level → safety clip.
+//! The input gate and output level surround a routable series of amp,
+//! cabinet, and pedal stages.
 
 use serde::{Deserialize, Serialize};
 use super::pedals::{GuitarPedals, PedalSettings};
@@ -30,6 +30,67 @@ pub enum Cabinet {
     Ir,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuitarStage {
+    Drive,
+    Amp,
+    Cabinet,
+    Modulation,
+    Echo,
+    Reverb,
+}
+
+/// A single serial connection through each stage of the rack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[GuitarStage; 6]", into = "[GuitarStage; 6]")]
+pub struct GuitarRouting([GuitarStage; 6]);
+
+impl GuitarRouting {
+    pub const DEFAULT: Self = Self([
+        GuitarStage::Drive, GuitarStage::Amp, GuitarStage::Cabinet,
+        GuitarStage::Modulation, GuitarStage::Echo, GuitarStage::Reverb,
+    ]);
+
+    pub fn stages(self) -> [GuitarStage; 6] { self.0 }
+
+    pub fn move_stage(&mut self, stage: GuitarStage, target: GuitarStage) {
+        let from = self.position(stage);
+        let to = self.position(target);
+        if from < to {
+            self.0[from..=to].rotate_left(1);
+        } else if to < from {
+            self.0[to..=from].rotate_right(1);
+        }
+    }
+
+    fn position(self, stage: GuitarStage) -> usize {
+        self.0.iter().position(|&current| current == stage).expect("every guitar stage is present")
+    }
+
+    fn is_default(&self) -> bool { *self == Self::DEFAULT }
+}
+
+impl Default for GuitarRouting {
+    fn default() -> Self { Self::DEFAULT }
+}
+
+impl TryFrom<[GuitarStage; 6]> for GuitarRouting {
+    type Error = &'static str;
+
+    fn try_from(stages: [GuitarStage; 6]) -> Result<Self, Self::Error> {
+        if Self::DEFAULT.0.iter().all(|stage| stages.contains(stage)) {
+            Ok(Self(stages))
+        } else {
+            Err("guitar routing requires each stage exactly once")
+        }
+    }
+}
+
+impl From<GuitarRouting> for [GuitarStage; 6] {
+    fn from(value: GuitarRouting) -> Self { value.stages() }
+}
+
 /// Amp knobs use `0..=1` (tone controls are flat at 0.5); pedal settings
 /// include explicit Hz/ms values and their own bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -48,11 +109,13 @@ pub struct AmpSettings {
     pub gate: f32,
     pub cabinet: Cabinet,
     pub pedals: PedalSettings,
+    #[serde(skip_serializing_if = "GuitarRouting::is_default")]
+    pub routing: GuitarRouting,
 }
 
 impl Default for AmpSettings {
     fn default() -> Self {
-        AmpSettings { amp_on: true, gain: 0.45, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.25, cabinet: Cabinet::BuiltIn, pedals: PedalSettings::BYPASSED }
+        AmpSettings { amp_on: true, gain: 0.45, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.25, cabinet: Cabinet::BuiltIn, pedals: PedalSettings::BYPASSED, routing: GuitarRouting::DEFAULT }
     }
 }
 
@@ -178,6 +241,7 @@ pub fn filter_cabinet_ir(ir: &mut [f32], sample_rate: u32, low_hz: f32, high_hz:
 pub struct GuitarRig {
     sr: f32,
     settings: AmpSettings,
+    nam: Option<super::nam::NamModel>,
     // gate
     env: f32,
     gate_gain: f32,
@@ -206,7 +270,7 @@ impl GuitarRig {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8000) as f32;
         let mut rig = GuitarRig {
-            sr, settings: AmpSettings::default(),
+            sr, settings: AmpSettings::default(), nam: None,
             env: 0.0, gate_gain: 1.0, gate_open: true,
             input_hp: Biquad::highpass(90.0, 0.707, sr), prev_in: 0.0,
             inter_lp: 0.0, inter_lp_k: 1.0 - (-2.0 * std::f32::consts::PI * 6500.0 / (2.0 * sr)).exp(),
@@ -229,6 +293,14 @@ impl GuitarRig {
     }
 
     pub fn settings(&self) -> AmpSettings { self.settings }
+
+    pub fn set_nam(&mut self, model: super::nam::NamModel) {
+        self.nam = Some(model);
+    }
+
+    pub fn latency_frames(&self) -> u32 {
+        self.nam.as_ref().map_or(0, super::nam::NamModel::latency_frames)
+    }
 
     /// Apply new control values. Cheap enough to call from the audio callback
     /// when a control changes; filter state is kept, so turns do not click.
@@ -327,14 +399,48 @@ impl GuitarRig {
     /// One input sample in, one output sample out; dry audio has no block delay.
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let x = if x.is_finite() { x } else { 0.0 };
-        let gated = self.gate(x);
-        let g = self.pedals.pre_amp(gated);
-        let a = if self.settings.amp_on { self.amp(g) } else { g };
-        let cab = self.cabinet(a);
-        let c = self.pedals.post_cabinet(cab) * self.level;
+        let mut sample = x;
+        self.process_block(std::slice::from_mut(&mut sample));
+        sample
+    }
+
+    pub fn process_block(&mut self, samples: &mut [f32]) {
+        for sample in samples.iter_mut() {
+            let input = if sample.is_finite() { *sample } else { 0.0 };
+            *sample = self.gate(input);
+        }
+        for stage in self.settings.routing.stages() {
+            match stage {
+                GuitarStage::Drive => process_stage(samples, |x| self.pedals.drive(x)),
+                GuitarStage::Amp if self.settings.amp_on => {
+                    if let Some(nam) = &mut self.nam {
+                        nam.process(samples);
+                    } else {
+                        process_stage(samples, |x| self.amp(x));
+                    }
+                }
+                GuitarStage::Amp => {}
+                GuitarStage::Cabinet => process_stage(samples, |x| self.cabinet(x)),
+                GuitarStage::Modulation => process_stage(samples, |x| self.pedals.modulate(x)),
+                GuitarStage::Echo => process_stage(samples, |x| self.pedals.echo(x)),
+                GuitarStage::Reverb => process_stage(samples, |x| self.pedals.reverb(x)),
+            }
+        }
+        process_stage(samples, |x| self.finish(x));
+    }
+
+    #[inline]
+    fn finish(&self, x: f32) -> f32 {
+        let c = x * self.level;
         // Safety: never hand the output more than full scale.
         if c.abs() > 0.9 { c.signum() * (0.9 + 0.1 * ((c.abs() - 0.9) * 10.0).tanh()) } else { c }
+    }
+}
+
+#[inline]
+fn process_stage(samples: &mut [f32], mut process: impl FnMut(f32) -> f32) {
+    for sample in samples {
+        *sample = process(*sample);
     }
 }
 
@@ -356,7 +462,35 @@ mod tests {
     }
     fn run(rig: &mut GuitarRig, x: &[f32]) -> Vec<f32> { x.iter().map(|&v| rig.process(v)).collect() }
     fn rig(s: AmpSettings) -> GuitarRig { let mut r = GuitarRig::new(48000); r.set(s); r }
-    const OPEN: AmpSettings = AmpSettings { amp_on: true, gain: 0.0, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.0, cabinet: Cabinet::Off, pedals: PedalSettings::BYPASSED };
+    const OPEN: AmpSettings = AmpSettings { amp_on: true, gain: 0.0, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.0, cabinet: Cabinet::Off, pedals: PedalSettings::BYPASSED, routing: GuitarRouting::DEFAULT };
+
+    #[test]
+    fn guitar_routing_changes_the_audio_and_round_trips() {
+        use super::super::pedals::DriveMode;
+        let mut settings = AmpSettings { amp_on: false, cabinet: Cabinet::Ir, ..OPEN };
+        settings.pedals.drive.mode = DriveMode::Distortion;
+        settings.pedals.drive.gain = 0.7;
+        let input = sine(730., 0.25, 1024);
+        let render = |settings| {
+            let mut rig = rig(settings);
+            rig.set_ir(&[0.4, -0.5, 0.25]);
+            let mut output = input.clone();
+            rig.process_block(&mut output);
+            output
+        };
+        let original = render(settings);
+        settings.routing.move_stage(GuitarStage::Cabinet, GuitarStage::Drive);
+        assert_eq!(
+            settings.routing.stages()[..3],
+            [GuitarStage::Cabinet, GuitarStage::Drive, GuitarStage::Amp]
+        );
+        let patched = render(settings);
+        assert!(original.iter().zip(&patched).any(|(a, b)| (a - b).abs() > 0.03));
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<AmpSettings>(&saved).unwrap(), settings);
+        assert_eq!(serde_json::from_str::<AmpSettings>("{}").unwrap().routing, GuitarRouting::DEFAULT);
+        assert!(GuitarRouting::try_from([GuitarStage::Drive; 6]).is_err());
+    }
 
     #[test]
     fn silence_stays_silent_and_output_is_bounded() {

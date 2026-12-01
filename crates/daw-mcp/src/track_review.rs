@@ -7,7 +7,14 @@ use daw_core::project::{format, Instrument, Project};
 use daw_core::render_control::RenderControl;
 use daw_core::sequencer::engine::arranged_track_patterns;
 use serde::Serialize;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 const QUIET_DBFS: f32 = -80.0;
 static TRACK_RENDER: Mutex<()> = Mutex::new(());
@@ -255,29 +262,78 @@ impl DawTools {
                 anyhow::anyhow!("track renderer busy; retry after the current check")
             })?;
             let control = RenderControl::new(Duration::from_secs(60));
-            let mut tracks = Vec::with_capacity(selected.len());
-            for index in selected {
-                let mut review = TrackReview::new(&snapshot.project, index);
-                if !review.saved_muted {
-                    let rendered = render_track_samples(
-                        &snapshot.project,
-                        &self.sf2_path,
-                        index,
-                        (start, end),
-                        &control,
-                    )
-                    .and_then(|(samples, rate)| {
-                        measure(&snapshot.project, index, &samples, rate, start)
-                    });
-                    match rendered {
-                        Ok(measurements) => review.measured(measurements),
-                        Err(error) => {
-                            review.status = "render_error";
-                            review.error = Some(error.to_string());
+            let mut tracks: Vec<TrackReview> = selected
+                .iter()
+                .map(|&index| TrackReview::new(&snapshot.project, index))
+                .collect();
+            let mut par_jobs = Vec::new();
+            let mut clap_jobs = Vec::new();
+            for (slot, &index) in selected.iter().enumerate() {
+                if tracks[slot].saved_muted {
+                    continue;
+                }
+                let tr = &snapshot.project.tracks[index];
+                if matches!(tr.instrument, Instrument::Clap(_)) || !tr.clap_fx.is_empty() {
+                    clap_jobs.push((slot, index));
+                } else {
+                    par_jobs.push((slot, index));
+                }
+            }
+
+            let eval_track = |index: usize| {
+                render_track_samples(
+                    &snapshot.project,
+                    &self.sf2_path,
+                    index,
+                    (start, end),
+                    &control,
+                )
+                .and_then(|(samples, rate)| measure(&snapshot.project, index, &samples, rate, start))
+            };
+
+            if !par_jobs.is_empty() {
+                let workers = par_jobs
+                    .len()
+                    .min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1));
+                let next = AtomicUsize::new(0);
+                let par_results: Vec<Mutex<Option<Result<Measurements>>>> =
+                    (0..par_jobs.len()).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            while let Some(job_idx) = {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                (i < par_jobs.len()).then_some(i)
+                            } {
+                                let (_, index) = par_jobs[job_idx];
+                                let res = eval_track(index);
+                                *par_results[job_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            }
+                        });
+                    }
+                });
+                for (job_idx, (slot, _)) in par_jobs.into_iter().enumerate() {
+                    if let Some(rendered) =
+                        par_results[job_idx].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        match rendered {
+                            Ok(measurements) => tracks[slot].measured(measurements),
+                            Err(error) => {
+                                tracks[slot].status = "render_error";
+                                tracks[slot].error = Some(error.to_string());
+                            }
                         }
                     }
                 }
-                tracks.push(review);
+            }
+            for (slot, index) in clap_jobs {
+                match eval_track(index) {
+                    Ok(measurements) => tracks[slot].measured(measurements),
+                    Err(error) => {
+                        tracks[slot].status = "render_error";
+                        tracks[slot].error = Some(error.to_string());
+                    }
+                }
             }
             snapshot.report((start, end), tracks)
         })()

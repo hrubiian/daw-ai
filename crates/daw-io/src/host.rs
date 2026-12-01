@@ -26,6 +26,10 @@ pub struct Host {
     pub audio_ev_tx: Sender<AudioEvent>,
     pub playback_tick: Arc<AtomicU32>,
     pub vis_buf: Arc<Mutex<daw_core::dsp::output::OutputHistory>>,
+    /// Which strip index (`0..31`) or return (`VIS_TAP_REVERB`/`VIS_TAP_DELAY`) is currently tapped for FX analysis.
+    pub vis_tap_target: Arc<AtomicU8>,
+    /// Live stereo ring buffer for the currently tapped track or return bus.
+    pub track_vis_buf: Arc<Mutex<daw_core::dsp::output::OutputHistory>>,
     pub midi_ev_rx: Receiver<MidiEvent>,
     pub midi_channel: Arc<AtomicU8>,
     pub midi_device: Option<String>,
@@ -37,6 +41,7 @@ pub struct Host {
     keylab_daw: Option<MidiHandle>,
     /// Output sample rate populated by the audio relay thread after engine init.
     pub sample_rate: Arc<AtomicU32>,
+    audio_buffer_frames: Option<u32>,
     /// Sequencer transport state (Stopped / CountIn / Rolling).
     pub transport_state: Arc<AtomicU8>,
     /// Playhead tick at the moment the transport last started rolling.
@@ -53,10 +58,37 @@ pub struct Host {
     pub master_meter: Arc<StripMeter>,
     /// Return-bus meters: [0] = reverb, [1] = delay.
     pub return_meters: [Arc<StripMeter>; 2],
-    /// (uid, plugin name, params) for each newly built CLAP instance.
-    pub clap_meta_rx: Receiver<(String, String, Vec<daw_core::audio::clap::ClapParamInfo>)>,
+    /// Metadata for each newly built CLAP instance.
+    pub clap_meta_rx: Receiver<daw_core::audio::clap::ClapSlotMeta>,
+    /// Live state/param snapshots pushed from native CLAP editor windows.
+    pub clap_gui_update_rx: Receiver<daw_core::audio::clap::ClapGuiUpdate>,
     /// Monotonic take gate (odd = recording window open) — sequencer-owned.
     pub take_gate: Arc<AtomicU32>,
+}
+
+/// Prepare and install the selected recording processor at the capture rate.
+pub fn set_capture_rig(capture: &mut CaptureStream, guitar: Option<&crate::config::GuitarConfig>) -> anyhow::Result<()> {
+    let Some(guitar) = guitar else {
+        capture.set_guitar(None, &[]);
+        return Ok(());
+    };
+    if let Some(slot) = guitar.active_ampforge()? {
+        return capture.set_plugin(slot);
+    }
+    let ir = if guitar.amp.cabinet == daw_core::audio::amp::Cabinet::Ir {
+        crate::cabinet::build_ir(guitar, capture.sample_rate)?
+    } else {
+        Vec::new()
+    };
+    if let Some(path) = &guitar.nam_path {
+        let bytes = crate::nam::read_capture(path)?;
+        let model = daw_core::audio::nam::NamModel::load(&bytes, capture.sample_rate)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        capture.set_nam(guitar.amp, &ir, model)?;
+    } else {
+        capture.set_guitar(Some(guitar.amp), &ir);
+    }
+    Ok(())
 }
 
 /// Plugin handles whose processors are on their way back from the audio
@@ -95,9 +127,20 @@ impl Host {
     /// thread is replaced by a drain so the rest of the app still runs silently.
     /// Audio input is opened on demand by `arm_input` (the capture subsystem).
     pub fn start(project: &Project, sf2_path: PathBuf) -> Self {
+        Self::start_with_audio_buffer(project, sf2_path, None)
+    }
+
+    /// Use the same buffer request for mixer playback and armed capture.
+    pub fn start_with_audio_buffer(
+        project: &Project,
+        sf2_path: PathBuf,
+        audio_buffer_frames: Option<u32>,
+    ) -> Self {
         let engine_error = Arc::new(Mutex::new(None));
-        // Visualization buffer — written by the audio callback, read by the frontend.
+        // Visualization buffers — written by the audio callback, read by the frontend.
         let vis_buf = Arc::new(Mutex::new(daw_core::dsp::output::OutputHistory::default()));
+        let vis_tap_target = Arc::new(AtomicU8::new(daw_core::audio::mixer::VIS_TAP_NONE));
+        let track_vis_buf = Arc::new(Mutex::new(daw_core::dsp::output::OutputHistory::default()));
 
         // Sample rate — stored by the relay thread after engine init.
         let sample_rate = Arc::new(AtomicU32::new(0));
@@ -112,14 +155,17 @@ impl Host {
         // so device-probe noise is printed before a TUI enters alternate-screen mode.
         let (audio_ev_tx, audio_ev_rx) = unbounded::<AudioEvent>();
         let (audio_ready_tx, audio_ready_rx) = bounded::<()>(1);
-        // CLAP plumbing: param metadata to the UI; retired processors back
-        // from the RT thread for main-thread teardown.
+        // CLAP plumbing: param metadata + GUI updates to the UI; retired processors
+        // back from the RT thread for main-thread teardown.
         let (clap_meta_tx, clap_meta_rx) = unbounded();
+        let (clap_gui_update_tx, clap_gui_update_rx) = unbounded();
         let (clap_garbage_tx, clap_garbage_rx) = unbounded();
 
         if sf2_path.exists() {
             let sf2_clone = sf2_path.clone();
             let vis_buf_audio = Arc::clone(&vis_buf);
+            let tap_target_audio = Arc::clone(&vis_tap_target);
+            let tap_buf_audio = Arc::clone(&track_vis_buf);
             let sample_rate_clone = Arc::clone(&sample_rate);
             let strip_meters_relay = Arc::clone(&strip_meters);
             let master_meter_engine = Arc::clone(&master_meter);
@@ -127,124 +173,114 @@ impl Host {
             let errors = engine_error.clone();
             let clock = audio_clock.clone();
             thread::spawn(move || {
-                match daw_core::audio::AudioEngine::new(&sf2_clone, Some(vis_buf_audio), master_meter_engine, return_meters_engine, clap_garbage_tx, clock) {
+                match daw_core::audio::AudioEngine::new_with_buffer(
+                    &sf2_clone, Some(vis_buf_audio), Some((tap_target_audio, tap_buf_audio)),
+                    master_meter_engine, return_meters_engine, clap_garbage_tx, clock, audio_buffer_frames,
+                ) {
                     Ok(mut engine) => {
                         let out_sr = engine.sample_rate;
                         sample_rate_clone.store(out_sr, Ordering::Relaxed);
                         let _ = audio_ready_tx.send(());
-                        // CLAP instance registry (this thread is the plugins'
-                        // main thread): handles + (path, id) fingerprints.
-                        let mut clap_handles: std::collections::HashMap<String, daw_core::audio::clap::ClapHandle> = Default::default();
-                        let mut clap_fps: std::collections::HashMap<String, daw_core::audio::clap::SlotFingerprint> = Default::default();
-                        let mut clap_params: std::collections::HashMap<String, Vec<(u32, f64)>> = Default::default();
-                        let mut retiring: Retiring<daw_core::audio::clap::ClapHandle> = Retiring::default();
-                        while let Ok(ev) = audio_ev_rx.recv() {
-                            // Tear down any processors the RT thread retired,
-                            // each with the handle it was created with.
+                        let mut relay = ClapRelayState::default();
+                        loop {
+                            let first_ev = if relay.handles.is_empty() {
+                                audio_ev_rx.recv().ok()
+                            } else {
+                                let wait = if relay.editor_host.has_open_editors() {
+                                    Duration::from_millis(16)
+                                } else {
+                                    Duration::from_millis(100)
+                                };
+                                match audio_ev_rx.recv_timeout(wait) {
+                                    Ok(ev) => Some(ev),
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                                }
+                            };
+                            if relay.handles.is_empty() && first_ev.is_none() {
+                                break;
+                            }
+                            let mut batch = Vec::new();
+                            if let Some(ev) = first_ev {
+                                batch.push(ev);
+                            }
+                            for ev in audio_ev_rx.try_iter() {
+                                batch.push(ev);
+                            }
+                            for ev in batch {
+                                // Tear down any processors the RT thread retired,
+                                // each with the handle it was created with.
+                                for (uid, proc_) in clap_garbage_rx.try_iter() {
+                                    if let Some(mut h) = relay.retiring.take(&uid) {
+                                        h.deactivate(proc_);
+                                    }
+                                }
+                                let ev = match ev {
+                                    AudioEvent::Scheduled(event) => {
+                                        engine.schedule_at = Some((event.frame, event.generation));
+                                        event.event
+                                    }
+                                    other => { engine.schedule_at = None; other }
+                                };
+                                match ev {
+                                    AudioEvent::LoadStrips { specs } => {
+                                        *errors.lock().unwrap() = None;
+                                        let (strips, meters, failures) = daw_core::audio::mixer::build_strips_report(
+                                            &specs, &sf2_clone, out_sr,
+                                        );
+                                        if !failures.is_empty() { *errors.lock().unwrap() = Some(failures.join("; ")); }
+                                        if let Ok(mut m) = strip_meters_relay.lock() {
+                                            *m = meters;
+                                        }
+                                        engine.send(AudioEvent::SetStrips { strips });
+                                    }
+                                    AudioEvent::LoadAudioClips { specs } => {
+                                        let mut loaded = Vec::new();
+                                        for (id, path) in specs {
+                                            match daw_core::audio::load_sample_stereo(
+                                                std::path::Path::new(&path),
+                                                out_sr,
+                                            ) {
+                                                Ok((l, r)) => loaded.push((id, Arc::new(l), Arc::new(r))),
+                                                Err(e) => *errors.lock().unwrap() = Some(format!("audio clip load error {path}: {e}")),
+                                            }
+                                        }
+                                        engine.send(AudioEvent::SetAudioClips { clips: loaded });
+                                    }
+                                    AudioEvent::LoadClapInstances { specs } => {
+                                        relay.load_instances(
+                                            specs,
+                                            out_sr,
+                                            &mut engine,
+                                            &errors,
+                                            &clap_meta_tx,
+                                        );
+                                    }
+                                    AudioEvent::OpenClapEditor { uid, reply } => {
+                                        let _ = reply.send(relay.open_editor(&uid));
+                                    }
+                                    AudioEvent::CloseClapEditor { uid } => {
+                                        relay.close_editor(&uid, &clap_gui_update_tx);
+                                    }
+                                    AudioEvent::CollectClapState { reply } => {
+                                        let blobs = relay
+                                            .handles
+                                            .iter_mut()
+                                            .filter_map(|(uid, h)| h.collect_state().map(|b| (uid.clone(), b)))
+                                            .collect();
+                                        let _ = reply.send(blobs);
+                                    }
+                                    other => engine.send(other),
+                                }
+                            }
                             for (uid, proc_) in clap_garbage_rx.try_iter() {
-                                if let Some(mut h) = retiring.take(&uid) {
+                                if let Some(mut h) = relay.retiring.take(&uid) {
                                     h.deactivate(proc_);
                                 }
                             }
-                            let ev = match ev {
-                                AudioEvent::Scheduled(event) => {
-                                    engine.schedule_at = Some((event.frame, event.generation));
-                                    event.event
-                                }
-                                other => { engine.schedule_at = None; other }
-                            };
-                            match ev {
-                                AudioEvent::LoadStrips { specs } => {
-                                    *errors.lock().unwrap() = None;
-                                    let (strips, meters, failures) = daw_core::audio::mixer::build_strips_report(
-                                        &specs, &sf2_clone, out_sr,
-                                    );
-                                    if !failures.is_empty() { *errors.lock().unwrap() = Some(failures.join("; ")); }
-                                    if let Ok(mut m) = strip_meters_relay.lock() {
-                                        *m = meters;
-                                    }
-                                    engine.send(AudioEvent::SetStrips { strips });
-                                }
-                                AudioEvent::LoadAudioClips { specs } => {
-                                    let mut loaded = Vec::new();
-                                    for (id, path) in specs {
-                                        match daw_core::audio::load_wav_stereo(
-                                            std::path::Path::new(&path),
-                                            out_sr,
-                                        ) {
-                                            Ok((l, r)) => loaded.push((id, Arc::new(l), Arc::new(r))),
-                                            Err(e) => *errors.lock().unwrap() = Some(format!("audio clip load error {path}: {e}")),
-                                        }
-                                    }
-                                    engine.send(AudioEvent::SetAudioClips { clips: loaded });
-                                }
-                                AudioEvent::LoadClapInstances { specs } => {
-                                    {
-                                        let mut error = errors.lock().unwrap();
-                                        if error.as_deref().is_some_and(|message| message.starts_with("plugin ")) {
-                                            *error = None;
-                                        }
-                                    }
-                                    // A changed bundle, plugin or saved state (a loaded
-                                    // patch) rebuilds that slot's instance only.
-                                    let desired: std::collections::HashMap<String, daw_core::audio::clap::SlotFingerprint> = specs
-                                        .iter()
-                                        .map(|sp| (sp.uid.clone(), daw_core::audio::clap::slot_fingerprint(sp)))
-                                        .collect();
-                                    // Retire gone/changed instances (processor
-                                    // comes back via the garbage channel).
-                                    let stale: Vec<String> = clap_fps
-                                        .iter()
-                                        .filter(|(uid, fp)| desired.get(*uid) != Some(fp))
-                                        .map(|(uid, _)| uid.clone())
-                                        .collect();
-                                    for uid in stale {
-                                        clap_fps.remove(&uid);
-                                        if let Some(h) = clap_handles.remove(&uid) {
-                                            retiring.retire(&uid, h);
-                                        }
-                                        clap_params.remove(&uid);
-                                        engine.send(AudioEvent::RemoveClapInstance { uid });
-                                    }
-                                    // Build the new ones.
-                                    for spec in specs {
-                                        if clap_fps.contains_key(&spec.uid) {
-                                            let previous = clap_params.get(&spec.uid).map(Vec::as_slice).unwrap_or(&[]);
-                                            if let Some(handle) = clap_handles.get(&spec.uid) {
-                                                for (param_id, value) in daw_core::audio::clap::parameter_updates(previous, &spec.params, &handle.param_infos) {
-                                                    engine.send(AudioEvent::SetClapParam { uid: spec.uid.clone(), param_id, value });
-                                                }
-                                            }
-                                            clap_params.insert(spec.uid.clone(), spec.params.clone());
-                                            continue;
-                                        }
-                                        match daw_core::audio::clap::ClapInstance::from_spec(&spec, out_sr) {
-                                            Ok(mut inst) => {
-                                                let processor = inst.processor.take().unwrap();
-                                                let _ = clap_meta_tx.try_send((
-                                                    spec.uid.clone(),
-                                                    inst.handle.name.clone(),
-                                                    inst.handle.param_infos.clone(),
-                                                ));
-                                                clap_params.insert(spec.uid.clone(), spec.params.clone());
-                                                clap_fps.insert(spec.uid.clone(), daw_core::audio::clap::slot_fingerprint(&spec));
-                                                clap_handles.insert(spec.uid.clone(), inst.handle);
-                                                engine.send(AudioEvent::AddClapInstance { uid: spec.uid, processor });
-                                            }
-                                            Err(e) => { *errors.lock().unwrap() = Some(format!("plugin {}: {e}", spec.uid)); },
-                                        }
-                                    }
-                                }
-                                AudioEvent::CollectClapState { reply } => {
-                                    let blobs = clap_handles
-                                        .iter_mut()
-                                        .filter_map(|(uid, h)| h.collect_state().map(|b| (uid.clone(), b)))
-                                        .collect();
-                                    let _ = reply.send(blobs);
-                                }
-                                other => engine.send(other),
-                            }
+                            relay.pump_and_sync(&clap_gui_update_tx);
                         }
+                        relay.editor_host.close_all(&mut relay.handles);
                     }
                     Err(e) => {
                         *errors.lock().unwrap() = Some(format!("audio engine init failed: {e}"));
@@ -299,6 +335,8 @@ impl Host {
             audio_ev_tx,
             playback_tick,
             vis_buf,
+            vis_tap_target,
+            track_vis_buf,
             midi_ev_rx,
             midi_channel,
             midi_device,
@@ -307,6 +345,7 @@ impl Host {
             _midi_handle: midi_handle,
             keylab_daw: None,
             sample_rate,
+            audio_buffer_frames,
             transport_state,
             roll_start_tick,
             capture: None,
@@ -317,8 +356,29 @@ impl Host {
             master_meter,
             return_meters,
             clap_meta_rx,
+            clap_gui_update_rx,
             take_gate,
         }
+    }
+
+    /// Open a native graphical editor window for live CLAP slot `uid`.
+    pub fn open_clap_editor(&self, uid: &str, timeout: Duration) -> Result<(), String> {
+        let (tx, rx) = bounded(1);
+        self.audio_ev_tx
+            .try_send(AudioEvent::OpenClapEditor {
+                uid: uid.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| "audio engine is disconnected".to_string())?;
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("timed out opening plugin editor".to_string()))
+    }
+
+    /// Close the native editor window for CLAP slot `uid`, if open.
+    pub fn close_clap_editor(&self, uid: &str) {
+        let _ = self.audio_ev_tx.try_send(AudioEvent::CloseClapEditor {
+            uid: uid.to_string(),
+        });
     }
 
     /// Round-trip state collection from live CLAP instances (relay thread).
@@ -335,23 +395,17 @@ impl Host {
             let source = cfg.input_device.as_deref().and_then(alsa_card_id)
                 .and_then(|card| server_nodes_for_card(card).0);
             let route = AudioInputRoute::resolve(cfg.input_device.as_deref(), source.as_deref(), cfg.input_channels);
-            let mut cs = CaptureStream::open_routed(
+            let mut cs = CaptureStream::open_routed_with_buffer(
                 cfg.input_device.as_deref(),
                 source.as_deref(),
                 route.server_channels(),
                 cfg.input_channels,
                 Arc::clone(&self.take_gate),
                 Arc::clone(&self.roll_start_tick),
+                self.audio_buffer_frames,
             )?;
             if recording_source.uses_guitar(self.guitar_input.as_ref() == Some(&route)) {
-              if let Some(slot) = cfg.guitar.active_ampforge()? {
-                cs.set_plugin(slot)?;
-              } else {
-                let ir = if cfg.guitar.amp.cabinet == daw_core::audio::amp::Cabinet::Ir {
-                    crate::cabinet::build_ir(&cfg.guitar, cs.sample_rate)?
-                } else { Vec::new() };
-                cs.set_guitar(Some(cfg.guitar.amp), &ir);
-              }
+                set_capture_rig(&mut cs, Some(&cfg.guitar))?;
             }
             // Show the logical interface, even when the sound server owns it.
             if let Some(name) = &cfg.input_device { cs.device_name = name.clone(); }
@@ -382,6 +436,12 @@ impl Host {
                 "this channel is already playing through an audio track's Monitor. Choose a different guitar input or turn that track monitor off"
             );
         }
+        let slot = cfg.guitar.active_ampforge()?;
+        let capture = if slot.is_none() {
+            cfg.guitar.nam_path.as_deref().map(crate::nam::read_capture).transpose()?
+        } else {
+            None
+        };
         self.stop_monitor(); // release the devices before reopening them
         let mc = MonitorConfig {
             input_device: input.device.clone(),
@@ -392,8 +452,10 @@ impl Host {
             server_sink: if cfg.guitar.output_same_as_input { sink } else { None },
             server_source: source,
         };
-        let stream = if let Some(slot) = cfg.guitar.active_ampforge()? {
+        let stream = if let Some(slot) = slot {
             MonitorStream::open_plugin(&mc, slot, bpm)?
+        } else if let Some(capture) = capture.as_deref() {
+            MonitorStream::open_nam(&mc, cfg.guitar.amp, capture)?
         } else { MonitorStream::open(&mc, cfg.guitar.amp, None)? };
         if !cfg.guitar.ampforge_enabled && (cfg.guitar.ir_path.is_some() || cfg.guitar.cabinet.secondary_ir_path.is_some()) {
             // A missing or unreadable IR leaves the built-in cabinet in use.
@@ -620,6 +682,352 @@ pub fn load_cabinet_ir(path: &std::path::Path, sample_rate: u32) -> anyhow::Resu
     Ok(ir)
 }
 
+const CLAP_DIRTY_SETTLE: Duration = Duration::from_millis(250);
+const CLAP_DRAG_MAX_INTERVAL: Duration = Duration::from_millis(1000);
+const CLAP_IDLE_PERIODIC: Duration = Duration::from_millis(1500);
+const CLAP_CLOSE_ECHO_GRACE: Duration = Duration::from_millis(500);
+const CLAP_KNOWN_DIGEST_CAP: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestDecision {
+    Match,
+    InFlightEcho,
+    Stale,
+}
+
+#[derive(Default)]
+struct ClapSyncTracker {
+    known_digests: std::collections::VecDeque<Option<u64>>,
+    dirty_since: Option<std::time::Instant>,
+    last_dirty: Option<std::time::Instant>,
+    last_sync: Option<std::time::Instant>,
+    closed_at: Option<std::time::Instant>,
+}
+
+impl ClapSyncTracker {
+    fn with_initial_digest(digest: Option<u64>) -> Self {
+        let mut known_digests = std::collections::VecDeque::with_capacity(8);
+        known_digests.push_back(digest);
+        Self {
+            known_digests,
+            ..Default::default()
+        }
+    }
+
+    fn record_dirty(&mut self, now: std::time::Instant) {
+        self.last_dirty = Some(now);
+        self.dirty_since.get_or_insert(now);
+    }
+
+    fn should_sync(
+        &self,
+        now: std::time::Instant,
+        editor_open: bool,
+        in_gesture: bool,
+        just_closed: bool,
+    ) -> bool {
+        if just_closed {
+            return true;
+        }
+        if let Some(started) = self.dirty_since {
+            let settled = !in_gesture
+                && self
+                    .last_dirty
+                    .is_some_and(|t| now.duration_since(t) >= CLAP_DIRTY_SETTLE);
+            let drag_anchor = self.last_sync.map_or(started, |s| s.max(started));
+            let drag_tick = now.duration_since(drag_anchor) >= CLAP_DRAG_MAX_INTERVAL;
+            return settled || drag_tick;
+        }
+        editor_open
+            && !in_gesture
+            && self
+                .last_sync
+                .is_none_or(|t| now.duration_since(t) >= CLAP_IDLE_PERIODIC)
+    }
+
+    fn record_sync(&mut self, now: std::time::Instant, digest: Option<u64>) {
+        self.dirty_since = None;
+        self.last_dirty = None;
+        self.last_sync = Some(now);
+        if self.known_digests.back().copied() != Some(digest) {
+            if self.known_digests.len() >= CLAP_KNOWN_DIGEST_CAP {
+                self.known_digests.pop_front();
+            }
+            self.known_digests.push_back(digest);
+        }
+    }
+
+    fn mark_opened(&mut self, current_digest: Option<u64>) {
+        self.closed_at = None;
+        if self.known_digests.is_empty() {
+            self.known_digests.push_back(current_digest);
+        }
+    }
+
+    fn mark_closed(&mut self, now: std::time::Instant) {
+        self.closed_at = Some(now);
+    }
+
+    fn in_close_grace(&self, now: std::time::Instant) -> bool {
+        self.closed_at
+            .is_some_and(|t| now.duration_since(t) <= CLAP_CLOSE_ECHO_GRACE)
+    }
+
+    /// Classify an incoming `LoadClapInstances` state digest against the live slot.
+    /// In-flight state echoes emitted from the plugin's own GUI are ignored while
+    /// the editor is open (or within close grace), preventing mid-drag teardowns
+    /// without blocking external preset loads or Undo past acknowledged states.
+    fn classify_desired_digest(
+        &mut self,
+        current_digest: Option<u64>,
+        desired_digest: Option<u64>,
+        editor_open: bool,
+        now: std::time::Instant,
+    ) -> DigestDecision {
+        if desired_digest == current_digest {
+            if !editor_open {
+                self.closed_at = None;
+            }
+            self.known_digests.clear();
+            self.known_digests.push_back(current_digest);
+            return DigestDecision::Match;
+        }
+        let echo_window = editor_open || self.in_close_grace(now);
+        if echo_window {
+            if let Some(idx) = self.known_digests.iter().position(|d| *d == desired_digest) {
+                self.known_digests.drain(..idx);
+                return DigestDecision::InFlightEcho;
+            }
+        } else {
+            self.closed_at = None;
+            self.known_digests.clear();
+            self.known_digests.push_back(current_digest);
+        }
+        DigestDecision::Stale
+    }
+}
+
+#[derive(Default)]
+struct ClapRelayState {
+    handles: std::collections::HashMap<String, daw_core::audio::clap::ClapHandle>,
+    fps: std::collections::HashMap<String, daw_core::audio::clap::SlotFingerprint>,
+    params: std::collections::HashMap<String, Vec<(u32, f64)>>,
+    trackers: std::collections::HashMap<String, ClapSyncTracker>,
+    retiring: Retiring<daw_core::audio::clap::ClapHandle>,
+    editor_host: crate::clap_window::ClapEditorHost,
+}
+
+impl ClapRelayState {
+    fn open_editor(&mut self, uid: &str) -> Result<(), String> {
+        let Some(handle) = self.handles.get_mut(uid) else {
+            return Err(format!("plugin {uid} is not loaded yet"));
+        };
+        let res = self.editor_host.open(uid, handle);
+        if res.is_ok() {
+            let current_digest = self.fps.get(uid).and_then(|fp| fp.state_digest);
+            self.trackers
+                .entry(uid.to_string())
+                .or_insert_with(|| ClapSyncTracker::with_initial_digest(current_digest))
+                .mark_opened(current_digest);
+        }
+        res
+    }
+
+    fn close_editor(
+        &mut self,
+        uid: &str,
+        clap_gui_update_tx: &Sender<daw_core::audio::clap::ClapGuiUpdate>,
+    ) {
+        self.sync_slot(uid, clap_gui_update_tx);
+        if let Some(handle) = self.handles.get_mut(uid) {
+            self.editor_host.close(uid, handle);
+        }
+        if let Some(tracker) = self.trackers.get_mut(uid) {
+            tracker.mark_closed(std::time::Instant::now());
+        }
+    }
+
+    fn load_instances(
+        &mut self,
+        specs: Vec<daw_core::audio::clap::ClapSlotSpec>,
+        out_sr: u32,
+        engine: &mut daw_core::audio::AudioEngine,
+        errors: &Arc<Mutex<Option<String>>>,
+        clap_meta_tx: &Sender<daw_core::audio::clap::ClapSlotMeta>,
+    ) {
+        {
+            let mut error = errors.lock().unwrap();
+            if error.as_deref().is_some_and(|message| message.starts_with("plugin ")) {
+                *error = None;
+            }
+        }
+        let now = std::time::Instant::now();
+        let desired: std::collections::HashMap<String, daw_core::audio::clap::SlotFingerprint> = specs
+            .iter()
+            .map(|sp| (sp.uid.clone(), daw_core::audio::clap::slot_fingerprint(sp)))
+            .collect();
+        let mut stale = Vec::new();
+        let mut echoed_uids = std::collections::HashSet::new();
+        for (uid, fp) in &self.fps {
+            match desired.get(uid) {
+                None => stale.push(uid.clone()),
+                Some(desired_fp) if desired_fp.path != fp.path || desired_fp.id != fp.id => {
+                    stale.push(uid.clone());
+                }
+                Some(desired_fp) => {
+                    let editor_open = self.editor_host.is_open(uid);
+                    let tracker = self
+                        .trackers
+                        .entry(uid.clone())
+                        .or_insert_with(|| ClapSyncTracker::with_initial_digest(fp.state_digest));
+                    match tracker.classify_desired_digest(
+                        fp.state_digest,
+                        desired_fp.state_digest,
+                        editor_open,
+                        now,
+                    ) {
+                        DigestDecision::Match => {}
+                        DigestDecision::InFlightEcho => {
+                            echoed_uids.insert(uid.clone());
+                        }
+                        DigestDecision::Stale => {
+                            stale.push(uid.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for uid in stale {
+            self.fps.remove(&uid);
+            self.trackers.remove(&uid);
+            if let Some(mut h) = self.handles.remove(&uid) {
+                self.editor_host.close(&uid, &mut h);
+                self.retiring.retire(&uid, h);
+            }
+            self.params.remove(&uid);
+            engine.send(AudioEvent::RemoveClapInstance { uid });
+        }
+        for spec in specs {
+            if self.fps.contains_key(&spec.uid) {
+                if echoed_uids.contains(&spec.uid) {
+                    continue;
+                }
+                let mut next_params = spec.params.clone();
+                next_params.sort_unstable_by_key(|(id, _)| *id);
+                let previous = self.params.get(&spec.uid).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(handle) = self.handles.get(&spec.uid) {
+                    for (param_id, value) in daw_core::audio::clap::parameter_updates(
+                        previous,
+                        &next_params,
+                        &handle.param_infos,
+                    ) {
+                        engine.send(AudioEvent::SetClapParam {
+                            uid: spec.uid.clone(),
+                            param_id,
+                            value,
+                        });
+                    }
+                }
+                self.params.insert(spec.uid.clone(), next_params);
+                continue;
+            }
+            match daw_core::audio::clap::ClapInstance::from_live_spec(&spec, out_sr) {
+                Ok(mut inst) => {
+                    let processor = inst.processor.take().unwrap();
+                    let has_editor = inst.handle.has_editor();
+                    let _ = clap_meta_tx.try_send(daw_core::audio::clap::ClapSlotMeta {
+                        uid: spec.uid.clone(),
+                        name: inst.handle.name.clone(),
+                        params: inst.handle.param_infos.clone(),
+                        has_editor,
+                    });
+                    let mut initial_params = spec.params.clone();
+                    initial_params.sort_unstable_by_key(|(id, _)| *id);
+                    let fp = daw_core::audio::clap::slot_fingerprint(&spec);
+                    self.trackers.insert(
+                        spec.uid.clone(),
+                        ClapSyncTracker::with_initial_digest(fp.state_digest),
+                    );
+                    self.params.insert(spec.uid.clone(), initial_params);
+                    self.fps.insert(spec.uid.clone(), fp);
+                    self.handles.insert(spec.uid.clone(), inst.handle);
+                    engine.send(AudioEvent::AddClapInstance { uid: spec.uid, processor });
+                }
+                Err(e) => {
+                    *errors.lock().unwrap() = Some(format!("plugin {}: {e}", spec.uid));
+                }
+            }
+        }
+    }
+
+    fn pump_and_sync(&mut self, clap_gui_update_tx: &Sender<daw_core::audio::clap::ClapGuiUpdate>) {
+        let closed_uids = self.editor_host.poll(&mut self.handles);
+        let now = std::time::Instant::now();
+        let uids: Vec<String> = self.handles.keys().cloned().collect();
+        for uid in uids {
+            let (dirty, open, in_gesture) = {
+                let Some(handle) = self.handles.get_mut(&uid) else { continue };
+                (handle.pump(), handle.is_editor_open(), handle.in_param_gesture())
+            };
+            let current_digest = self.fps.get(&uid).and_then(|fp| fp.state_digest);
+            let tracker = self
+                .trackers
+                .entry(uid.clone())
+                .or_insert_with(|| ClapSyncTracker::with_initial_digest(current_digest));
+            if dirty {
+                tracker.record_dirty(now);
+            }
+            let just_closed = closed_uids.contains(&uid);
+            if tracker.should_sync(now, open, in_gesture, just_closed) {
+                self.sync_slot(&uid, clap_gui_update_tx);
+            }
+            if just_closed {
+                if let Some(tracker) = self.trackers.get_mut(&uid) {
+                    tracker.mark_closed(now);
+                }
+            }
+        }
+    }
+
+    fn sync_slot(
+        &mut self,
+        uid: &str,
+        clap_gui_update_tx: &Sender<daw_core::audio::clap::ClapGuiUpdate>,
+    ) {
+        let Some(handle) = self.handles.get_mut(uid) else { return };
+        let blob = handle.collect_state();
+        let params = handle.snapshot_params();
+        let now = std::time::Instant::now();
+
+        let cur_fp = self.fps.get(uid);
+        let next_digest = match blob.as_deref() {
+            Some(bytes) => daw_core::audio::clap::state_digest(Some(bytes)),
+            None => cur_fp.and_then(|fp| fp.state_digest),
+        };
+        let state_changed = cur_fp.is_some_and(|fp| fp.state_digest != next_digest);
+        let params_changed = self.params.get(uid).is_some_and(|prev| *prev != params);
+
+        let fallback_digest = cur_fp.and_then(|fp| fp.state_digest);
+        self.trackers
+            .entry(uid.to_string())
+            .or_insert_with(|| ClapSyncTracker::with_initial_digest(fallback_digest))
+            .record_sync(now, next_digest);
+
+        if !state_changed && !params_changed {
+            return;
+        }
+        if let Some(fp) = self.fps.get_mut(uid) {
+            fp.state_digest = next_digest;
+        }
+        self.params.insert(uid.to_string(), params.clone());
+        let _ = clap_gui_update_tx.try_send(daw_core::audio::clap::ClapGuiUpdate {
+            uid: uid.to_string(),
+            state: blob,
+            params,
+        });
+    }
+}
+
 #[cfg(feature = "test-support")]
 impl Host {
     /// Device-free host for frontend integration tests. Receivers let tests
@@ -629,19 +1037,23 @@ impl Host {
         let (audio_ev_tx, audio) = unbounded();
         let (midi_tx, midi_ev_rx) = unbounded();
         let (_, clap_meta_rx) = unbounded();
+        let (_, clap_gui_update_rx) = unbounded();
         (Self {
             session: None,
             engine_error: Default::default(),
             cmd_tx, audio_ev_tx,
             playback_tick: Default::default(),
             vis_buf: Default::default(),
+            vis_tap_target: Arc::new(AtomicU8::new(daw_core::audio::mixer::VIS_TAP_NONE)),
+            track_vis_buf: Default::default(),
             midi_ev_rx, midi_channel: Default::default(), midi_device: None,
             midi_map: Arc::new(MidiMap::default()), midi_tx, _midi_handle: None, keylab_daw: None,
             sample_rate: Arc::new(AtomicU32::new(44100)),
+            audio_buffer_frames: None,
             transport_state: Default::default(), roll_start_tick: Default::default(),
             capture: None, capture_input: None, monitor: None, guitar_input: None, strip_meters: Default::default(),
             master_meter: Default::default(), return_meters: Default::default(),
-            clap_meta_rx, take_gate: Default::default(),
+            clap_meta_rx, clap_gui_update_rx, take_gate: Default::default(),
         }, commands, audio)
     }
 }
@@ -719,5 +1131,92 @@ mod retiring_tests {
         assert_eq!(r.take("c1"), Some("second"));
         assert_eq!(r.take("c1"), None);
         assert_eq!(r.take("c2"), Some("other"));
+    }
+}
+
+#[cfg(test)]
+mod clap_sync_tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_echo_is_ignored_while_external_state_and_post_close_undo_reload() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = ClapSyncTracker::with_initial_digest(Some(100));
+        tracker.mark_opened(Some(100));
+        tracker.record_sync(t0 + Duration::from_millis(260), Some(200));
+        tracker.record_sync(t0 + Duration::from_millis(520), Some(300));
+
+        // While editor is live at D2 (300), delayed echoes of D0 (100) and D1 (200)
+        // must not tear down the editor, while an external digest (999) does reload.
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(100), true, t0 + Duration::from_millis(550)),
+            DigestDecision::InFlightEcho
+        );
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(200), true, t0 + Duration::from_millis(560)),
+            DigestDecision::InFlightEcho
+        );
+        // Once D1 superseded D0, D0 is pruned so Undo back to D0 reloads.
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(100), true, t0 + Duration::from_millis(570)),
+            DigestDecision::Stale
+        );
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(999), true, t0 + Duration::from_millis(580)),
+            DigestDecision::Stale
+        );
+
+        // Immediately after closing, D1 within grace is still an echo, whereas
+        // acknowledging final D2 (300) resets history so Undo back to D1 reloads.
+        let close_at = t0 + Duration::from_millis(600);
+        tracker.mark_closed(close_at);
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(200), false, close_at + Duration::from_millis(100)),
+            DigestDecision::InFlightEcho
+        );
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(300), false, close_at + Duration::from_millis(150)),
+            DigestDecision::Match
+        );
+        assert_eq!(
+            tracker.classify_desired_digest(Some(300), Some(200), false, close_at + Duration::from_millis(200)),
+            DigestDecision::Stale
+        );
+
+        // Once close grace expires without an explicit ack, any mismatch reloads too.
+        tracker.record_sync(close_at + Duration::from_millis(250), Some(400));
+        tracker.mark_closed(close_at + Duration::from_millis(260));
+        assert_eq!(
+            tracker.classify_desired_digest(Some(400), Some(300), false, close_at + Duration::from_millis(900)),
+            DigestDecision::Stale
+        );
+    }
+
+    #[test]
+    fn debounce_skips_mid_drag_60hz_flood_and_flushes_on_settle_or_close() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = ClapSyncTracker::with_initial_digest(Some(1));
+        tracker.mark_opened(Some(1));
+
+        // Initial 16 ms drag tick: no immediate state save while gesture is active.
+        tracker.record_dirty(t0);
+        assert!(!tracker.should_sync(t0 + Duration::from_millis(16), true, true, false));
+        // Even 300 ms later while still actively in a gesture and < 1000 ms since last_sync,
+        // wait until drag interval elapses or gesture ends.
+        assert!(!tracker.should_sync(t0 + Duration::from_millis(300), true, true, false));
+        // Closing always flushes immediately.
+        assert!(tracker.should_sync(t0 + Duration::from_millis(300), false, true, true));
+
+        // Once gesture ends and dirty has settled for 250 ms, sync triggers.
+        tracker.record_sync(t0 + Duration::from_millis(300), Some(2));
+        tracker.record_dirty(t0 + Duration::from_millis(400));
+        assert!(!tracker.should_sync(t0 + Duration::from_millis(500), true, false, false));
+        assert!(tracker.should_sync(t0 + Duration::from_millis(660), true, false, false));
+
+        // While continuously in a gesture (no ParamGestureEnd), still cap at >= 1000 ms.
+        tracker.record_sync(t0 + Duration::from_millis(660), Some(3));
+        tracker.record_dirty(t0 + Duration::from_millis(700));
+        assert!(!tracker.should_sync(t0 + Duration::from_millis(1200), true, true, false));
+        assert!(tracker.should_sync(t0 + Duration::from_millis(1700), true, true, false));
     }
 }

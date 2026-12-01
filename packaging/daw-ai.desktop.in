@@ -3,18 +3,17 @@ Type=Application
 Version=1.0
 Name=daw-ai
 GenericName=Digital Audio Workstation
-Comment=Keyboard-driven, LLM-native DAW (desktop interface)
-# Forces XWayland (unset WAYLAND_DISPLAY) for a normal decorated, resizable window
-# on GNOME/Wayland — same as run-gui.sh. __DAW_AI_BIN__ is filled in by install-desktop.sh.
-Exec=env -u WAYLAND_DISPLAY XMODIFIERS=@im=none GTK_IM_MODULE=none QT_IM_MODULE=none __DAW_AI_BIN__ --gui
-# Working directory = repo root, so the app resolves relative asset paths
-# (assets/GeneralUser.sf2, assets/samples/…) exactly like `cargo run` does.
-# Without this, an icon launch runs from $HOME, the soundfont isn't found, the
-# audio engine never starts, and Play is silent. Filled in by install-desktop.sh.
-Path=__DAW_AI_DIR__
+Comment=LLM-native digital audio workstation
+# Forces XWayland (unset WAYLAND_DISPLAY) for a normal decorated, resizable
+# window on GNOME/Wayland, the same as run-gui.sh. %f is the project file when
+# a .daw.json is opened from the file manager. __DAW_AI_BIN__ is filled in by
+# install-desktop.sh; the binary finds its soundfont next to its install folder.
+Exec=env -u WAYLAND_DISPLAY XMODIFIERS=@im=none GTK_IM_MODULE=none QT_IM_MODULE=none __DAW_AI_BIN__ --gui %f
+TryExec=__DAW_AI_BIN__
 Icon=daw-ai
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 Keywords=daw;audio;music;sequencer;midi;synth;
+MimeType=application/x-daw-ai-project;
 StartupWMClass=daw-ai
 StartupNotify=true

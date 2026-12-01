@@ -27,6 +27,36 @@ use std::sync::Arc;
 /// ALSA. 128 at 48 kHz is a 0.7 ms period and at most 2.7 ms queued.
 pub const BUFFER_CHOICES: [u32; 5] = [64, 128, 256, 512, 1024];
 
+fn buffer_sizes(requested: Option<u32>) -> impl Iterator<Item = cpal::BufferSize> {
+    requested.into_iter()
+        .flat_map(|minimum| BUFFER_CHOICES.into_iter().filter(move |frames| *frames >= minimum))
+        .map(cpal::BufferSize::Fixed)
+        .chain(std::iter::once(cpal::BufferSize::Default))
+}
+
+pub(super) fn open_with_audio_buffer<T>(
+    stream: &str,
+    requested: Option<u32>,
+    mut open: impl FnMut(cpal::BufferSize) -> Result<T>,
+) -> Result<T> {
+    let mut last_error = anyhow::anyhow!("no buffer size tried");
+    for size in buffer_sizes(requested) {
+        match open(size) {
+            Ok(opened) => {
+                if requested.is_some() {
+                    match size {
+                        cpal::BufferSize::Fixed(frames) => eprintln!("audio {stream}: opened with a {frames}-frame buffer request"),
+                        cpal::BufferSize::Default => eprintln!("audio {stream}: fixed buffers were unavailable; using the device default"),
+                    }
+                }
+                return Ok(opened);
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorConfig {
     /// cpal input device name; `None` = system default input.
@@ -85,6 +115,7 @@ fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
 #[derive(Default)]
 pub struct MonitorShared {
     pub sample_rate: AtomicU32,
+    dsp_latency: AtomicU32,
     /// Frames per input / output callback, as delivered by the device.
     pub in_period: AtomicU32,
     pub out_period: AtomicU32,
@@ -111,6 +142,7 @@ pub struct MonitorShared {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorStats {
     pub sample_rate: u32,
+    pub dsp_latency: u32,
     pub in_period: u32,
     pub out_period: u32,
     pub out_buffer: u32,
@@ -127,7 +159,7 @@ impl MonitorStats {
     /// interface's own converter and USB delay (typically 1–3 ms) is extra.
     pub fn latency_ms(&self) -> f32 {
         if self.sample_rate == 0 { return 0.0; }
-        (self.in_period as f32 + self.ring_fill + self.out_buffer.max(self.out_period) as f32) * 1000.0 / self.sample_rate as f32
+        (self.in_period as f32 + self.ring_fill + self.out_buffer.max(self.out_period) as f32 + self.dsp_latency as f32) * 1000.0 / self.sample_rate as f32
     }
 }
 
@@ -135,6 +167,7 @@ impl MonitorShared {
     pub fn stats(&self) -> MonitorStats {
         MonitorStats {
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
+            dsp_latency: self.dsp_latency.load(Ordering::Relaxed),
             in_period: self.in_period.load(Ordering::Relaxed),
             out_period: self.out_period.load(Ordering::Relaxed),
             out_buffer: self.out_buffer.load(Ordering::Relaxed),
@@ -221,9 +254,12 @@ impl MonitorCore {
         let mut peak = 0f32;
         if let Some(plugin) = self.plugin.as_mut() {
             plugin.process(&mut out[..got]);
+        } else {
+            self.rig.process_block(&mut out[..got]);
+            let latency = if self.rig.settings().amp_on { self.rig.latency_frames() } else { 0 };
+            shared.dsp_latency.store(latency, Ordering::Relaxed);
         }
-        for s in out[..got].iter_mut() {
-            if self.plugin.is_none() { *s = self.rig.process(*s); }
+        for s in &out[..got] {
             peak = peak.max(s.abs());
         }
         shared.out_peak.store(peak.to_bits(), Ordering::Relaxed);
@@ -367,14 +403,18 @@ impl MonitorStream {
     /// sizes are tried in turn, and finally the device default, so monitoring
     /// starts (at a higher latency, visible in the stats) rather than failing.
     pub fn open(config: &MonitorConfig, settings: AmpSettings, ir: Option<Vec<f32>>) -> Result<MonitorStream> {
-        Self::open_dsp(config, settings, ir, None, 120.)
+        Self::open_dsp(config, settings, ir, None, None, 120.)
+    }
+
+    pub fn open_nam(config: &MonitorConfig, settings: AmpSettings, capture: &[u8]) -> Result<MonitorStream> {
+        Self::open_dsp(config, settings, None, Some(capture), None, 120.)
     }
 
     pub fn open_plugin(config: &MonitorConfig, slot: &crate::project::ClapSlot, bpm: f64) -> Result<MonitorStream> {
-        Self::open_dsp(config, AmpSettings::default(), None, Some(slot), bpm)
+        Self::open_dsp(config, AmpSettings::default(), None, None, Some(slot), bpm)
     }
 
-    fn open_dsp(config: &MonitorConfig, settings: AmpSettings, ir: Option<Vec<f32>>, slot: Option<&crate::project::ClapSlot>, bpm: f64) -> Result<MonitorStream> {
+    fn open_dsp(config: &MonitorConfig, settings: AmpSettings, ir: Option<Vec<f32>>, capture: Option<&[u8]>, slot: Option<&crate::project::ClapSlot>, bpm: f64) -> Result<MonitorStream> {
         let host = cpal::default_host();
         // Through the sound server: the system default devices, each stream
         // pointed at its node. Otherwise the named devices (no sound server).
@@ -389,12 +429,10 @@ impl MonitorStream {
         let in_cfg = input_config_at(&in_dev, rate, required)?;
         anyhow::ensure!(required < in_cfg.channels(), "cannot open all {} required guitar input channels", u32::from(required) + 1);
 
-        let mut sizes: Vec<cpal::BufferSize> = BUFFER_CHOICES.iter().copied()
-            .filter(|b| *b >= config.buffer_frames.max(16)).map(cpal::BufferSize::Fixed).collect();
-        sizes.push(cpal::BufferSize::Default);
         let mut last_err = anyhow::anyhow!("no buffer size tried");
-        for size in sizes {
-            match Self::open_with(config, settings, ir.clone(), slot, bpm, &in_dev, &in_cfg, &out_dev, &out_cfg, size) {
+        for size in buffer_sizes(Some(config.buffer_frames)) {
+            let nam = capture.map(|bytes| super::nam::NamModel::load(bytes, rate)).transpose()?;
+            match Self::open_with(config, settings, ir.clone(), nam, slot, bpm, &in_dev, &in_cfg, &out_dev, &out_cfg, size) {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last_err = e,
             }
@@ -403,7 +441,7 @@ impl MonitorStream {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_with(config: &MonitorConfig, settings: AmpSettings, ir: Option<Vec<f32>>, slot: Option<&crate::project::ClapSlot>, bpm: f64,
+    fn open_with(config: &MonitorConfig, settings: AmpSettings, ir: Option<Vec<f32>>, nam: Option<super::nam::NamModel>, slot: Option<&crate::project::ClapSlot>, bpm: f64,
         in_dev: &cpal::Device, in_cfg: &cpal::SupportedStreamConfig,
         out_dev: &cpal::Device, out_cfg: &cpal::SupportedStreamConfig, size: cpal::BufferSize) -> Result<MonitorStream> {
         let rate = out_cfg.sample_rate().0;
@@ -422,6 +460,7 @@ impl MonitorStream {
         let mut core = MonitorCore::new(rate);
         core.plugin = processor;
         core.rig_mut().set(settings);
+        if let Some(nam) = nam { core.rig_mut().set_nam(nam); }
         if let Some(ir) = ir { core.rig_mut().set_ir(&ir); }
 
         // Room for a long stall; steady state holds about one input period.
@@ -473,10 +512,28 @@ impl MonitorStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_buffer_request_uses_larger_sizes_when_the_device_refuses() {
+        use cpal::BufferSize::{Default, Fixed};
+
+        let mut attempts = Vec::new();
+        let selected = open_with_audio_buffer("test", Some(256), |size| {
+            attempts.push(size);
+            if matches!(size, Fixed(256)) {
+                anyhow::bail!("buffer refused");
+            }
+            Ok(size)
+        }).unwrap();
+        assert_eq!(selected, Fixed(512));
+        assert_eq!(attempts, [Fixed(256), Fixed(512)]);
+        assert_eq!(buffer_sizes(None).collect::<Vec<_>>(), [Default]);
+        assert_eq!(buffer_sizes(Some(1024)).collect::<Vec<_>>(), [Fixed(1024), Default]);
+    }
     use crate::audio::amp::Cabinet;
     use ringbuf::traits::Observer;
 
-    const CLEAN: AmpSettings = AmpSettings { amp_on: false, gain: 0.0, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.0, cabinet: Cabinet::Off, pedals: super::super::pedals::PedalSettings::BYPASSED };
+    const CLEAN: AmpSettings = AmpSettings { amp_on: false, gain: 0.0, bass: 0.5, mid: 0.5, treble: 0.5, level: 0.5, gate: 0.0, cabinet: Cabinet::Off, pedals: super::super::pedals::PedalSettings::BYPASSED, routing: super::super::amp::GuitarRouting::DEFAULT };
 
     fn core() -> MonitorCore { let mut c = MonitorCore::new(48000); c.rig_mut().set(CLEAN); c }
 
@@ -552,7 +609,7 @@ mod tests {
 
     #[test]
     fn reported_latency_is_period_plus_cushion_plus_output_queue() {
-        let s = MonitorStats { sample_rate: 48000, in_period: 32, out_period: 32, out_buffer: 128, ring_fill: 32.0,
+        let s = MonitorStats { sample_rate: 48000, dsp_latency: 0, in_period: 32, out_period: 32, out_buffer: 128, ring_fill: 32.0,
             underruns: 0, dropped_frames: 0, in_peak: 0.0, out_peak: 0.0, in_clipped: false };
         assert!((s.latency_ms() - 4.0).abs() < 0.01, "{}", s.latency_ms());
     }

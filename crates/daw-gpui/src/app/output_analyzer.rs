@@ -5,18 +5,18 @@ use daw_core::dsp::output::{
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-struct AnalyzerColors {
-    signal: u32,
-    right: u32,
-    screen: u32,
-    grid: u32,
-    scanline: u32,
-    fill: u32,
-    readout: u32,
+pub(super) struct AnalyzerColors {
+    pub(super) signal: u32,
+    pub(super) right: u32,
+    pub(super) screen: u32,
+    pub(super) grid: u32,
+    pub(super) scanline: u32,
+    pub(super) fill: u32,
+    pub(super) readout: u32,
 }
 
 impl AnalyzerColors {
-    const DARK: Self = Self {
+    pub(super) const DARK: Self = Self {
         signal: 0x9ef6ba,
         right: 0xffce81,
         screen: 0x101a16,
@@ -26,7 +26,7 @@ impl AnalyzerColors {
         readout: 0x8bb49c,
     };
 
-    const LIGHT: Self = Self {
+    pub(super) const LIGHT: Self = Self {
         signal: 0x21653b,
         right: 0x975012,
         screen: 0xf5faf6,
@@ -37,13 +37,86 @@ impl AnalyzerColors {
     };
 }
 
-const FREQ_TICKS: [(f32, &str); 5] = [
+pub(super) const FREQ_TICKS: [(f32, &str); 5] = [
     (30.0, "30 Hz"),
     (100.0, "100"),
     (1000.0, "1k"),
     (10_000.0, "10k"),
     (20_000.0, "20k"),
 ];
+
+pub(super) struct TrackAnalyzerView {
+    analyzer: Option<OutputAnalyzer>,
+    samples: Vec<[f32; 2]>,
+    analysis: OutputAnalysis,
+    updated: Option<Instant>,
+    last_target: u8,
+}
+
+impl Default for TrackAnalyzerView {
+    fn default() -> Self {
+        Self {
+            analyzer: None,
+            samples: Vec::new(),
+            analysis: OutputAnalysis::default(),
+            updated: None,
+            last_target: daw_core::audio::mixer::VIS_TAP_NONE,
+        }
+    }
+}
+
+impl TrackAnalyzerView {
+    pub(super) fn poll(&mut self, host: &Host, target: u8) -> bool {
+        let mut changed = false;
+        if target != self.last_target {
+            self.last_target = target;
+            host.vis_tap_target.store(target, Ordering::Relaxed);
+            if let Ok(mut history) = host.track_vis_buf.try_lock() {
+                history.clear();
+            }
+            self.samples.clear();
+            self.analysis = OutputAnalysis::default();
+            self.updated = None;
+            changed = true;
+        }
+        if target == daw_core::audio::mixer::VIS_TAP_NONE {
+            return changed;
+        }
+        if !changed
+            && self
+                .updated
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(65))
+        {
+            return false;
+        }
+        let rate = host.sample_rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return changed;
+        }
+        let Ok(history) = host.track_vis_buf.try_lock() else {
+            return changed;
+        };
+        self.samples.clear();
+        self.samples.extend(history.recent((rate as usize / 4).max(1024)));
+        drop(history);
+        for sample in self.samples.iter_mut().flatten() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
+        self.updated = Some(Instant::now());
+        let previous = self.analysis.rms;
+        self.analysis = self
+            .analyzer
+            .get_or_insert_with(OutputAnalyzer::default)
+            .analyze(&self.samples, rate);
+        changed || self.analysis.rms >= 0.0002 || previous >= 0.0002
+    }
+
+    pub(super) fn analysis(&self) -> &OutputAnalysis {
+        &self.analysis
+    }
+}
 
 #[derive(Default)]
 pub(super) struct OutputAnalyzerView {
@@ -54,6 +127,10 @@ pub(super) struct OutputAnalyzerView {
 }
 
 impl OutputAnalyzerView {
+    pub(super) fn analysis(&self) -> &OutputAnalysis {
+        &self.analysis
+    }
+
     pub(super) fn poll(&mut self, host: &Host) -> bool {
         if self
             .updated
@@ -221,7 +298,7 @@ fn readout(colors: AnalyzerColors, label: &'static str, value: String) -> gpui::
         .child(div().text_size(px(13.)).child(value))
 }
 
-fn level_db(amplitude: f32) -> String {
+pub(super) fn level_db(amplitude: f32) -> String {
     if amplitude > 0.0001 {
         format!("{:+.1} dBFS", 20.0 * amplitude.log10())
     } else {
@@ -238,7 +315,7 @@ fn plot_heading(colors: AnalyzerColors, title: &'static str) -> gpui::Div {
         .child(div().flex_1().text_color(rgb(colors.signal)).child(title))
 }
 
-fn fill_plot(
+pub(super) fn fill_plot(
     window: &mut Window,
     bounds: Bounds<gpui::Pixels>,
     x: f32,
@@ -252,7 +329,7 @@ fn fill_plot(
     window.paint_quad(gpui::fill(Bounds::new(origin, dimensions), rgb(color)));
 }
 
-fn grid(
+pub(super) fn grid(
     colors: AnalyzerColors,
     window: &mut Window,
     bounds: Bounds<gpui::Pixels>,
@@ -333,7 +410,7 @@ fn waveform(colors: AnalyzerColors, samples: Vec<[f32; 2]>, scale: f32) -> impl 
     .flex_shrink_0()
 }
 
-fn frequency_offset(hz: f32) -> f32 {
+pub(super) fn frequency_offset(hz: f32) -> f32 {
     (hz / SPECTRUM_MIN_HZ).ln() / (SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ).ln()
 }
 

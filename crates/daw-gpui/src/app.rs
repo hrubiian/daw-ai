@@ -8,6 +8,8 @@ mod browser;
 mod editors;
 mod effects;
 mod fx_library;
+mod fx_rack;
+mod fx_widgets;
 mod output_analyzer;
 mod guitar;
 mod inputs;
@@ -28,6 +30,7 @@ use gpui::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use theme::{Theme, ON_CLIP};
 
@@ -70,6 +73,12 @@ type PadPick = (String, u8, PathBuf, Option<(u8, u8)>);
 type DeviceScan = (Vec<daw_core::audio::input::InputDeviceInfo>, Vec<String>);
 type WaveformScan = (PathBuf, Vec<(String, Result<(Vec<f32>, f64), String>)>);
 
+struct SampleImport {
+    track: Option<String>,
+    start_sec: f64,
+    result: mpsc::Receiver<Result<(PathBuf, Vec<f32>, f64), String>>,
+}
+
 /// GPUI root view: owns the headless state and the engine `Host`.
 pub struct DawView {
     st: HeadlessState,
@@ -83,10 +92,9 @@ pub struct DawView {
     /// Set by the background "Load" file dialog; the picked path is drained and
     /// opened each frame.
     load_result: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    /// Set by the background "+WAV" file dialog; drained each frame and added as
-    /// an audio clip on the selected track at the current playhead position.
-    audio_clip_result: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    /// Set by the per-pad "load sample" dialog: (track_id, pitch, wav path),
+    /// A sample picker and decode in progress for the current project.
+    sample_import: Option<SampleImport>,
+    /// Set by the per-pad "load sample" dialog: (track_id, pitch, sample path),
     /// drained each frame into the track's Sampler via `set_sampler_pad`.
     pad_load_result: std::sync::Arc<std::sync::Mutex<Option<PadPick>>>,
     /// Focus handle for the Code tab REPL input.
@@ -106,6 +114,8 @@ pub struct DawView {
     fx_controls_group: Option<&'static str>,
     fx_slot_details: Option<String>,
     output_analyzer: output_analyzer::OutputAnalyzerView,
+    track_analyzer: output_analyzer::TrackAnalyzerView,
+    fx_show_master_spectrum: bool,
     /// Real-time MIDI → piano-roll recorder (records into the open pattern).
     recorder: daw_core::sequencer::MidiRecorder,
     /// True while armed/recording MIDI into the open piano-roll pattern.
@@ -193,7 +203,7 @@ impl DawView {
             export_result: Default::default(),
             export_control: None,
             load_result: Default::default(),
-            audio_clip_result: Default::default(),
+            sample_import: None,
             pad_load_result: Default::default(),
             focus: cx.focus_handle(),
             save_as_result: Default::default(),
@@ -206,6 +216,8 @@ impl DawView {
             fx_controls_group: None,
             fx_slot_details: None,
             output_analyzer: Default::default(),
+            track_analyzer: Default::default(),
+            fx_show_master_spectrum: false,
             recorder: daw_core::sequencer::MidiRecorder::new(),
             midi_recording: false,
             midi_track: None,
@@ -406,6 +418,33 @@ impl DawView {
         }
     }
 
+    /// Toggle global FX bypass (live audition only — does not edit or dirty the project).
+    pub(super) fn toggle_fx_bypass(&mut self) {
+        self.st.fx_bypass = !self.st.fx_bypass;
+        let _ = self.send_command(SequencerCommand::SetFxBypass(self.st.fx_bypass));
+        self.st.set_status(if self.st.fx_bypass {
+            "No FX: all track inserts, plugins, and returns bypassed"
+        } else {
+            "FX enabled"
+        });
+    }
+
+    pub(super) fn no_fx_button(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        self.theme()
+            .cell_btn_with_help(
+                id,
+                "No FX",
+                self.st.fx_bypass,
+                RECORD,
+                "Bypass all track inserts, CLAP effects, and return buses to audition the dry signal"
+                    .into(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_fx_bypass();
+                cx.notify();
+            }))
+    }
+
     /// Send the whole project to the engine as a cycle-quantized live edit.
     fn push_live(&self) {
         self.validate_track_monitor();
@@ -554,6 +593,41 @@ impl DawView {
                 track_id: track_id.to_string(),
                 effects: t.effects.clone(),
             });
+        }
+    }
+
+    /// Set a track effect parameter cleanly (undoable + pushed live to audio engine).
+    fn set_effect_value(&mut self, track_id: &str, param: daw_core::project::EffectParam, value: f32) {
+        self.undo.record("effects", &self.st.project);
+        if self.st.project.set_effect(track_id, param, value) {
+            self.push_effects(track_id);
+        }
+    }
+
+    /// Set a return-bus parameter cleanly (undoable + pushed live to audio engine).
+    fn set_return_value(&mut self, param: daw_core::project::ReturnParam, value: f32) {
+        self.undo.record("return param", &self.st.project);
+        self.st.project.set_return(param, value);
+        self.push_returns();
+    }
+
+    /// Currently active audio tap target for per-track/return spectrum analysis.
+    fn active_vis_tap_target(&self) -> u8 {
+        use daw_core::audio::mixer::{VIS_TAP_DELAY, VIS_TAP_NONE, VIS_TAP_REVERB};
+        if !self.st.fx_window_open {
+            return VIS_TAP_NONE;
+        }
+        match self.st.selected_return {
+            Some(0) => VIS_TAP_REVERB,
+            Some(_) => VIS_TAP_DELAY,
+            None => self
+                .st
+                .selected_track
+                .as_ref()
+                .and_then(|tid| self.st.project.tracks.iter().position(|t| &t.id == tid))
+                .and_then(|idx| u8::try_from(idx).ok())
+                .filter(|&idx| usize::from(idx) < daw_core::audio::mixer::MAX_STRIPS)
+                .unwrap_or(VIS_TAP_NONE),
         }
     }
 
@@ -725,6 +799,7 @@ impl DawView {
         let Some(tid) = self.st.selected_track.clone() else { return };
         self.undo.record("remove clap fx", &self.st.project);
         if self.st.project.remove_clap_fx(&tid, uid) {
+            self.host.close_clap_editor(uid);
             self.st.clap_meta.remove(uid);
             self.push_live();
         }
@@ -738,6 +813,14 @@ impl DawView {
         self.undo.record("clap param", &self.st.project);
         self.st.project.set_clap_param(&uid, param_id, value);
         let _ = self.send_command(SequencerCommand::SetClapParam { uid, param_id, value });
+    }
+
+    fn open_clap_editor(&mut self, uid: &str) {
+        self.undo.record("plugin editor", &self.st.project);
+        match self.host.open_clap_editor(uid, std::time::Duration::from_secs(2)) {
+            Ok(()) => self.st.set_status("Opened plugin editor."),
+            Err(error) => self.st.set_status(format!("Plugin editor: {error}")),
+        }
     }
 
     fn open_flow_editor(&mut self, uid: &str, path: &str, id: &str) {
@@ -785,12 +868,13 @@ impl DawView {
         let theme = self.theme();
         let uid = slot.uid.clone();
         let metadata = self.st.clap_meta.get(&uid);
-        let name = metadata.map(|(name, _)| name.as_str())
+        let name = metadata.map(|meta| meta.name.as_str())
             .or_else(|| self.st.clap_plugins.iter()
                 .find(|plugin| plugin.id == slot.id && plugin.path == slot.path)
                 .map(|plugin| plugin.name.as_str()))
             .unwrap_or(&slot.id);
-        let params = metadata.map_or(&[][..], |(_, params)| params.as_slice());
+        let params = metadata.map_or(&[][..], |meta| meta.params.as_slice());
+        let has_editor = metadata.is_some_and(|meta| meta.has_editor);
         let expanded = self.fx_slot_details.as_ref() == Some(&uid);
 
         let mut header = div()
@@ -818,6 +902,15 @@ impl DawView {
                         cx.notify();
                     })),
             );
+        } else if has_editor {
+            let editor_uid = uid.clone();
+            header = header.child(
+                theme.cell_btn(format!("editor-{uid}"), "Open editor", false, theme.panel_alt)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_clap_editor(&editor_uid);
+                        cx.notify();
+                    })),
+            );
         }
         if removable {
             let uid_x = uid.clone();
@@ -831,6 +924,7 @@ impl DawView {
             );
         }
 
+        let accent = self.accent();
         let rows = params.iter().filter(|_| expanded).map(|info| {
             let cur = slot
                 .params
@@ -839,36 +933,74 @@ impl DawView {
                 .unwrap_or(info.default);
             let stepped=info.stepped;
             let step=if stepped {((info.max-info.min)/20.).round().max(1.)} else {((info.max-info.min)/20.).max(1e-6)};
-            let (uid_d, uid_i, uid_r) = (uid.clone(), uid.clone(), uid.clone());
+            let (uid_k, uid_d, uid_i, uid_r) = (uid.clone(), uid.clone(), uid.clone(), uid.clone());
             let (lo, hi, id, default) = (info.min, info.max, info.id, info.default);
             if info.readonly {
                 return div().flex().gap_2().h(px(26.)).flex_shrink_0().text_color(rgb(theme.text_dim)).child(info.name.clone()).child("Read only");
             }
+            let span = (hi - lo).abs().max(1e-6);
+            let norm = ((cur - lo) / span) as f32;
+            let def_norm = ((default - lo) / span) as f32;
+            let mut kspec = fx_widgets::KnobSpec::new(
+                format!("cpk-{uid}-{id}"),
+                trunc(&info.name, 10),
+                format!("{cur:.2}"),
+                norm,
+                def_norm,
+                accent,
+            );
+            kspec.size = 28.0;
+            let knob = fx_widgets::rotary_knob(
+                theme,
+                kspec,
+                move |this, next_norm| {
+                    let raw = lo + (hi - lo) * f64::from(next_norm);
+                    let value = if stepped { raw.round() } else { raw };
+                    this.nudge_clap_param(uid_k.clone(), id, value.clamp(lo, hi));
+                },
+                cx,
+            );
             div()
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap_2()
-                .h(px(26.)).flex_shrink_0()
-                .child(div().w(px(72.)).flex_shrink_0().whitespace_nowrap().overflow_hidden().text_color(rgb(theme.text_dim)).child(info.name.clone()))
-                .child(theme.cell_btn(format!("cp-{uid}-{id}"), "−", false, theme.panel_alt).on_click(cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
-                    let d=if e.modifiers().shift && !stepped {step/10.} else {step};
-                    let value=if stepped {(cur-d).round()} else {cur-d};
-                    this.nudge_clap_param(uid_d.clone(), id, value.clamp(lo, hi));
-                    cx.notify();
-                })))
-                .child(div().w(px(64.)).flex_shrink_0().whitespace_nowrap().text_color(rgb(theme.text)).child(format!("{cur:.2}")))
-                .child(theme.cell_btn(format!("cp+{uid}-{id}"), "+", false, theme.panel_alt).on_click(cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
-                    let d=if e.modifiers().shift && !stepped {step/10.} else {step};
-                    let value=if stepped {(cur+d).round()} else {cur+d};
-                    this.nudge_clap_param(uid_i.clone(), id, value.clamp(lo, hi));
-                    cx.notify();
-                })))
-                .child(theme.cell_btn(format!("cp-reset-{uid}-{id}"),"Reset",false,theme.panel_alt).on_click(cx.listener(move |this,_,_,cx| {
-                    this.nudge_clap_param(uid_r.clone(), id, default); cx.notify();
-                })))
+                .gap(px(2.))
+                .p_1()
+                .rounded_md()
+                .bg(rgb(theme.panel))
+                .child(knob)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(theme.cell_btn(format!("cp-{uid}-{id}"), "−", false, theme.panel_alt).on_click(cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
+                            let d=if e.modifiers().shift && !stepped {step/10.} else {step};
+                            let value=if stepped {(cur-d).round()} else {cur-d};
+                            this.nudge_clap_param(uid_d.clone(), id, value.clamp(lo, hi));
+                            cx.notify();
+                        })))
+                        .child(theme.cell_btn(format!("cp+{uid}-{id}"), "+", false, theme.panel_alt).on_click(cx.listener(move |this, e: &gpui::ClickEvent, _w, cx| {
+                            let d=if e.modifiers().shift && !stepped {step/10.} else {step};
+                            let value=if stepped {(cur+d).round()} else {cur+d};
+                            this.nudge_clap_param(uid_i.clone(), id, value.clamp(lo, hi));
+                            cx.notify();
+                        })))
+                        .child(theme.cell_btn(format!("cp-reset-{uid}-{id}"), "↺", false, theme.panel_alt).on_click(cx.listener(move |this,_,_,cx| {
+                            this.nudge_clap_param(uid_r.clone(), id, default); cx.notify();
+                        }))),
+                )
         });
 
-        div().flex().flex_col().gap_1().p_1().rounded_md().bg(rgb(theme.bg)).child(header).children(rows)
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(rgb(theme.bg))
+            .child(header)
+            .child(div().flex().flex_wrap().gap_1().children(rows))
     }
 
     /// Clickable chips for the selected track's patterns; highlights the open one.
@@ -1014,6 +1146,7 @@ impl DawView {
     fn new_project(&mut self) {
         self.comment_menu = None;
         self.comment_draft = None;
+        self.sample_import = None;
         self.host.disable_track_monitor();
         if self.playing || self.midi_recording { self.stop(); }
         self.undo.record("new project", &self.st.project);
@@ -1133,33 +1266,81 @@ impl DawView {
     fn load_pad_variant_dialog(&mut self, tid: String, pitch: u8, min: u8, max: u8) {
         let slot = self.pad_load_result.clone();
         std::thread::spawn(move || {
-            if let Some(path) = rfd::FileDialog::new().add_filter("WAV sample", &["wav"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Audio samples", &["wav", "mp3"]).pick_file() {
                 *slot.lock().unwrap() = Some((tid, pitch, path, Some((min, max))));
             }
         });
     }
 
-    /// Open a native WAV picker for Import Sample (works regardless of track
-    /// selection — pump() creates an Audio track if none is selected).
+    /// Read the sample and its waveform without blocking the arrangement view.
     fn import_sample_dialog(&mut self) {
-        let slot = self.audio_clip_result.clone();
+        if self.sample_import.is_some() {
+            return;
+        }
+        let (sender, result) = mpsc::channel();
+        self.sample_import = Some(SampleImport {
+            track: self.st.selected_track.clone(),
+            start_sec: self.st.playhead_seconds(),
+            result,
+        });
         std::thread::spawn(move || {
-            if let Some(f) = rfd::FileDialog::new()
-                .add_filter("WAV", &["wav"])
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Audio samples", &["wav", "mp3"])
                 .pick_file()
             {
-                *slot.lock().unwrap() = Some(f);
+                let sample = daw_core::audio::sample_waveform(&path, 512)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+                    .map(|(peaks, duration)| (path, peaks, duration));
+                let _ = sender.send(sample);
             }
         });
     }
 
-    /// Open a WAV picker (background thread) for the Sampler pad at `pitch` on
+    fn finish_sample_import(&mut self) -> bool {
+        let Some(import) = self.sample_import.as_ref() else { return false };
+        let result = match import.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.sample_import = None;
+                return false;
+            }
+        };
+        let import = self.sample_import.take().unwrap();
+        let (path, peaks, duration) = match result {
+            Ok(sample) => sample,
+            Err(e) => {
+                self.st.set_status(format!("clip load failed: {e}"));
+                return true;
+            }
+        };
+        self.undo.record("import sample", &self.st.project);
+        let track = import.track
+            .filter(|id| self.st.project.tracks.iter().any(|track| {
+                &track.id == id && track.track_type == daw_core::project::TrackType::Audio
+            }))
+            .unwrap_or_else(|| {
+                let id = self.st.project.add_track(daw_core::project::TrackType::Audio);
+                self.st.select_track(&id);
+                id
+            });
+        let path_str = path.to_string_lossy().into_owned();
+        self.st.project.add_audio_clip(&track, &path_str, import.start_sec, duration);
+        self.waveform_failed.remove(&path);
+        self.st.peaks_cache.insert(path_str.clone(), std::sync::Arc::new(peaks));
+        self.st.peaks_dur_cache.insert(path_str.clone(), duration);
+        self.push_live();
+        self.st.set_status(format!("imported sample: {path_str}"));
+        true
+    }
+
+    /// Open a sample picker (background thread) for the Sampler pad at `pitch` on
     /// `track_id`. The pick is drained in `pump()` and applied via `set_sampler_pad`.
     fn load_pad_dialog(&self, track_id: String, pitch: u8) {
         let slot = self.pad_load_result.clone();
         std::thread::spawn(move || {
             if let Some(f) = rfd::FileDialog::new()
-                .add_filter("WAV", &["wav"])
+                .add_filter("Audio samples", &["wav", "mp3"])
                 .pick_file()
             {
                 *slot.lock().unwrap() = Some((track_id, pitch, f, None));
@@ -1210,10 +1391,14 @@ impl DawView {
                     let _ = self.send_command(SequencerCommand::LoadProject(project.clone()));
                 }
                 self.playing = false;
+                self.sample_import = None;
                 self.piano_scrolled_pattern = None;
                 self.piano_step_input = None;
                 // Keep the musician's workspace (layout, zoom, JAM, accent).
                 let old = std::mem::replace(&mut self.st, HeadlessState::from_project(project, Some(path.clone())));
+                if old.fx_bypass {
+                    let _ = self.send_command(SequencerCommand::SetFxBypass(false));
+                }
                 self.st.mixer_h = old.mixer_h; self.st.dock_h = old.dock_h;
                 self.st.mixer_open = old.mixer_open;
                 self.st.arrange_zoom = old.arrange_zoom; self.st.arrange_full = old.arrange_full;
@@ -1308,38 +1493,9 @@ impl DawView {
             changed = true;
         }
 
-        // 0c. A WAV picked by +WAV or Import Sample → add audio clip, creating
-        //     an Audio track first if the selected track is not one.
-        let wav = self.audio_clip_result.lock().ok().and_then(|mut s| s.take());
-        if let Some(path) = wav {
-            changed = true;
-            let path_str = path.to_string_lossy().to_string();
-            let is_audio = self.st.selected_track.as_ref()
-                .and_then(|tid| self.st.project.tracks.iter().find(|t| &t.id == tid))
-                .map(|t| t.track_type == daw_core::project::TrackType::Audio)
-                .unwrap_or(false);
-            match daw_core::audio::wav_duration_sec(&path) {
-                Ok(dur) => {
-                    // Only now touch the project: an unreadable file must not
-                    // leave an empty track and an undo step behind.
-                    self.undo.record("import sample", &self.st.project);
-                    let tid = if is_audio {
-                        self.st.selected_track.clone().unwrap()
-                    } else {
-                        let id = self.st.project.add_track(daw_core::project::TrackType::Audio);
-                        self.st.select_track(&id);
-                        id
-                    };
-                    let start = self.st.playhead_seconds();
-                    self.st.project.add_audio_clip(&tid, &path_str, start, dur);
-                    self.push_live();
-                    self.st.set_status(format!("imported sample: {path_str}"));
-                }
-                Err(e) => self.st.set_status(format!("clip load failed: {e}")),
-            }
-        }
+        changed |= self.finish_sample_import();
 
-        // 0d. A WAV picked for a Sampler pad → set/replace that pad and reload.
+        // A sample picked for a Sampler pad → set/replace that pad and reload.
         let pad = self.pad_load_result.lock().ok().and_then(|mut s| s.take());
         if let Some((tid, pitch, path, velocity_range)) = pad {
             changed = true;
@@ -1396,8 +1552,7 @@ impl DawView {
                 std::thread::spawn(move || {
                     let results = paths.into_iter().map(|path| {
                         let resolved = daw_core::project::format::resolve_asset_path(&path, &base, &legacy);
-                        let result = daw_core::audio::wav_peaks(&resolved, 512)
-                            .and_then(|peaks| daw_core::audio::wav_duration_sec(&resolved).map(|duration| (peaks, duration)))
+                        let result = daw_core::audio::sample_waveform(&resolved, 512)
                             .map_err(|e| e.to_string());
                         (path, result)
                     }).collect();
@@ -1433,8 +1588,19 @@ impl DawView {
             }
             changed |= self.pump_plugin_import();
         }
-        while let Ok((uid, name, params)) = self.host.clap_meta_rx.try_recv() {
-            self.st.clap_meta.insert(uid, (name, params));
+        while let Ok(meta) = self.host.clap_meta_rx.try_recv() {
+            self.st.clap_meta.insert(meta.uid.clone(), meta);
+            changed = true;
+        }
+        while let Ok(update) = self.host.clap_gui_update_rx.try_recv() {
+            if let Some(blob) = update.state {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(blob);
+                self.st.project.set_clap_state(&update.uid, encoded);
+            }
+            for (param_id, value) in update.params {
+                self.st.project.set_clap_param(&update.uid, param_id, value);
+            }
             changed = true;
         }
 
@@ -1955,6 +2121,7 @@ impl Render for DawView {
                     cx.notify();
                 })));
         let workspace = header_group()
+            .child(self.no_fx_button("no-fx", cx))
             .child(theme.cell_btn("jam", "JAM", self.st.jam_mode, accent)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.st.toggle_jam();
@@ -2255,8 +2422,15 @@ pub fn run(host: Host, project: Project, path: Option<PathBuf>, sf2_path: String
                             .await;
                         let r = weak.update(cx, |v, cx| {
                             let mut repaint = v.pump();
+                            let tap = v.active_vis_tap_target();
                             if v.st.fx_window_open {
                                 repaint |= v.output_analyzer.poll(&v.host);
+                                repaint |= v.track_analyzer.poll(&v.host, tap);
+                            } else {
+                                v.host.vis_tap_target.store(
+                                    daw_core::audio::mixer::VIS_TAP_NONE,
+                                    Ordering::Relaxed,
+                                );
                             }
                             let tick = v.host.playback_tick.load(Ordering::Relaxed);
                             if tick != last_tick {
@@ -2304,6 +2478,38 @@ pub fn run(host: Host, project: Project, path: Option<PathBuf>, sf2_path: String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn sample_import_keeps_its_requested_track_and_playhead(cx: &mut gpui::TestAppContext) {
+        use daw_core::project::TrackType;
+
+        let (host, _commands, _audio) = Host::headless();
+        let mut project = Project::default_project();
+        let track = project.add_track(TrackType::Audio);
+        let other = project.add_track(TrackType::Audio);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            DawView::new(host, project, None, String::new(), cx)
+        });
+        view.update(cx, |view, _| {
+            view.st.select_track(&other);
+            let (sender, result) = mpsc::channel();
+            view.sample_import = Some(SampleImport {
+                track: Some(track.clone()),
+                start_sec: 1.25,
+                result,
+            });
+            assert!(!view.finish_sample_import());
+            sender.send(Ok(("sample.mp3".into(), vec![0.5], 0.25))).unwrap();
+            assert!(view.finish_sample_import());
+            let clip = &view.st.project.audio_clips[0];
+            assert_eq!(clip.track, track);
+            assert_eq!(clip.start_sec, 1.25);
+            assert_eq!(clip.len_sec, 0.25);
+            assert_eq!(view.st.peaks_dur_cache["sample.mp3"], 0.25);
+            view.undo();
+            assert!(view.st.project.audio_clips.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn file_menu_starts_mp3_export_and_other_export_action_cancels_it(cx: &mut gpui::TestAppContext) {

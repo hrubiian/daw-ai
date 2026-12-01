@@ -1,9 +1,12 @@
 [package]
 name = "daw-mcp"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
+
+[features]
+nam = ["daw-core/nam"]
 
 [dependencies]
 daw-io = { path = "../daw-io" }

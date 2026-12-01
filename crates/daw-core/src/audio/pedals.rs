@@ -1,4 +1,4 @@
-//! Fixed-order guitar pedals. All delay storage is allocated at construction;
+//! Guitar pedal DSP. All delay storage is allocated at construction;
 //! parameter updates and sample processing do not allocate or touch devices.
 use super::mixer::Freeverb;
 use serde::{Deserialize, Serialize};
@@ -356,9 +356,9 @@ impl GuitarPedals {
         self.settings = s;
     }
 
-    /// Drive sits before the amp. Bypass is exactly transparent.
+    /// Bypass is exactly transparent.
     #[inline]
-    pub fn pre_amp(&mut self, input: f32) -> f32 {
+    pub(super) fn drive(&mut self, input: f32) -> f32 {
         let s = self.settings.drive;
         if s.mode == DriveMode::Off {
             return input;
@@ -386,10 +386,8 @@ impl GuitarPedals {
         output * s.level * 2.
     }
 
-    /// Modulation → echo → reverb, following the cabinet; dry paths are immediate.
     #[inline]
-    pub fn post_cabinet(&mut self, input: f32) -> f32 {
-        let mut x = input;
+    pub(super) fn modulate(&mut self, mut x: f32) -> f32 {
         let m = self.settings.modulation;
         if m.mode != ModulationMode::Off {
             let lfo = (TAU * self.modulation_phase).sin();
@@ -408,6 +406,11 @@ impl GuitarPedals {
                 x += m.mix * (wet - x);
             }
         }
+        x
+    }
+
+    #[inline]
+    pub(super) fn echo(&mut self, mut x: f32) -> f32 {
         let echo = self.settings.echo;
         if echo.mode != GuitarEchoMode::Off {
             let wow = if echo.mode == GuitarEchoMode::Tape {
@@ -429,12 +432,29 @@ impl GuitarPedals {
             self.echo.write((x + wet * echo.feedback).clamp(-8., 8.));
             x += echo.mix * (wet - x);
         }
+        x
+    }
+
+    #[inline]
+    pub(super) fn reverb(&mut self, mut x: f32) -> f32 {
         let r = self.settings.reverb;
         if r.mode != ReverbMode::Off {
             let (left, right) = self.reverb.process(x.clamp(-8., 8.), x.clamp(-8., 8.));
             x += r.mix * ((left + right) * 0.5 - x);
         }
         x
+    }
+
+    // Keep the original pedal-group entry points for callers using the
+    // default pre/post-amp layout.
+    pub fn pre_amp(&mut self, input: f32) -> f32 {
+        self.drive(input)
+    }
+
+    pub fn post_cabinet(&mut self, input: f32) -> f32 {
+        let x = self.modulate(input);
+        let x = self.echo(x);
+        self.reverb(x)
     }
 }
 

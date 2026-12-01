@@ -10,6 +10,8 @@ pub struct GuitarPreset {
     pub amp: AmpSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ampforge: Option<daw_core::project::ClapSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_path: Option<std::path::PathBuf>,
     pub ir_path: Option<String>,
     #[serde(default)]
     pub cabinet: CabinetRecipe,
@@ -25,6 +27,7 @@ impl GuitarPreset {
             } else {
                 None
             },
+            nam_path: config.nam_path.clone(),
             ir_path: config.ir_path.clone(),
             cabinet: config.cabinet.clone(),
         }
@@ -36,6 +39,7 @@ impl GuitarPreset {
         if self.ampforge.is_some() {
             config.ampforge = self.ampforge.clone();
         }
+        config.nam_path = self.nam_path.clone();
         config.ir_path = self.ir_path.clone();
         config.cabinet = self.cabinet.clone();
     }
@@ -48,6 +52,7 @@ impl GuitarPreset {
                 } else {
                     None
                 }
+            && self.nam_path == config.nam_path
             && self.ir_path == config.ir_path
             && self.cabinet == config.cabinet
     }
@@ -67,6 +72,7 @@ pub fn factory_presets() -> Vec<GuitarPreset> {
                 high| GuitarPreset {
         name: name.into(),
         ampforge: None,
+        nam_path: None,
         amp: AmpSettings {
             amp_on: true,
             gain,
@@ -77,6 +83,7 @@ pub fn factory_presets() -> Vec<GuitarPreset> {
             gate,
             cabinet: Cabinet::Ir,
             pedals: Default::default(),
+            routing: Default::default(),
         },
         ir_path: Some(primary.into()),
         cabinet: CabinetRecipe {
@@ -138,6 +145,7 @@ fn thrash_rhythm() -> GuitarPreset {
     GuitarPreset {
         name: "Thrash Rhythm".into(),
         ampforge: None,
+        nam_path: None,
         amp: AmpSettings {
             amp_on: true,
             gain: 0.74,
@@ -147,6 +155,7 @@ fn thrash_rhythm() -> GuitarPreset {
             level: 0.35,
             gate: 0.48,
             cabinet: Cabinet::Ir,
+            routing: Default::default(),
             pedals: PedalSettings {
                 drive: DriveSettings {
                     mode: DriveMode::Boost,

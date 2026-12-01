@@ -127,7 +127,7 @@ write 2-stave Lead + Accompaniment reduction
 ### Foreground & Melody Tools
 
 - **`analyze_melody(track_id, start_bar?, end_bar?)`** — symbolic audit of an arranged melodic track: interval step/leap mix, rhythmic diversity, breathing rests, 3-interval motif recurrence across phrases, velocity variance, and accompaniment mid-register collisions.
-- **`analyze_mix(lead_track_id?, start_bar?, end_bar?)`** — profiles each track strictly over its **active bars** (MIDI clips + audio clips), flags frequency masking only when tracks overlap in time, and when `lead_track_id` is passed reports per-bar 500–6000 Hz Lead-to-Accompaniment Ratio (`LAR`), flagging `BURIAL` (`< 0 dB`) or `CROWDED FOREGROUND`.
+- **`analyze_mix(lead_track_id?, start_bar?, end_bar?)`** — profiles each track strictly over its **active bars** (MIDI clips + audio clips), flags frequency masking only when tracks overlap in time, and when `lead_track_id` is passed reports per-bar 500–6000 Hz Lead-to-Accompaniment Ratio (`LAR`) plus 2–6 kHz high-mid detachment, targeting the `+0.5..+4.5 dB` pocket and flagging `BURIAL` (`< -2 dB`), `CROWDED FOREGROUND` (`< +0.5 dB`), `OVERPOWERING LEAD` (`> +4.5 dB`), and `HARSH / DETACHED LEAD` (`> +6 dB` at `2–6 kHz`).
 - **`set_volume_automation`**, **`set_clip_gain`**, **`set_pattern_cc`**, **`set_legato(..., overlap_ticks?, max_gap_ticks?)`** — ride accompaniment levels under soloists and sculpt sustain (`CC64`), expression (`CC11`), and vibrato (`CC1`) directly in patterns.
 
 ## Designing sounds (Surge XT)

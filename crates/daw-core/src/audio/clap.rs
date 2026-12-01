@@ -9,22 +9,28 @@
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::{PluginState, HostState, HostStateImpl};
 use clack_extensions::audio_ports::{PluginAudioPorts, AudioPortInfoBuffer};
-use clack_extensions::gui::{PluginGui, HostGui, HostGuiImpl, GuiConfiguration, GuiApiType, GuiSize};
+use clack_extensions::gui::{PluginGui, HostGui, HostGuiImpl, GuiConfiguration, GuiApiType, GuiSize, Window as ClapGuiWindow};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
+#[cfg(unix)]
+use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl, PluginPosixFd};
 use clack_extensions::params::{HostParams, HostParamsImplShared, HostParamsImplMainThread, ParamRescanFlags, ParamClearFlags};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::thread::ThreadId;
 use clack_host::events::{UnknownEvent, EventHeader};
 use clack_host::events::io::{OutputEventBuffer, TryPushError};
-use clack_host::events::spaces::CoreEventSpace;
-use clack_host::events::event_types::{TransportEvent, TransportFlags};
-use std::time::{Instant, Duration};
-use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_host::events::event_types::{
+    NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
+    TransportEvent, TransportFlags,
+};
 use clack_host::events::Match;
 use clack_host::utils::Cookie;
 use clack_host::prelude::*;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::flow;
 
@@ -37,13 +43,49 @@ const MAX_INPUT_EVENTS: u32 = 512;
 
 // ── Host handler boilerplate ──────────────────────────────────────────────────
 
-#[derive(Default)]
+thread_local! {
+    static IN_AUDIO_PROCESS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct AudioThreadGuard(bool);
+
+impl AudioThreadGuard {
+    fn enter() -> Self {
+        let prev = IN_AUDIO_PROCESS.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for AudioThreadGuard {
+    fn drop(&mut self) {
+        IN_AUDIO_PROCESS.with(|flag| flag.set(self.0));
+    }
+}
+
 pub struct DawClapShared {
     allow_gui: bool,
+    main_thread_id: ThreadId,
     callback: AtomicBool,
     gui_action: AtomicU8,
+    pending_resize: AtomicU64,
     dirty: Arc<AtomicBool>,
+    gesture_depth: Arc<AtomicU32>,
 }
+
+impl DawClapShared {
+    fn new(allow_gui: bool) -> Self {
+        Self {
+            allow_gui,
+            main_thread_id: std::thread::current().id(),
+            callback: AtomicBool::new(false),
+            gui_action: AtomicU8::new(0),
+            pending_resize: AtomicU64::new(0),
+            dirty: Arc::new(AtomicBool::new(false)),
+            gesture_depth: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
 impl<'a> SharedHandler<'a> for DawClapShared {
     fn request_restart(&self) {
         eprintln!("clap: plugin requested restart (ignored this slice)");
@@ -52,9 +94,25 @@ impl<'a> SharedHandler<'a> for DawClapShared {
     fn request_callback(&self) { self.callback.store(true, Ordering::Release); }
 }
 
+impl HostThreadCheckImpl for DawClapShared {
+    fn is_main_thread(&self) -> bool {
+        std::thread::current().id() == self.main_thread_id
+    }
+    fn is_audio_thread(&self) -> bool {
+        IN_AUDIO_PROCESS.with(Cell::get)
+    }
+}
+
 impl HostGuiImpl for DawClapShared {
     fn resize_hints_changed(&self) {}
-    fn request_resize(&self, _size: GuiSize) -> Result<(), HostError> { Ok(()) }
+    fn request_resize(&self, size: GuiSize) -> Result<(), HostError> {
+        if size.width == 0 || size.height == 0 {
+            return Err(HostError::Message("invalid zero GUI size"));
+        }
+        let packed = (u64::from(size.width) << 32) | u64::from(size.height);
+        self.pending_resize.store(packed, Ordering::Release);
+        Ok(())
+    }
     fn request_show(&self) -> Result<(), HostError> { self.gui_action.store(1, Ordering::Release); Ok(()) }
     fn request_hide(&self) -> Result<(), HostError> { self.gui_action.store(2, Ordering::Release); Ok(()) }
     fn closed(&self, destroyed: bool) { self.gui_action.store(if destroyed { 3 } else { 2 }, Ordering::Release); }
@@ -70,6 +128,8 @@ pub struct DawClapMainThread<'a> {
     state: Option<PluginState>,
     timers: Vec<(TimerId, Duration, Instant)>,
     next_timer: u32,
+    #[cfg(unix)]
+    fds: Vec<(std::os::unix::io::RawFd, FdFlags)>,
     dirty: bool,
 }
 impl<'a> MainThreadHandler<'a> for DawClapMainThread<'a> {
@@ -91,6 +151,29 @@ impl HostTimerImpl for DawClapMainThread<'_> {
         self.timers.retain(|t| t.0 != id); Ok(())
     }
 }
+#[cfg(unix)]
+impl HostPosixFdImpl for DawClapMainThread<'_> {
+    fn register_fd(&mut self, fd: std::os::unix::io::RawFd, flags: FdFlags) -> Result<(), HostError> {
+        if let Some(entry) = self.fds.iter_mut().find(|(existing, _)| *existing == fd) {
+            entry.1 = flags;
+        } else {
+            self.fds.push((fd, flags));
+        }
+        Ok(())
+    }
+    fn modify_fd(&mut self, fd: std::os::unix::io::RawFd, flags: FdFlags) -> Result<(), HostError> {
+        if let Some(entry) = self.fds.iter_mut().find(|(existing, _)| *existing == fd) {
+            entry.1 = flags;
+            Ok(())
+        } else {
+            Err(HostError::Message("unregistered file descriptor"))
+        }
+    }
+    fn unregister_fd(&mut self, fd: std::os::unix::io::RawFd) -> Result<(), HostError> {
+        self.fds.retain(|(existing, _)| *existing != fd);
+        Ok(())
+    }
+}
 impl HostParamsImplMainThread for DawClapMainThread<'_> {
     fn rescan(&mut self, _flags: ParamRescanFlags) { self.dirty = true; }
     fn clear(&mut self, _id: ClapId, _flags: ParamClearFlags) {}
@@ -105,9 +188,16 @@ impl HostHandlers for DawClapHost {
     type MainThread<'a> = DawClapMainThread<'a>;
     type AudioProcessor<'a> = ();
     fn declare_extensions(builder: &mut HostExtensions<Self>, shared: &Self::Shared<'_>) {
-        builder.register::<HostParams>().register::<HostState>();
-        // Only the live guitar frontend currently services native UI/timers.
-        if shared.allow_gui { builder.register::<HostGui>().register::<HostTimer>(); }
+        builder
+            .register::<HostParams>()
+            .register::<HostState>()
+            .register::<HostThreadCheck>();
+        // Only live interactive frontends service native UI, timers, and FD callbacks.
+        if shared.allow_gui {
+            builder.register::<HostGui>().register::<HostTimer>();
+            #[cfg(unix)]
+            builder.register::<HostPosixFd>();
+        }
     }
 }
 
@@ -130,7 +220,7 @@ pub struct ClapPluginDesc {
     pub is_effect: bool,
 }
 
-/// Standard CLAP locations (Linux), explicit overrides, and known builds
+/// Standard CLAP locations, explicit overrides, and known builds
 /// in the checkout that produced daw-ai.
 pub fn standard_paths() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -147,11 +237,30 @@ pub fn standard_paths() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        v.push(PathBuf::from(home).join(".clap"));
+    #[cfg(windows)]
+    {
+        if let Some(common) = std::env::var_os("CommonProgramFiles") {
+            v.push(PathBuf::from(common).join("CLAP"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            v.push(PathBuf::from(local).join("Programs/Common/CLAP"));
+        }
     }
-    v.push(PathBuf::from("/usr/lib/clap"));
-    v.push(PathBuf::from("/usr/local/lib/clap"));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            v.push(PathBuf::from(home).join("Library/Audio/Plug-Ins/CLAP"));
+        }
+        v.push(PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            v.push(PathBuf::from(home).join(".clap"));
+        }
+        v.push(PathBuf::from("/usr/lib/clap"));
+        v.push(PathBuf::from("/usr/local/lib/clap"));
+    }
     v
 }
 
@@ -312,6 +421,23 @@ pub struct ClapParamInfo {
     pub readonly: bool,
 }
 
+/// Metadata sent from the relay thread to the UI when a CLAP slot loads.
+#[derive(Debug, Clone)]
+pub struct ClapSlotMeta {
+    pub uid: String,
+    pub name: String,
+    pub params: Vec<ClapParamInfo>,
+    pub has_editor: bool,
+}
+
+/// Live parameter/state snapshot pushed from a running native CLAP editor.
+#[derive(Debug, Clone)]
+pub struct ClapGuiUpdate {
+    pub uid: String,
+    pub state: Option<Vec<u8>>,
+    pub params: Vec<(u32, f64)>,
+}
+
 // ── Spec for building instances (sequencer → relay / exporter) ───────────────
 
 /// Everything needed to (re)build one plugin instance from the project.
@@ -350,14 +476,21 @@ pub struct SlotFingerprint {
     pub state_digest: Option<u64>,
 }
 
-pub fn slot_fingerprint(spec: &ClapSlotSpec) -> SlotFingerprint {
+pub fn state_digest(blob: Option<&[u8]>) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let state_digest = spec.state.as_ref().map(|blob| {
+    blob.map(|bytes| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        blob.hash(&mut h);
+        bytes.hash(&mut h);
         h.finish()
-    });
-    SlotFingerprint { path: spec.path.clone(), id: spec.id.clone(), state_digest }
+    })
+}
+
+pub fn slot_fingerprint(spec: &ClapSlotSpec) -> SlotFingerprint {
+    SlotFingerprint {
+        path: spec.path.clone(),
+        id: spec.id.clone(),
+        state_digest: state_digest(spec.state.as_deref()),
+    }
 }
 
 /// All CLAP slots in a project, decoded and ready to instantiate.
@@ -366,16 +499,18 @@ pub fn slot_specs(project: &crate::project::Project) -> Vec<ClapSlotSpec> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut out = Vec::new();
     let mut push = |s: &crate::project::ClapSlot| {
+        let mut params: Vec<(u32, f64)> = s
+            .params
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u32>().ok().map(|id| (id, *v)))
+            .collect();
+        params.sort_unstable_by_key(|(id, _)| *id);
         out.push(ClapSlotSpec {
             uid: s.uid.clone(),
             path: s.path.clone(),
             id: s.id.clone(),
             state: s.state.as_deref().and_then(|b| b64.decode(b).ok()),
-            params: s
-                .params
-                .iter()
-                .filter_map(|(k, v)| k.parse::<u32>().ok().map(|id| (id, *v)))
-                .collect(),
+            params,
         });
     };
     for t in &project.tracks {
@@ -411,6 +546,7 @@ pub struct ClapProcessor {
     input_channels: usize,
     output_channels: usize,
     dirty: Arc<AtomicBool>,
+    gesture_depth: Arc<AtomicU32>,
     tempo: Option<f64>,
     time_signature: [u8; 2],
     sample_rate: f64,
@@ -455,7 +591,7 @@ impl ClapInstance {
             .unwrap_or_else(|| plugin_id.to_string());
         let id_c = CString::new(plugin_id).map_err(|_| "bad plugin id".to_string())?;
         let mut instance = PluginInstance::<DawClapHost>::new(
-            |_| DawClapShared { allow_gui, ..Default::default() },
+            |_| DawClapShared::new(allow_gui),
             |_| DawClapMainThread::default(),
             &entry,
             &id_c,
@@ -489,9 +625,12 @@ impl ClapInstance {
         let stopped = instance
             .activate(|_, _| (), config)
             .map_err(|e| format!("activate {plugin_id}: {e}"))?;
-        let started = stopped
-            .start_processing()
-            .map_err(|e| format!("start {plugin_id}: {e}"))?;
+        let started = {
+            let _audio_thread = AudioThreadGuard::enter();
+            stopped
+                .start_processing()
+                .map_err(|e| format!("start {plugin_id}: {e}"))?
+        };
 
         // Param metadata (main thread).
         let mut param_infos = Vec::new();
@@ -516,6 +655,7 @@ impl ClapInstance {
         }
 
         let dirty = instance.access_shared_handler(|s| Arc::clone(&s.dirty));
+        let gesture_depth = instance.access_shared_handler(|s| Arc::clone(&s.gesture_depth));
         let frames = max_frames.min(CLAP_MAX_FRAMES) as usize;
         Ok(ClapInstance {
             handle: ClapHandle { instance, name, param_infos, gui_created: false },
@@ -530,6 +670,7 @@ impl ClapInstance {
                 input_channels,
                 output_channels,
                 dirty,
+                gesture_depth,
                 tempo: None,
                 time_signature: [4, 4],
                 sample_rate: sample_rate as f64,
@@ -580,7 +721,7 @@ impl ClapInstance {
 }
 
 impl ClapHandle {
-    /// Service main-thread callbacks and GUI timers from the frontend's pump.
+    /// Service main-thread callbacks, GUI timers, and POSIX FDs from the frontend's pump.
     pub fn pump(&mut self) -> bool {
         if self.instance.access_shared_handler(|s| s.callback.swap(false, Ordering::AcqRel)) {
             self.instance.call_on_main_thread_callback();
@@ -591,9 +732,35 @@ impl ClapHandle {
                 if now.duration_since(*last) >= *period { *last = now; Some(*id) } else { None }
             }).collect::<Vec<_>>()
         });
-        let mut plugin = self.instance.plugin_handle();
-        if let Some(timer) = plugin.get_extension::<PluginTimer>() {
-            for id in due { timer.on_timer(&mut plugin, id); }
+        #[cfg(unix)]
+        let ready_fds = {
+            let registered = self.instance.access_handler(|mt: &DawClapMainThread| mt.fds.clone());
+            poll_ready_fds(&registered)
+        };
+        if let Some(timer) = self.instance.plugin_handle().get_extension::<PluginTimer>() {
+            for id in due {
+                let still_registered = self
+                    .instance
+                    .access_handler(|mt: &DawClapMainThread| mt.timers.iter().any(|t| t.0 == id));
+                if still_registered {
+                    let mut plugin = self.instance.plugin_handle();
+                    timer.on_timer(&mut plugin, id);
+                }
+            }
+        }
+        #[cfg(unix)]
+        if !ready_fds.is_empty() {
+            if let Some(posix_fd) = self.instance.plugin_handle().get_extension::<PluginPosixFd>() {
+                for (fd, flags) in ready_fds {
+                    let still_registered = self
+                        .instance
+                        .access_handler(|mt: &DawClapMainThread| mt.fds.iter().any(|(existing, _)| *existing == fd));
+                    if still_registered {
+                        let mut plugin = self.instance.plugin_handle();
+                        posix_fd.on_fd(&mut plugin, fd, flags);
+                    }
+                }
+            }
         }
         let action = self.instance.access_shared_handler(|s| s.gui_action.swap(0, Ordering::AcqRel));
         match action {
@@ -606,13 +773,115 @@ impl ClapHandle {
         self.instance.access_handler_mut(|mt| std::mem::take(&mut mt.dirty)) || dirty
     }
 
+    fn platform_gui_api() -> GuiApiType<'static> {
+        if cfg!(target_os = "windows") {
+            GuiApiType::WIN32
+        } else if cfg!(target_os = "macos") {
+            GuiApiType::COCOA
+        } else {
+            GuiApiType::X11
+        }
+    }
+
+    pub fn supports_embedded_editor(&mut self) -> bool {
+        let mut plugin = self.instance.plugin_handle();
+        let Some(gui) = plugin.get_extension::<PluginGui>() else { return false };
+        gui.is_api_supported(&mut plugin, GuiConfiguration { api_type: Self::platform_gui_api(), is_floating: false })
+    }
+
+    pub fn supports_floating_editor(&mut self) -> bool {
+        let mut plugin = self.instance.plugin_handle();
+        let Some(gui) = plugin.get_extension::<PluginGui>() else { return false };
+        gui.is_api_supported(&mut plugin, GuiConfiguration { api_type: Self::platform_gui_api(), is_floating: true })
+    }
+
+    pub fn has_editor(&mut self) -> bool {
+        self.supports_embedded_editor() || self.supports_floating_editor()
+    }
+
+    pub fn is_editor_open(&self) -> bool {
+        self.gui_created
+    }
+
+    pub fn in_param_gesture(&self) -> bool {
+        self.instance
+            .access_shared_handler(|s| s.gesture_depth.load(Ordering::Acquire) > 0)
+    }
+
+    pub fn create_embedded_editor(&mut self) -> Result<(u32, u32, bool), String> {
+        let mut plugin = self.instance.plugin_handle();
+        let gui = plugin.get_extension::<PluginGui>().ok_or("plugin has no native editor")?;
+        let config = GuiConfiguration { api_type: Self::platform_gui_api(), is_floating: false };
+        if !gui.is_api_supported(&mut plugin, config) {
+            return Err("plugin does not support an embedded editor on this desktop".into());
+        }
+        if !self.gui_created {
+            gui.create(&mut plugin, config).map_err(|e| e.to_string())?;
+            self.gui_created = true;
+            let _ = gui.set_scale(&mut plugin, 1.0);
+        }
+        let size = gui.get_size(&mut plugin).unwrap_or(GuiSize { width: 800, height: 600 });
+        let can_resize = gui.can_resize(&mut plugin);
+        Ok((size.width.max(200), size.height.max(120), can_resize))
+    }
+
+    pub fn set_editor_parent_x11(&mut self, xid: u64) -> Result<(), String> {
+        let res = {
+            let mut plugin = self.instance.plugin_handle();
+            let gui = plugin.get_extension::<PluginGui>().ok_or("plugin has no native editor")?;
+            let window = ClapGuiWindow::from_x11_handle(xid as _);
+            // SAFETY: Caller guarantees `xid` is a live X11 window until `close_editor()`.
+            unsafe { gui.set_parent(&mut plugin, window) }.map_err(|e| e.to_string())?;
+            let _ = gui.show(&mut plugin);
+            Ok(())
+        };
+        if res.is_err() {
+            self.close_editor();
+        }
+        res
+    }
+
+    pub fn resize_editor(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if !self.gui_created {
+            return None;
+        }
+        let mut plugin = self.instance.plugin_handle();
+        let gui = plugin.get_extension::<PluginGui>()?;
+        let req = GuiSize { width, height };
+        let adjusted = gui.adjust_size(&mut plugin, req).unwrap_or(req);
+        gui.set_size(&mut plugin, adjusted).ok()?;
+        Some((adjusted.width, adjusted.height))
+    }
+
+    pub fn take_pending_resize(&self) -> Option<(u32, u32)> {
+        let packed = self.instance.access_shared_handler(|s| s.pending_resize.swap(0, Ordering::AcqRel));
+        if packed == 0 {
+            None
+        } else {
+            Some(((packed >> 32) as u32, packed as u32))
+        }
+    }
+
+    pub fn snapshot_params(&mut self) -> Vec<(u32, f64)> {
+        let ids: Vec<u32> = self
+            .param_infos
+            .iter()
+            .filter(|info| !info.readonly)
+            .map(|info| info.id)
+            .collect();
+        let mut out: Vec<(u32, f64)> = ids
+            .into_iter()
+            .filter_map(|id| self.param_value(id).filter(|v| v.is_finite()).map(|val| (id, val)))
+            .collect();
+        out.sort_unstable_by_key(|(id, _)| *id);
+        out
+    }
+
     pub fn show_editor(&mut self) -> Result<(), String> {
         let mut plugin = self.instance.plugin_handle();
         let gui = plugin.get_extension::<PluginGui>().ok_or("plugin has no native editor")?;
         if !self.gui_created {
-            let api_type = if cfg!(target_os = "windows") { GuiApiType::WIN32 }
-                else if cfg!(target_os = "macos") { GuiApiType::COCOA } else { GuiApiType::X11 };
-            let config = GuiConfiguration { api_type, is_floating: true };
+            let config = GuiConfiguration { api_type: Self::platform_gui_api(), is_floating: true };
             if !gui.is_api_supported(&mut plugin, config) { return Err("plugin does not support a floating editor on this desktop".into()); }
             gui.create(&mut plugin, config).map_err(|e| e.to_string())?;
             self.gui_created = true;
@@ -685,9 +954,45 @@ impl ClapHandle {
     /// Tear down a returned processor (stop → deactivate).
     pub fn deactivate(&mut self, processor: ClapProcessor) {
         self.close_editor();
-        let stopped = processor.started.stop_processing();
+        let stopped = {
+            let _audio_thread = AudioThreadGuard::enter();
+            processor.started.stop_processing()
+        };
         self.instance.deactivate(stopped);
     }
+}
+
+#[cfg(unix)]
+fn poll_ready_fds(fds: &[(std::os::unix::io::RawFd, FdFlags)]) -> Vec<(std::os::unix::io::RawFd, FdFlags)> {
+    if fds.is_empty() {
+        return Vec::new();
+    }
+    let mut pollfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&(fd, flags)| {
+            let mut events = 0i16;
+            if flags.contains(FdFlags::READ) { events |= libc::POLLIN; }
+            if flags.contains(FdFlags::WRITE) { events |= libc::POLLOUT; }
+            libc::pollfd { fd, events, revents: 0 }
+        })
+        .collect();
+    // SAFETY: `pollfds` is a valid contiguous slice of `libc::pollfd` structs for this call.
+    let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 0) };
+    if rc <= 0 {
+        return Vec::new();
+    }
+    pollfds
+        .into_iter()
+        .filter_map(|p| {
+            let mut out = FdFlags::empty();
+            if p.revents & libc::POLLIN != 0 { out |= FdFlags::READ; }
+            if p.revents & libc::POLLOUT != 0 { out |= FdFlags::WRITE; }
+            if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                out |= FdFlags::ERROR;
+            }
+            (!out.is_empty()).then_some((p.fd, out))
+        })
+        .collect()
 }
 
 /// Compute saved-project parameter changes for an already running plugin.
@@ -704,13 +1009,31 @@ pub fn parameter_updates(previous: &[(u32, f64)], next: &[(u32, f64)], infos: &[
     updates
 }
 
-// Notice native-editor parameter changes without allocating an event list on
-// the audio thread. The frontend snapshots state/values on its own thread.
-struct ParameterNotice<'a>(&'a AtomicBool);
+// Notice native-editor parameter changes and active automation gestures without
+// allocating an event list on the audio thread. The frontend snapshots state/values
+// on its own thread once gestures settle.
+struct ParameterNotice<'a> {
+    dirty: &'a AtomicBool,
+    gesture_depth: &'a AtomicU32,
+}
 impl OutputEventBuffer for ParameterNotice<'_> {
     fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
-        if let Some(CoreEventSpace::ParamValue(_)) = event.as_core_event() {
-            self.0.store(true, Ordering::Release);
+        if event.as_event::<ParamValueEvent>().is_some() {
+            self.dirty.store(true, Ordering::Release);
+        } else if event.as_event::<ParamGestureBeginEvent>().is_some() {
+            self.gesture_depth.fetch_add(1, Ordering::AcqRel);
+        } else if event.as_event::<ParamGestureEndEvent>().is_some() {
+            // Saturating decrement. A compare-and-swap loop instead of
+            // `fetch_update`, which newer Rust deprecates under a name older
+            // Rust lacks.
+            let mut depth = self.gesture_depth.load(Ordering::Acquire);
+            while depth > 0 {
+                match self.gesture_depth.compare_exchange_weak(depth, depth - 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(current) => depth = current,
+                }
+            }
+            self.dirty.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -718,7 +1041,7 @@ impl OutputEventBuffer for ParameterNotice<'_> {
 
 impl ClapProcessor {
     pub fn set_tempo(&mut self, bpm: f64) {
-        self.tempo = bpm.is_finite().then_some(bpm.clamp(20., 300.));
+        self.tempo = bpm.is_finite().then_some(bpm.clamp(crate::musical_time::MIN_BPM, crate::musical_time::MAX_BPM));
     }
     pub fn set_time_signature(&mut self, numerator: u8, denominator: u8) {
         if crate::musical_time::is_valid_time_signature([numerator, denominator]) {
@@ -788,7 +1111,10 @@ impl ClapProcessor {
 
         {
             let input_events = InputEvents::from_buffer(&self.events_in);
-            let mut notice = ParameterNotice(&self.dirty);
+            let mut notice = ParameterNotice {
+                dirty: &self.dirty,
+                gesture_depth: &self.gesture_depth,
+            };
             let mut output_events = OutputEvents::from_buffer(&mut notice);
 
             let input_audio = self.ports_in.with_input_buffers([AudioPortBuffer {
@@ -825,6 +1151,7 @@ impl ClapProcessor {
                     time_signature_denominator: self.time_signature[1].into(),
                 }
             });
+            let _audio_thread = AudioThreadGuard::enter();
             if self.started.process(
                 &input_audio,
                 &mut output_audio,
@@ -1058,5 +1385,78 @@ mod tests {
         assert!((l[0] - 1.5).abs() < 1e-6, "restored gain 1.5, got {}", l[0]);
         a.shutdown();
         b.shutdown();
+    }
+
+    #[test]
+    fn test_gain_reports_no_editor_and_snapshots_params() {
+        let Some(p) = testplug("libdaw_clap_testplug_gain.so") else { return };
+        let mut inst = ClapInstance::load_with_editor(p.to_str().unwrap(), "test.gain", 48_000, 256, true).unwrap();
+        assert!(!inst.handle.has_editor());
+        assert!(!inst.handle.is_editor_open());
+        let params = inst.handle.snapshot_params();
+        assert_eq!(params.len(), 1);
+        assert!((params[0].1 - 1.0).abs() < 1e-6);
+        assert_eq!(inst.handle.take_pending_resize(), None);
+        let shared_resize = GuiSize { width: 920, height: 640 };
+        inst.handle.instance.access_shared_handler(|s| {
+            HostGuiImpl::request_resize(s, shared_resize).unwrap();
+        });
+        assert_eq!(inst.handle.take_pending_resize(), Some((920, 640)));
+        assert_eq!(inst.handle.take_pending_resize(), None);
+        inst.shutdown();
+    }
+
+    #[test]
+    fn slot_specs_sorts_params_numerically_by_id() {
+        let mut p = crate::project::Project::default_project();
+        let t0 = p.tracks[0].id.clone();
+        let uid = p.add_clap_fx(&t0, "/x.clap", "test.gain").unwrap();
+        p.set_clap_param(&uid, 10, 0.25);
+        p.set_clap_param(&uid, 2, 0.75);
+        p.set_clap_param(&uid, 1, 0.5);
+        let specs = slot_specs(&p);
+        assert_eq!(specs[0].params, vec![(1, 0.5), (2, 0.75), (10, 0.25)]);
+    }
+
+    #[test]
+    fn thread_check_tracks_creating_thread_and_audio_guard() {
+        let shared = DawClapShared::new(false);
+        assert!(HostThreadCheckImpl::is_main_thread(&shared));
+        assert!(!HostThreadCheckImpl::is_audio_thread(&shared));
+        {
+            let _guard = AudioThreadGuard::enter();
+            assert!(HostThreadCheckImpl::is_audio_thread(&shared));
+        }
+        assert!(!HostThreadCheckImpl::is_audio_thread(&shared));
+        let other_is_main = std::thread::spawn(move || HostThreadCheckImpl::is_main_thread(&shared))
+            .join()
+            .unwrap();
+        assert!(!other_is_main);
+    }
+
+    #[test]
+    fn parameter_notice_tracks_dirty_and_gestures() {
+        let dirty = AtomicBool::new(false);
+        let gesture_depth = AtomicU32::new(0);
+        let mut notice = ParameterNotice {
+            dirty: &dirty,
+            gesture_depth: &gesture_depth,
+        };
+        let mut out = OutputEvents::from_buffer(&mut notice);
+        out.try_push(ParamGestureBeginEvent::new(0, ClapId::new(1))).unwrap();
+        assert_eq!(gesture_depth.load(Ordering::Acquire), 1);
+        assert!(!dirty.load(Ordering::Acquire));
+
+        out.try_push(ParamValueEvent::new(0, ClapId::new(1), Pckn::match_all(), 0.5, Cookie::empty()))
+            .unwrap();
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        out.try_push(ParamGestureEndEvent::new(0, ClapId::new(1))).unwrap();
+        assert_eq!(gesture_depth.load(Ordering::Acquire), 0);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        // Unmatched end event saturates cleanly at 0.
+        out.try_push(ParamGestureEndEvent::new(0, ClapId::new(1))).unwrap();
+        assert_eq!(gesture_depth.load(Ordering::Acquire), 0);
     }
 }

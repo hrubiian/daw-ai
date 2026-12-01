@@ -1,11 +1,10 @@
 use super::engine::write_wav;
-use super::load_wav_stereo;
+use super::{load_sample_stereo, load_wav_stereo};
 use super::mixer::{build_strips_report, AudioEvent, Mixer, StripMeter, StripSpec};
 use crate::project::{Instrument, Pattern, Project, TrackType};
 use crate::sequencer::engine::arranged_track_patterns;
 use crate::sequencer::engine::{piano_note_duration, note_fire_tick, humanize_velocity, mod_base01, modulated_value, pattern_length_ticks, swung_piano_tick, swung_step_tick, TICKS_PER_BEAT};
 use anyhow::Result;
-use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -107,6 +106,16 @@ pub fn render_range_samples(project: &Project, sf2_path: &Path, normalize: bool,
     render_selection(project, sf2_path, normalize, range, None, control)
 }
 
+/// Render one track across the full song timeline with its saved effects,
+/// sends, and level automation, skipping muted sibling strips.
+pub fn render_track_full_samples(
+    project: &Project, sf2_path: &Path, track_index: usize,
+    control: &crate::render_control::RenderControl,
+) -> Result<(Vec<f32>, u32)> {
+    anyhow::ensure!(track_index < project.tracks.len(), "unknown render track");
+    render_selection(project, sf2_path, false, None, Some(track_index), control)
+}
+
 /// Render one track with its saved effects, sends, and level automation.
 /// Track indices and the song timeline are preserved. A saved mute is
 /// respected by callers deciding which tracks to check or audition.
@@ -166,28 +175,20 @@ fn render_selection(
 
     // ── The mixer: same strips as live playback ───────────────────────────────
     let mut specs = StripSpec::from_project(project);
-    if let Some(index) = solo {
-        for (i, spec) in specs.iter_mut().enumerate() {
-            spec.muted = i != index;
-            if spec.muted {
-                spec.kind = super::mixer::StripKind::Audio;
-                spec.clap_instrument = None;
-                spec.clap_fx.clear();
-            }
+    for (i, spec) in specs.iter_mut().enumerate() {
+        let active = plays(i);
+        spec.muted = !active;
+        if !active {
+            spec.kind = super::mixer::StripKind::Audio;
+            spec.clap_instrument = None;
+            spec.clap_fx.clear();
         }
     }
     let (strips, _meters, failures) = build_strips_report(&specs, sf2_path, EXPORT_SR);
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
-    let utility: Option<Synthesizer> = if solo.is_none() && sf2_path.exists() {
-        let mut f = std::fs::File::open(sf2_path)?;
-        let sf = Arc::new(SoundFont::new(&mut f)?);
-        Synthesizer::new(&sf, &SynthesizerSettings::new(EXPORT_SR as i32)).ok()
-    } else {
-        None
-    };
     let mut mixer = Mixer::new(
         EXPORT_SR,
-        utility,
+        None,
         Arc::new(StripMeter::new()),
         [Arc::new(StripMeter::new()), Arc::new(StripMeter::new())],
     );
@@ -201,11 +202,13 @@ fn render_selection(
     let mut load_errors = Vec::new();
     let mut clap_handles: Vec<(String, crate::audio::clap::ClapHandle)> = Vec::new();
     for spec in crate::audio::clap::slot_specs(project) {
-        if let Some(index) = solo {
-            let strip = &specs[index];
-            if strip.clap_instrument.as_deref() != Some(spec.uid.as_str()) && !strip.clap_fx.contains(&spec.uid) {
-                continue;
-            }
+        let used = specs.iter().any(|strip| {
+            !strip.muted
+                && (strip.clap_instrument.as_deref() == Some(spec.uid.as_str())
+                    || strip.clap_fx.contains(&spec.uid))
+        });
+        if !used {
+            continue;
         }
         match crate::audio::clap::ClapInstance::from_spec(&spec, EXPORT_SR) {
             Ok(mut inst) => {
@@ -353,7 +356,7 @@ fn render_selection(
     for clip in &project.audio_clips {
         let strip = project.tracks.iter().position(|t| t.id == clip.track).unwrap_or(0) as u8;
         if solo.is_some_and(|index| index != usize::from(strip)) { continue; }
-        match load_wav_stereo(Path::new(&clip.path), EXPORT_SR) {
+        match load_sample_stereo(Path::new(&clip.path), EXPORT_SR) {
             Ok((l, r)) => {
                 let id = next_clip_id;
                 next_clip_id += 1;

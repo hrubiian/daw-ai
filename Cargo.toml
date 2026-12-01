@@ -1,6 +1,6 @@
 [package]
 name = "daw-ai"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 
 [workspace]
@@ -25,6 +25,9 @@ result_large_err = "allow"
 
 [lints]
 workspace = true
+
+[features]
+nam = ["daw-core/nam"]
 
 [dependencies]
 daw-tui             = { path = "crates/daw-tui" }

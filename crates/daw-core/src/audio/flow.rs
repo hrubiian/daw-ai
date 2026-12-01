@@ -193,6 +193,10 @@ pub fn library_dir() -> Option<PathBuf> {
     {
         return Some(path);
     }
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(base).join("daw-ai/flow-plugins"));
+    }
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

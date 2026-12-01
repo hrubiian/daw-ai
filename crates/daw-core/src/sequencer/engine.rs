@@ -33,6 +33,8 @@ pub enum SequencerCommand {
     SetLoopRegion(crate::project::LoopRegion),
     /// End the recording session: close the take gate, stop punch gating.
     RecordStop,
+    /// Global FX bypass for live A/B comparison against the dry signal.
+    SetFxBypass(bool),
     /// Queue a parameter change on a live CLAP plugin instance.
     SetClapParam { uid: String, param_id: u32, value: f64 },
     PreviewNote     { track_id: String, pitch: u8, velocity: u8 },
@@ -1290,6 +1292,9 @@ impl Sequencer {
                     }
                     SequencerCommand::SetMetronome(enabled) => {
                         self.metronome = enabled;
+                    }
+                    SequencerCommand::SetFxBypass(bypassed) => {
+                        let _ = self.emit(AudioEvent::SetFxBypass { bypassed });
                     }
                     SequencerCommand::Panic => {
                         self.reset_audio_timeline();

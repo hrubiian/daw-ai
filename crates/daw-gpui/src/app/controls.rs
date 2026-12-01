@@ -117,7 +117,7 @@ pub(super) fn control_help(id: &str) -> Option<&'static str> {
         "add-mel" => "Add a MIDI instrument track",
         "add-drum" => "Add a drum track",
         "add-aud" => "Add an audio track",
-        "add-wav" => "Import a WAV file at the playhead",
+        "import-sample" => "Import a WAV or MP3 at the playhead",
         "arr-left" => "Scroll four bars earlier",
         "arr-right" => "Scroll four bars later",
         "arr-start" => "Scroll to the start",

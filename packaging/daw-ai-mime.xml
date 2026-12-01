@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Registers *.daw.json as a daw-ai project, so file managers show the daw-ai
+     icon and open it in daw-ai. The longer glob wins over plain *.json. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-daw-ai-project">
+    <comment>daw-ai project</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.daw.json"/>
+    <icon name="daw-ai"/>
+  </mime-type>
+</mime-info>

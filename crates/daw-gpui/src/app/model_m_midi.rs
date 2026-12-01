@@ -97,7 +97,7 @@ impl DawView {
             .st
             .clap_meta
             .get(&slot.uid)
-            .and_then(|(_, infos)| infos.iter().find(|info| info.id == control.id))
+            .and_then(|meta| meta.params.iter().find(|info| info.id == control.id))
             .filter(|info| !info.readonly && info.min < info.max)
         else {
             return false;

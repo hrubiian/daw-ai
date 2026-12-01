@@ -38,12 +38,15 @@ range boundary.
 
 Install a **native Linux CLAP** build in `~/.clap`, `/usr/lib/clap`,
 `/usr/local/lib/clap`, or `CLAP_PATH`. Rescan from the FX page and add an
-installed effect to the selected track. Generic parameter controls support
+installed effect to the selected track. Plugins that provide a native X11/XWayland
+GUI expose **Open editor** on the slot header (alongside Flow Music `.fmx` browser
+editors), opening the plugin's own graphical interface with live parameter and
+state sync back into the project. Generic parameter controls support
 fine increments and default reset, honor discrete parameters, and do not edit
 read-only parameters. Plugin state/overrides persist through the existing
 host and session undo path.
 
-Native plugin windows, plugin preset browsers, tempo/transport context,
+Native plugin preset browsers, tempo/transport context,
 latency compensation, sidechains, output automation and sandboxing remain
 unimplemented. Third-party plugin tempo-sync is therefore not qualified:
 use its millisecond mode or the built-in synced echo. Generic parameters are

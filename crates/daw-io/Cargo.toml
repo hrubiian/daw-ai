@@ -1,6 +1,6 @@
 [package]
 name = "daw-io"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -17,7 +17,10 @@ tempfile          = "3"
 [features]
 test-support = []
 
-[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints]

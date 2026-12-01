@@ -3,8 +3,9 @@
 //! `listen` gives one averaged whole-mix spectrum; this solo-renders each track
 //! so the agent can see *where each track lives* and *where tracks collide*.
 
-use daw_core::project::Project;
+use daw_core::project::{Instrument, Project, Track};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn db(x: f32) -> f32 {
     if x <= 1e-9 { -120.0 } else { 20.0 * x.log10() }
@@ -23,6 +24,10 @@ pub struct TrackProfile {
     pub active_bars: Vec<u32>,
     /// Linear energy in the focal presence range (500..6000 Hz) per 0-based bar.
     pub bar_focal_energy: Vec<f32>,
+    /// Overall RMS loudness (dBFS) per 0-based bar.
+    pub bar_rms_db: Vec<f32>,
+    /// Linear energy in the upper-presence/glare range (2000..6000 Hz) per 0-based bar.
+    pub bar_high_mid_energy: Vec<f32>,
 }
 
 /// A band where two or more audible tracks pile up — a masking risk.
@@ -131,52 +136,172 @@ fn focal_band_energy(bands: &[(&'static str, f32)]) -> f32 {
         .sum()
 }
 
-/// Solo-render every unmuted track and profile its active-bar loudness + 7-band spectrum.
-pub fn track_profiles(project: &Project, sf2: &Path) -> anyhow::Result<Vec<TrackProfile>> {
-    let mut out = Vec::new();
+fn high_mid_band_energy(bands: &[(&'static str, f32)]) -> f32 {
+    bands
+        .iter()
+        .find(|(name, _)| *name == "high-mid")
+        .map(|(_, d)| 10f32.powf(*d / 10.0))
+        .unwrap_or(0.0)
+}
+
+fn track_uses_clap(track: &Track) -> bool {
+    matches!(track.instrument, Instrument::Clap(_)) || !track.clap_fx.is_empty()
+}
+
+fn profile_one_track(
+    project: &Project,
+    sf2: &Path,
+    track_index: usize,
+    control: &daw_core::render_control::RenderControl,
+) -> anyhow::Result<Option<TrackProfile>> {
+    let t = &project.tracks[track_index];
     let bpm = project.project.bpm.max(1.0);
     let song_bars = project.song_bars();
-    for t in project.tracks.iter().filter(|t| !t.muted) {
-        let mut solo = project.clone();
-        for o in &mut solo.tracks {
-            o.muted = o.id != t.id;
-        }
-        let (samples, sr) = daw_core::audio::export::render_project_samples(&solo, sf2, false)?;
-        let frames = samples.len() / 2;
-        if frames == 0 {
+    let (samples, sr) =
+        daw_core::audio::export::render_track_full_samples(project, sf2, track_index, control)?;
+    let frames = samples.len() / 2;
+    if frames == 0 {
+        return Ok(None);
+    }
+    let mono: Vec<f32> = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| (c[0] + c[1]) * 0.5)
+        .collect();
+    let mut active_bars = Vec::new();
+    let mut active_acc: Vec<f32> = Vec::new();
+    let mut active_wins = 0usize;
+    let mut active_sq_sum = 0.0f64;
+    let mut active_samples = 0usize;
+    let mut bar_focal_energy = Vec::with_capacity(song_bars as usize);
+    let mut bar_rms_db = Vec::with_capacity(song_bars as usize);
+    let mut bar_high_mid_energy = Vec::with_capacity(song_bars as usize);
+    for bi in 0..song_bars {
+        let lo = (daw_core::musical_time::bar_sample_map(
+            bi,
+            bpm,
+            project.project.time_signature,
+            &project.tempo_changes,
+            sr,
+        ) as usize)
+            .min(mono.len());
+        let hi = (daw_core::musical_time::bar_sample_map(
+            bi + 1,
+            bpm,
+            project.project.time_signature,
+            &project.tempo_changes,
+            sr,
+        ) as usize)
+            .min(mono.len());
+        if hi <= lo {
+            bar_focal_energy.push(0.0);
+            bar_rms_db.push(-120.0);
+            bar_high_mid_energy.push(0.0);
             continue;
         }
-        let mono: Vec<f32> = samples.as_chunks::<2>().0.iter().map(|c| (c[0] + c[1]) * 0.5).collect();
-        let mut active_bars = Vec::new();
-        let mut active_mono = Vec::new();
-        let mut bar_focal_energy = Vec::with_capacity(song_bars as usize);
-        for bi in 0..song_bars {
-            let lo = (daw_core::musical_time::bar_sample_map(bi, bpm, project.project.time_signature, &project.tempo_changes, sr) as usize).min(mono.len());
-            let hi = (daw_core::musical_time::bar_sample_map(bi + 1, bpm, project.project.time_signature, &project.tempo_changes, sr) as usize).min(mono.len());
-            if hi <= lo {
-                bar_focal_energy.push(0.0);
-                continue;
+        let slice = &mono[lo..hi];
+        let sq_sum: f64 = slice.iter().map(|&m| (m * m) as f64).sum();
+        let bar_rms = (sq_sum / slice.len() as f64).sqrt() as f32;
+        let bar_db = db(bar_rms);
+        let (bar_acc, bar_wins) = crate::analysis::spectral_sum(slice, sr);
+        let bar_bands = crate::analysis::spectral_bands_from_sum(&bar_acc, bar_wins);
+        bar_focal_energy.push(focal_band_energy(&bar_bands));
+        bar_rms_db.push(bar_db);
+        bar_high_mid_energy.push(high_mid_band_energy(&bar_bands));
+        if bar_db > -65.0 {
+            active_bars.push(bi);
+            if active_acc.is_empty() {
+                active_acc = bar_acc;
+            } else {
+                for (a, b) in active_acc.iter_mut().zip(&bar_acc) {
+                    *a += *b;
+                }
             }
-            let slice = &mono[lo..hi];
-            let bar_rms = (slice.iter().map(|&m| (m * m) as f64).sum::<f64>() / slice.len() as f64).sqrt() as f32;
-            let bar_bands = crate::analysis::spectral_bands(slice, sr);
-            bar_focal_energy.push(focal_band_energy(&bar_bands));
-            if db(bar_rms) > -65.0 {
-                active_bars.push(bi);
-                active_mono.extend_from_slice(slice);
-            }
+            active_wins += bar_wins;
+            active_sq_sum += sq_sum;
+            active_samples += slice.len();
         }
-        let used = if active_mono.is_empty() { &mono[..] } else { &active_mono[..] };
-        let rms = (used.iter().map(|&m| (m * m) as f64).sum::<f64>() / used.len().max(1) as f64).sqrt() as f32;
-        let bands = crate::analysis::spectral_bands(used, sr);
-        out.push(TrackProfile {
-            id: t.id.clone(),
-            name: t.name.clone(),
-            rms_db: db(rms),
-            bands,
-            active_bars,
-            bar_focal_energy,
+    }
+    let (rms, bands) = if active_samples == 0 {
+        let rms = (mono.iter().map(|&m| (m * m) as f64).sum::<f64>() / mono.len().max(1) as f64)
+            .sqrt() as f32;
+        (rms, crate::analysis::spectral_bands(&mono, sr))
+    } else {
+        let rms = (active_sq_sum / active_samples.max(1) as f64).sqrt() as f32;
+        (
+            rms,
+            crate::analysis::spectral_bands_from_sum(&active_acc, active_wins),
+        )
+    };
+    Ok(Some(TrackProfile {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        rms_db: db(rms),
+        bands,
+        active_bars,
+        bar_focal_energy,
+        bar_rms_db,
+        bar_high_mid_energy,
+    }))
+}
+
+/// Solo-render every unmuted track and profile its active-bar loudness + 7-band spectrum.
+pub fn track_profiles(project: &Project, sf2: &Path) -> anyhow::Result<Vec<TrackProfile>> {
+    let active_indices: Vec<usize> = project
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.muted)
+        .map(|(i, _)| i)
+        .collect();
+    let mut slots: Vec<Option<anyhow::Result<Option<TrackProfile>>>> =
+        (0..active_indices.len()).map(|_| None).collect();
+    let mut par_jobs = Vec::new();
+    let mut clap_jobs = Vec::new();
+    for (slot, &track_index) in active_indices.iter().enumerate() {
+        if track_uses_clap(&project.tracks[track_index]) {
+            clap_jobs.push((slot, track_index));
+        } else {
+            par_jobs.push((slot, track_index));
+        }
+    }
+
+    let control = daw_core::render_control::RenderControl::default();
+    if !par_jobs.is_empty() {
+        let workers = par_jobs
+            .len()
+            .min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1));
+        let next = AtomicUsize::new(0);
+        let par_results: Vec<std::sync::Mutex<Option<anyhow::Result<Option<TrackProfile>>>>> =
+            (0..par_jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(job_idx) = {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        (i < par_jobs.len()).then_some(i)
+                    } {
+                        let (_, track_index) = par_jobs[job_idx];
+                        let res = profile_one_track(project, sf2, track_index, &control);
+                        *par_results[job_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
         });
+        for (job_idx, (slot, _)) in par_jobs.into_iter().enumerate() {
+            slots[slot] = par_results[job_idx].lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+    for (slot, track_index) in clap_jobs {
+        slots[slot] = Some(profile_one_track(project, sf2, track_index, &control));
+    }
+
+    let mut out = Vec::with_capacity(slots.len());
+    for item in slots.into_iter().flatten() {
+        if let Some(profile) = item? {
+            out.push(profile);
+        }
     }
     Ok(out)
 }
@@ -251,9 +376,16 @@ pub fn foreground_lar_report(
     let Some(lead) = profiles.iter().find(|p| p.id == lead_track_id) else {
         return format!("\nforeground check ({lead_track_id}): track is muted or silent.\n");
     };
+    let tail_floor = (lead.rms_db - 18.0).max(-55.0);
     let mut bars_lar: Vec<(u32, f32)> = Vec::new();
+    let mut hm_deltas: Vec<f32> = Vec::new();
     for &b in &lead.active_bars {
         if b < start_bar || b >= end_bar {
+            continue;
+        }
+        if !lead.bar_rms_db.is_empty()
+            && lead.bar_rms_db.get(b as usize).copied().unwrap_or(-120.0) < tail_floor
+        {
             continue;
         }
         let Some(&lead_e) = lead.bar_focal_energy.get(b as usize) else { continue };
@@ -264,6 +396,16 @@ pub fn foreground_lar_report(
             .sum();
         let lar_db = 10.0 * (lead_e.max(1e-12) / accomp_e.max(1e-12)).log10();
         bars_lar.push((b, lar_db));
+
+        if let Some(&lead_hm) = lead.bar_high_mid_energy.get(b as usize) {
+            let accomp_hm: f32 = profiles
+                .iter()
+                .filter(|p| p.id != lead_track_id)
+                .filter_map(|p| p.bar_high_mid_energy.get(b as usize).copied())
+                .sum();
+            let delta = 10.0 * (lead_hm.max(1e-12) / accomp_hm.max(1e-12)).log10();
+            hm_deltas.push(delta);
+        }
     }
     if bars_lar.is_empty() {
         return format!(
@@ -276,22 +418,54 @@ pub fn foreground_lar_report(
         .iter()
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("non-empty");
+    let &(max_bar, max_lar) = bars_lar
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("non-empty");
+    let hm_delta = if hm_deltas.is_empty() {
+        None
+    } else {
+        Some(hm_deltas.iter().sum::<f32>() / hm_deltas.len() as f32)
+    };
+    let hm_suffix = hm_delta
+        .map(|d| format!(" | high-mid delta: {d:+.1} dB"))
+        .unwrap_or_default();
     let mut out = format!(
-        "\nforeground Lead-to-Accompaniment Ratio (500–6000 Hz) for \"{}\" (bars {start_bar}..{end_bar}):\n  mean LAR: {mean_lar:+.1} dB | min LAR: {min_lar:+.1} dB at bar {}\n",
+        "\nforeground Lead-to-Accompaniment Ratio (500–6000 Hz) for \"{}\" (bars {start_bar}..{end_bar}):\n  mean LAR: {mean_lar:+.1} dB | range: {min_lar:+.1} dB (bar {}) .. {max_lar:+.1} dB (bar {}){hm_suffix}\n",
         lead.name,
-        min_bar + 1
+        min_bar + 1,
+        max_bar + 1
     );
-    if min_lar < 0.0 {
+    let mut warned = false;
+    if min_lar < -2.0 {
+        warned = true;
         out.push_str(&format!(
             "  - BURIAL: accompaniment exceeds lead in 500–6000 Hz at bar {} ({min_lar:+.1} dB) — duck accompaniment or lift lead.\n",
             min_bar + 1
         ));
-    } else if mean_lar < 2.5 {
+    } else if mean_lar < 0.5 {
+        warned = true;
         out.push_str(&format!(
-            "  - CROWDED FOREGROUND: mean LAR {mean_lar:+.1} dB (< +2.5 dB) — lead sits too close to accompaniment bed.\n"
+            "  - CROWDED FOREGROUND: mean LAR {mean_lar:+.1} dB (< +0.5 dB) — lead sits too close to accompaniment bed.\n"
         ));
-    } else {
-        out.push_str("  lead sits clearly in front of accompaniment.\n");
+    }
+    if mean_lar > 4.5 || max_lar > 8.0 {
+        warned = true;
+        out.push_str(&format!(
+            "  - OVERPOWERING LEAD: lead exceeds accompaniment by {mean_lar:+.1} dB (max {max_lar:+.1} dB at bar {}) in 500–6000 Hz — lower lead volume, add gentle compression (comp_threshold/comp_ratio) to tame peaks, or raise room reverb so it blends with drums/bass/piano/harp.\n",
+            max_bar + 1
+        ));
+    }
+    if let Some(d) = hm_delta {
+        if d > 6.0 && lead.rms_db > AUDIBLE_DB {
+            warned = true;
+            out.push_str(&format!(
+                "  - HARSH / DETACHED LEAD: lead 2–6 kHz energy sits {d:+.1} dB above the ensemble — soften with low-pass cutoff (0.65–0.82), gentle 2–3 kHz EQ cut, or softer dynamics.\n"
+            ));
+        }
+    }
+    if !warned {
+        out.push_str("  lead blends cleanly in front of accompaniment (+0.5..+4.5 dB sweet spot).\n");
     }
     out
 }
@@ -315,6 +489,8 @@ mod tests {
             bands,
             active_bars: Vec::new(),
             bar_focal_energy: Vec::new(),
+            bar_rms_db: Vec::new(),
+            bar_high_mid_energy: Vec::new(),
         }
     }
 
@@ -420,5 +596,44 @@ mod tests {
         pad.bar_focal_energy = vec![0.010, 0.010, 0.0, 0.0];
         let lar = foreground_lar_report(&[a, pad], "flute", 0, 2);
         assert!(lar.contains("BURIAL"), "{lar}");
+    }
+
+    #[test]
+    fn lar_flags_overpowering_and_harsh_lead() {
+        let mut lead = profile("Violin", -20.0, &[("high-mid", -16.0)]);
+        lead.active_bars = vec![0, 1];
+        lead.bar_rms_db = vec![-20.0, -20.0];
+        lead.bar_focal_energy = vec![0.020, 0.020];
+        lead.bar_high_mid_energy = vec![0.015, 0.015];
+
+        let mut piano = profile("Piano", -32.0, &[("low-mid", -28.0)]);
+        piano.active_bars = vec![0, 1];
+        piano.bar_rms_db = vec![-32.0, -32.0];
+        piano.bar_focal_energy = vec![0.002, 0.002];
+        piano.bar_high_mid_energy = vec![0.0005, 0.0005];
+
+        let lar = foreground_lar_report(&[lead, piano], "violin", 0, 2);
+        assert!(lar.contains("OVERPOWERING LEAD"), "{lar}");
+        assert!(lar.contains("HARSH / DETACHED LEAD"), "{lar}");
+    }
+
+    #[test]
+    fn lar_ignores_quiet_reverb_tail_bars() {
+        let mut lead = profile("Violin", -28.0, &[("mid", -26.0)]);
+        lead.active_bars = vec![0, 1];
+        lead.bar_rms_db = vec![-28.0, -54.0]; // bar 1 is a -26 dB reverb tail
+        lead.bar_focal_energy = vec![0.016, 0.0001];
+        lead.bar_high_mid_energy = vec![0.002, 0.00001];
+
+        let mut piano = profile("Piano", -30.0, &[("mid", -28.0)]);
+        piano.active_bars = vec![0, 1];
+        piano.bar_rms_db = vec![-30.0, -30.0];
+        piano.bar_focal_energy = vec![0.010, 0.010]; // +2.04 dB on bar 0
+        piano.bar_high_mid_energy = vec![0.001, 0.001];
+
+        let lar = foreground_lar_report(&[lead, piano], "violin", 0, 2);
+        assert!(!lar.contains("BURIAL"), "{lar}");
+        assert!(!lar.contains("OVERPOWERING"), "{lar}");
+        assert!(lar.contains("sweet spot"), "{lar}");
     }
 }

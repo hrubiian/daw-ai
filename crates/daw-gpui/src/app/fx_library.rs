@@ -159,11 +159,58 @@ impl DawView {
             && workspace == self.st.fx_window_open
             && self.st.selected_return.is_none()
             && self.st.selected_track.is_some();
+        let dock_banner = (!workspace).then(|| {
+            let theme = self.theme();
+            let track = self
+                .st
+                .selected_track
+                .as_ref()
+                .and_then(|tid| self.st.project.tracks.iter().find(|t| &t.id == tid));
+            let summary = match track {
+                Some(t) => {
+                    let fx = &t.effects;
+                    let comp = if fx.comp_ratio > 1.0 && fx.comp_threshold < 0.0 {
+                        format!("Comp {:.0}dB/{:.1}:1", fx.comp_threshold, fx.comp_ratio)
+                    } else {
+                        "Comp Off".into()
+                    };
+                    format!(
+                        "{} · EQ {:+.0}/{:+.0}/{:+.0} dB · {}",
+                        t.name, fx.eq_low_gain, fx.eq_mid_gain, fx.eq_high_gain, comp
+                    )
+                }
+                None => "Select a track to view spectrum & effects".into(),
+            };
+            div()
+                .id("fx-dock-banner")
+                .debug_selector(|| "fx-dock-banner".into())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(rgb(theme.panel_alt))
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(div().truncate().text_size(px(11.)).text_color(rgb(theme.text)).child(summary))
+                .child(
+                    theme
+                        .cell_btn("fx-open-visual-rack", "Open Visual FX Rack ↗", true, self.accent())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.st.fx_window_open = true;
+                            this.st.open_menu = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .min_h_0()
+            .text_color(rgb(self.theme().text))
             .child(if library_open {
                 self.effect_library(cx)
             } else {
@@ -176,6 +223,7 @@ impl DawView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .children(dock_banner)
                     .child(self.project_groove(cx))
                     .child(self.fx_editor(cx))
                     .into_any_element()
@@ -324,6 +372,7 @@ impl DawView {
             .flex_col()
             .gap_2()
             .p_2()
+            .text_color(rgb(theme.text))
             .child(
                 div()
                     .flex()
@@ -426,14 +475,17 @@ impl DawView {
             .px_2()
             .py_1()
             .rounded_md()
+            .border_1()
+            .border_color(rgb(theme.border))
             .bg(rgb(theme.bg))
+            .text_color(rgb(theme.text))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(name.clone()))
+                    .child(div().truncate().text_color(rgb(theme.text)).child(name.clone()))
                     .children((!details.is_empty()).then(|| {
                         div()
                             .truncate()

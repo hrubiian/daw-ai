@@ -9,6 +9,7 @@ pub mod groove;
 pub mod groove_compare;
 pub mod melody;
 pub mod mix_analysis;
+pub(crate) mod render_cache;
 pub mod snapshot;
 pub mod sound_design;
 pub mod sound_traits;

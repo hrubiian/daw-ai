@@ -8,20 +8,10 @@ impl DawView {
             .child(theme.cell_btn("add-mel", "+ MIDI", false, theme.panel_alt).on_click(cx.listener(|this, _e, _w, cx| { this.add_track(daw_core::project::TrackType::Melodic); cx.notify(); })))
             .child(theme.cell_btn("add-drum", "+ Drum", false, theme.panel_alt).on_click(cx.listener(|this, _e, _w, cx| { this.add_track(daw_core::project::TrackType::Drum); cx.notify(); })))
             .child(theme.cell_btn("add-aud", "+ Audio", false, theme.panel_alt).on_click(cx.listener(|this, _e, _w, cx| { this.add_track(daw_core::project::TrackType::Audio); cx.notify(); })))
-            // Always available: the pump auto-creates an Audio track when the
-            // selection isn't one, so +WAV works from anywhere.
             .child(
-                theme.cell_btn("add-wav", "Import WAV", false, theme.panel_alt)
+                theme.cell_btn("import-sample", "Import Sample", false, theme.panel_alt)
                     .on_click(cx.listener(|this, _e, _w, cx| {
-                        let slot = this.audio_clip_result.clone();
-                        std::thread::spawn(move || {
-                            if let Some(f) = rfd::FileDialog::new()
-                                .add_filter("WAV", &["wav"])
-                                .pick_file()
-                            {
-                                *slot.lock().unwrap() = Some(f);
-                            }
-                        });
+                        this.import_sample_dialog();
                         cx.notify();
                     }))
             );
@@ -385,28 +375,23 @@ impl DawView {
         let theme = self.theme();
         if !self.st.fx_window_open { return None; }
 
-        let track_name = self.st.selected_track.as_ref()
-            .and_then(|tid| self.st.project.tracks.iter().find(|t| &t.id == tid))
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| "no track".to_string());
-
-        let scope=match self.st.selected_return {Some(0)=>"Shared reverb",Some(_)=>"Shared echo",None=>&track_name};
-        let title = format!("Audio Effects \u{2014} {scope}");
-
         let header = div()
             .flex()
             .items_center()
-            .h(px(32.))
+            .gap_2()
+            .h(px(36.))
             .px_3()
             .bg(rgb(theme.panel))
             .border_b_1()
             .border_color(rgb(theme.border))
             .child(
                 div()
-                    .flex_1()
+                    .flex_shrink_0()
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(rgb(theme.text))
-                    .child(title)
+                    .child("Audio Effects"),
             )
+            .child(self.fx_track_selector_bar(cx))
             .child(
                 div()
                     .id("fx-close")
@@ -425,9 +410,9 @@ impl DawView {
             );
 
         let left_col = div()
-            .w(gpui::relative(0.44))
+            .w(gpui::relative(0.36))
             .min_w(px(264.))
-            .max_w(px(392.))
+            .max_w(px(360.))
             .flex_shrink_0()
             .bg(rgb(theme.panel))
             .border_r_1()
@@ -435,17 +420,26 @@ impl DawView {
             .overflow_hidden()
             .child(self.effects_panel(cx, true));
 
+        let tap = self.active_vis_tap_target();
         self.output_analyzer.poll(&self.host);
+        self.track_analyzer.poll(&self.host, tap);
         let right_col = div()
             .id("fx-right-scroll")
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
             .p_2()
-            .child(self.output_analyzer.panel(
-                self.host.sample_rate.load(Ordering::Relaxed) > 0,
-                self.config.light_theme,
-            ));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.fx_visual_rack(cx))
+                    .child(self.output_analyzer.panel(
+                        self.host.sample_rate.load(Ordering::Relaxed) > 0,
+                        self.config.light_theme,
+                    )),
+            );
 
         let body = div()
             .flex()

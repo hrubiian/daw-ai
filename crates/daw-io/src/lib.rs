@@ -3,9 +3,11 @@
 //!
 //! `daw-core` stays free of I/O dependencies; `midir` lives here.
 pub mod config;
+pub mod clap_window;
 pub mod flow;
 pub mod cabinet;
 pub mod guitar_presets;
+pub mod nam;
 pub mod host;
 pub mod midi;
 pub mod midi_map;

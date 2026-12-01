@@ -36,6 +36,12 @@ impl OutputHistory {
         self.len = (self.len + left.len()).min(FRAMES);
     }
 
+    pub fn clear(&mut self) {
+        self.frames.fill([0.0; 2]);
+        self.next = 0;
+        self.len = 0;
+    }
+
     pub fn recent(&self, limit: usize) -> impl Iterator<Item = [f32; 2]> + '_ {
         let count = self.len.min(limit);
         let start = (self.next + FRAMES - count) % FRAMES;

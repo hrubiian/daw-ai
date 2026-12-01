@@ -1,6 +1,6 @@
 //! Guard the live callback contract, including mode changes and tail clearing.
 use daw_core::audio::{
-    amp::{AmpSettings, GuitarRig},
+    amp::{AmpSettings, GuitarRig, GuitarRouting, GuitarStage},
     pedals::{PedalPreset, PedalSettings},
 };
 use std::{
@@ -48,9 +48,14 @@ fn live_pedal_changes_and_audio_do_not_allocate_or_free_memory() {
     let mut peak = 0f32;
     CALLS.with(|count| count.set(0));
     TRACK.with(|track| track.set(true));
-    for preset in presets {
+    for (i, preset) in presets.into_iter().enumerate() {
+        let mut routing = GuitarRouting::DEFAULT;
+        if i % 2 == 0 {
+            routing.move_stage(GuitarStage::Echo, GuitarStage::Drive);
+        }
         rig.set(AmpSettings {
             pedals: PedalSettings::preset(preset),
+            routing,
             ..Default::default()
         });
         for i in 0..4096 {

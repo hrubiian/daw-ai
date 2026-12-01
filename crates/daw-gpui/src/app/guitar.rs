@@ -5,6 +5,7 @@ use daw_core::audio::amp::{AmpSettings, Cabinet};
 mod rack;
 mod pedals;
 mod ampforge;
+mod patchboard;
 
 impl DawView {
     pub(super) fn open_guitar_window(&mut self, cx: &mut Context<Self>) {
@@ -231,47 +232,69 @@ impl DawView {
         );
     }
 
-    /// Validate the whole cabinet before atomically changing the live tone.
-    fn apply_guitar_config(&mut self, candidate: daw_io::config::GuitarConfig, status: String) {
-        if self.recording_route_locked() && (self.config.guitar.ampforge_enabled || candidate.ampforge_enabled) {
-            self.st.set_status("finish the AmpForge take before changing its tone"); return;
+    /// Validate the new tone before changing the live rack.
+    fn apply_guitar_config(&mut self, candidate: daw_io::config::GuitarConfig, status: String) -> bool {
+        let previous = &self.config.guitar;
+        let nam_changed = previous.nam_path != candidate.nam_path;
+        if self.recording_route_locked() && (previous.ampforge_enabled || candidate.ampforge_enabled
+            || previous.nam_path.is_some() || candidate.nam_path.is_some())
+        {
+            self.st.set_status("finish the guitar take before changing its tone"); return false;
         }
-        if let Err(e) = candidate.active_ampforge() { self.st.set_status(e.to_string()); return; }
-        let restart = self.config.guitar.ampforge_enabled != candidate.ampforge_enabled
-            || (candidate.ampforge_enabled && self.config.guitar.ampforge != candidate.ampforge);
+        if let Err(e) = candidate.active_ampforge() { self.st.set_status(e.to_string()); return false; }
+        let restart = nam_changed || previous.ampforge_enabled != candidate.ampforge_enabled
+            || (candidate.ampforge_enabled && previous.ampforge != candidate.ampforge);
         let rate = self
             .host
             .monitor
             .as_ref()
             .map(|m| m.sample_rate())
             .unwrap_or(48000);
+        if let Some(path) = candidate.nam_path.as_ref().filter(|_| nam_changed) {
+            let capture = daw_io::nam::read_capture(path).and_then(|bytes| {
+                daw_core::audio::nam::NamModel::load(&bytes, rate)
+            });
+            if let Err(e) = capture {
+                self.st.set_status(format!("NAM capture not loaded: {e}"));
+                return false;
+            }
+        }
         let ir = if !candidate.ampforge_enabled && candidate.amp.cabinet == Cabinet::Ir {
             daw_io::cabinet::build_ir(&candidate, rate)
         } else {
             Ok(Vec::new())
         };
-        match ir {
-            Ok(ir) => {
-                self.config.guitar = candidate;
-                let _ = self.config.save();
-                if restart && self.host.monitor.is_some() {
-                    self.start_monitor();
-                    if self.host.monitor.is_none() { return; } // Keep the backend's load error visible.
-                }
-                else if !self.config.guitar.ampforge_enabled {
-                    if let Some(m) = &self.host.monitor {
-                        m.set_ir(ir);
-                        m.set(self.config.guitar.amp);
-                    }
-                }
-                if let Err(e) = self.sync_capture_tone() {
-                    self.st.set_status(format!("recording tone unavailable: {e}"));
-                    return;
-                }
-                self.st.set_status(status);
+        let ir = match ir {
+            Ok(ir) => ir,
+            Err(e) => {
+                self.st.set_status(format!("cabinet IR not loaded: {e}"));
+                return false;
             }
-            Err(e) => self.st.set_status(format!("cabinet IR not loaded: {e}")),
+        };
+        let previous = std::mem::replace(&mut self.config.guitar, candidate);
+        let restarting = restart && self.host.monitor.is_some();
+        if restarting && !self.start_monitor() {
+            let error = self.st.status.clone();
+            self.config.guitar = previous;
+            if self.host.monitor.is_none() { self.start_monitor(); }
+            self.st.set_status(error);
+            return false;
         }
+        if let Err(e) = self.sync_capture_tone() {
+            self.config.guitar = previous;
+            if restarting { self.start_monitor(); }
+            self.st.set_status(format!("recording tone unavailable: {e}"));
+            return false;
+        }
+        if !restarting && !self.config.guitar.ampforge_enabled {
+            if let Some(monitor) = &self.host.monitor {
+                monitor.set_ir(ir);
+                monitor.set(self.config.guitar.amp);
+            }
+        }
+        let _ = self.config.save();
+        self.st.set_status(status);
+        true
     }
 
     /// One-line live readout for the transport pill, in half-millisecond
@@ -418,10 +441,11 @@ impl DawView {
                     .child(
                         theme.cell_btn(
                             "amp-on",
-                            if g.amp.amp_on {
-                                "Amp: on"
-                            } else {
-                                "Amp: bypassed"
+                            match (g.nam_path.is_some(), g.amp.amp_on) {
+                                (true, true) => "NAM: on",
+                                (true, false) => "NAM: bypassed",
+                                (false, true) => "Amp: on",
+                                (false, false) => "Amp: bypassed",
                             },
                             g.amp.amp_on,
                             accent,
@@ -502,16 +526,11 @@ impl DawView {
                     })),
                 ),
             )
-            .child(knob("gain", "Gain", g.amp.gain, |a| &mut a.gain, cx))
-            .child(knob("bass", "Bass", g.amp.bass, |a| &mut a.bass, cx))
-            .child(knob("mid", "Mid", g.amp.mid, |a| &mut a.mid, cx))
-            .child(knob(
-                "treble",
-                "Treble",
-                g.amp.treble,
-                |a| &mut a.treble,
-                cx,
-            ))
+            .when(g.nam_path.is_none(), |panel| panel
+                .child(knob("gain", "Gain", g.amp.gain, |a| &mut a.gain, cx))
+                .child(knob("bass", "Bass", g.amp.bass, |a| &mut a.bass, cx))
+                .child(knob("mid", "Mid", g.amp.mid, |a| &mut a.mid, cx))
+                .child(knob("treble", "Treble", g.amp.treble, |a| &mut a.treble, cx)))
             .child(knob("level", "Level", g.amp.level, |a| &mut a.level, cx))
             .child(knob("gate", "Noise gate", g.amp.gate, |a| &mut a.gate, cx))
             .child(
@@ -738,6 +757,7 @@ impl Render for GuitarWindow {
                     .child(owner.guitar_backend(cx))
                     .when(owner.config.guitar.ampforge_enabled, |d| d.child(owner.ampforge_controls(cx)))
                     .when(!owner.config.guitar.ampforge_enabled, |d| d
+                    .child(owner.guitar_patchboard(cx))
                     .child(owner.pedal_starting_points(cx))
                     .child(owner.drive_pedals(cx))
                     .child(
@@ -991,6 +1011,33 @@ mod tests {
             );
         }
         assert_eq!(setup.windows().len(), 2);
+        use daw_core::audio::amp::{GuitarRouting, GuitarStage};
+        let drive = setup.debug_bounds("guitar-stage-grip-Drive").unwrap().center();
+        let echo = setup.debug_bounds("guitar-stage-grip-Echo").unwrap().center();
+        let modifiers = gpui::Modifiers::default();
+        let left = gpui::MouseButton::Left;
+        setup.simulate_mouse_down(drive, left, modifiers);
+        setup.simulate_mouse_move(drive + gpui::point(px(12.), px(0.)), left, modifiers);
+        setup.simulate_mouse_move(echo, left, modifiers);
+        setup.simulate_mouse_up(echo, left, modifiers);
+        setup.run_until_parked();
+        owner.read_with(&setup, |v, _| {
+            let stages = v.config.guitar.amp.routing.stages();
+            assert_eq!(stages[..2], [GuitarStage::Amp, GuitarStage::Cabinet]);
+            assert_eq!(stages[4], GuitarStage::Drive);
+        });
+        let earlier = setup.debug_bounds("guitar-stage-Drive-earlier").unwrap();
+        setup.simulate_click(earlier.center(), modifiers);
+        setup.run_until_parked();
+        owner.read_with(&setup, |v, _| {
+            assert_eq!(v.config.guitar.amp.routing.stages()[3], GuitarStage::Drive);
+        });
+        let reset = setup.debug_bounds("guitar-reset-route").unwrap();
+        setup.simulate_click(reset.center(), modifiers);
+        setup.run_until_parked();
+        owner.read_with(&setup, |v, _| {
+            assert_eq!(v.config.guitar.amp.routing, GuitarRouting::DEFAULT);
+        });
         let thrash = setup.debug_bounds("guitar-preset-Thrash Rhythm").unwrap();
         setup.simulate_click(thrash.center(), gpui::Modifiers::default());
         setup.run_until_parked();

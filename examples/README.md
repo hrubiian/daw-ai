@@ -2,7 +2,8 @@
 
 **quickstart.daw.json** is *First Light*, an eight-bar groove with drums, bass,
 and electric piano. It uses the default General MIDI SoundFont and the built-in
-engine. Follow [Quickstart](../README.md#quickstart) to set up the SoundFont.
+engine. Follow the [installation guide](../docs/installation.md) to set up the
+SoundFont.
 
 ```bash
 cargo run --release --locked -- --gui examples/quickstart.daw.json

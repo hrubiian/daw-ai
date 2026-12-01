@@ -84,6 +84,7 @@ impl DawView {
             }
         }
         candidate.ampforge_enabled = ampforge;
+        candidate.nam_path = None;
         self.apply_guitar_config(
             candidate,
             if ampforge {
@@ -95,19 +96,79 @@ impl DawView {
         );
     }
 
+    fn pick_nam_capture(&mut self, cx: &mut Context<Self>) {
+        if self.recording_route_locked() {
+            self.st.set_status("finish the current take before changing guitar backends");
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let selection = rfd::AsyncFileDialog::new()
+                .add_filter("Neural Amp Modeler capture", &["nam"])
+                .pick_file()
+                .await;
+            if let Some(file) = selection {
+                let _ = view.update(cx, |this, cx| {
+                    this.select_nam_capture(file.path().to_path_buf(), true);
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+
+    fn select_nam_capture(&mut self, path: std::path::PathBuf, remember: bool) {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                self.st.set_status(format!("NAM capture {}: {e}", path.display()));
+                return;
+            }
+        };
+        let Some(path_text) = path.to_str().map(str::to_string) else {
+            self.st.set_status("NAM capture path must be valid UTF-8");
+            return;
+        };
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let mut candidate = self.config.guitar.clone();
+        candidate.ampforge_enabled = false;
+        candidate.amp.amp_on = true;
+        candidate.nam_path = Some(path);
+        if self.apply_guitar_config(candidate, format!("NAM capture loaded: {name}"))
+            && remember && self.st.project.nam_capture.as_ref() != Some(&path_text)
+        {
+            self.edit("select NAM capture", |project| project.nam_capture = Some(path_text));
+        }
+    }
+
+    fn recall_project_nam(&mut self) {
+        let Some(path) = &self.st.project.nam_capture else { return; };
+        let base = self.host.session.as_ref().map(|s| s.project_directory())
+            .or_else(|| self.st.project_path.as_deref().and_then(std::path::Path::parent).map(ToOwned::to_owned))
+            .unwrap_or_else(|| ".".into());
+        let path = daw_core::project::format::resolve_asset_path(path, &base, std::path::Path::new("."));
+        self.select_nam_capture(path, false);
+    }
+
     pub(super) fn guitar_backend(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme();
         let selected = self.config.guitar.ampforge_enabled;
+        let nam_path = self.config.guitar.nam_path.as_ref();
         div().flex().flex_col().gap_2().p_3().bg(rgb(theme.panel))
             .child(theme.section_title("Guitar processor"))
             .child(div().flex().flex_wrap().gap_2()
-                .child(theme.cell_btn("guitar-backend-builtin", "Built-in rack", !selected, self.accent())
+                .child(theme.cell_btn("guitar-backend-builtin", "Built-in rack", !selected && nam_path.is_none(), self.accent())
                     .on_click(cx.listener(|this, _, _, cx| { this.select_guitar_backend(false); cx.notify(); })))
                 .child(theme.cell_btn("guitar-backend-ampforge", "AmpForge", selected, self.accent())
                     .on_click(cx.listener(|this, _, _, cx| { this.select_guitar_backend(true); cx.notify(); })))
+                .when(daw_core::audio::nam::NamModel::AVAILABLE, |row| row
+                    .child(theme.cell_btn("guitar-backend-nam", "Load NAM capture…", nam_path.is_some(), self.accent())
+                        .on_click(cx.listener(|this, _, _, cx| { this.pick_nam_capture(cx); cx.notify(); })))
+                    .when(self.st.project.nam_capture.is_some(), |row| row
+                        .child(theme.cell_btn("guitar-recall-nam", "Use project capture", false, theme.panel_alt)
+                            .on_click(cx.listener(|this, _, _, cx| { this.recall_project_nam(); cx.notify(); })))))
                 .child(theme.cell_btn("ampforge-rescan", "Rescan plugins", false, theme.panel_alt)
                     .on_click(cx.listener(|this, _, _, cx| { this.start_clap_scan(); cx.notify(); }))))
-            .child(div().text_color(rgb(theme.text_dim)).child("AmpForge uses its own amp, cabinet and pedals for live monitoring and new guitar-rack takes."))
+            .when_some(nam_path.and_then(|path| path.file_name()), |panel, name| panel
+                .child(div().text_color(rgb(theme.text_dim)).child(name.to_string_lossy().into_owned())))
     }
 
     pub(super) fn ampforge_controls(&self, cx: &mut Context<Self>) -> gpui::Div {

@@ -7,11 +7,17 @@
 //! construction.
 
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Strip index that routes to the utility synth (metronome, previews).
 pub const STRIP_UTILITY: u8 = u8::MAX;
+/// Visualization tap disabled.
+pub const VIS_TAP_NONE: u8 = u8::MAX;
+/// Visualization tap target for the Reverb return bus.
+pub const VIS_TAP_REVERB: u8 = 252;
+/// Visualization tap target for the Delay return bus.
+pub const VIS_TAP_DELAY: u8 = 253;
 /// Hard cap on mixer strips; tracks beyond this are silent.
 pub const MAX_STRIPS: usize = 32;
 
@@ -78,42 +84,146 @@ impl Biquad {
         let a2 = 1.0 - alpha / a;
         Biquad { b0: b0/a0, b1: b1/a0, b2: b2/a0, a1: b1/a0, a2: a2/a0, z1: 0.0, z2: 0.0 }
     }
+
+    fn magnitude_db(&self, freq_hz: f32, sr: f32) -> f32 {
+        let w = 2.0 * PI * (freq_hz as f64) / (sr.max(1.0) as f64);
+        let cw = w.cos();
+        let sw = w.sin();
+        let c2w = (2.0 * w).cos();
+        let s2w = (2.0 * w).sin();
+        let num_re = self.b0 + self.b1 * cw + self.b2 * c2w;
+        let num_im = -self.b1 * sw - self.b2 * s2w;
+        let den_re = 1.0 + self.a1 * cw + self.a2 * c2w;
+        let den_im = -self.a1 * sw - self.a2 * s2w;
+        let mag_sq = ((num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-24)).max(1e-12);
+        (10.0 * mag_sq.log10()) as f32
+    }
 }
 
-// ── Compressor (peak follower, soft-knee gain) ────────────────────────────────
+/// Exact combined frequency response (dB) of a strip's 3-band EQ and insert low-pass cutoff.
+pub fn eq_filter_magnitude_db(fx: &crate::project::EffectChain, freq_hz: f32, sample_rate: f32) -> f32 {
+    let sr = sample_rate.max(1.0);
+    let f = freq_hz.clamp(10.0, sr * 0.49);
+    let low = Biquad::low_shelf(200.0, fx.eq_low_gain, sr);
+    let mid = Biquad::peaking(fx.eq_mid_freq.clamp(200.0, 8000.0), fx.eq_mid_gain, 0.7, sr);
+    let hi = Biquad::high_shelf(6000.0, fx.eq_high_gain, sr);
+    let mut db = low.magnitude_db(f, sr) + mid.magnitude_db(f, sr) + hi.magnitude_db(f, sr);
+
+    let alpha = fx.cutoff.clamp(0.0, 1.0).powi(2) as f64;
+    if alpha < 0.9999 {
+        let w = 2.0 * PI * (f as f64) / (sr as f64);
+        let one_minus = 1.0 - alpha;
+        let den_re = 1.0 - one_minus * w.cos();
+        let den_im = one_minus * w.sin();
+        let lp_sq = ((alpha * alpha) / (den_re * den_re + den_im * den_im).max(1e-24)).max(1e-12);
+        db += (10.0 * lp_sq.log10()) as f32;
+    }
+    db.clamp(-48.0, 24.0)
+}
+
+/// Exact soft-knee compressor transfer curve (input dBFS → output dBFS), matching `Compressor::process_stereo`.
+pub fn compressor_output_db(input_db: f32, threshold_db: f32, ratio: f32) -> f32 {
+    let ratio = ratio.max(1.0);
+    if ratio <= 1.0 || threshold_db >= 0.0 {
+        return input_db;
+    }
+    const HALF_KNEE_DB: f32 = 3.0;
+    let over = input_db - threshold_db;
+    if over <= -HALF_KNEE_DB {
+        return input_db;
+    }
+    let slope = 1.0 - 1.0 / ratio;
+    let gr_db = if over < HALF_KNEE_DB {
+        slope * (over + HALF_KNEE_DB).powi(2) / (4.0 * HALF_KNEE_DB)
+    } else {
+        over * slope
+    };
+    input_db - gr_db
+}
+
+/// Exact saturation transfer curve (`x` in `-1..=1`), matching `InsertChain::process`.
+pub fn drive_transfer(x: f32, drive: f32) -> f32 {
+    let d = drive.clamp(0.0, 1.0);
+    if d > 0.0 {
+        (x * (1.0 + d * 9.0)).tanh()
+    } else {
+        x
+    }
+}
+
+// ── Compressor (stereo-linked peak follower, 6 dB soft-knee gain) ─────────────
 
 struct Compressor {
-    threshold: f32,
-    ratio:     f32,
-    attack:    f32,
-    release:   f32,
-    envelope:  f32,
+    threshold_db: f32,
+    ratio:        f32,
+    attack:       f32,
+    release:      f32,
+    envelope:     f32,
+    last_env_db:  f32,
+    last_gr_db:   f32,
 }
 
 impl Compressor {
     fn bypass() -> Self {
-        Compressor { threshold: 1.0, ratio: 1.0, attack: 0.0, release: 0.0, envelope: 0.0 }
+        Compressor {
+            threshold_db: 0.0,
+            ratio: 1.0,
+            attack: 0.0,
+            release: 0.0,
+            envelope: 0.0,
+            last_env_db: -96.0,
+            last_gr_db: 0.0,
+        }
     }
 
     fn new(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32, sr: f32) -> Self {
-        let threshold = 10.0f32.powf(threshold_db / 20.0);
-        let attack    = if attack_ms  > 0.0 { (-1.0 / (attack_ms  * 0.001 * sr)).exp() } else { 0.0 };
-        let release   = if release_ms > 0.0 { (-1.0 / (release_ms * 0.001 * sr)).exp() } else { 0.0 };
-        Compressor { threshold, ratio: ratio.max(1.0), attack, release, envelope: 0.0 }
+        let attack  = if attack_ms  > 0.0 { (-1.0 / (attack_ms  * 0.001 * sr)).exp() } else { 0.0 };
+        let release = if release_ms > 0.0 { (-1.0 / (release_ms * 0.001 * sr)).exp() } else { 0.0 };
+        Compressor {
+            threshold_db,
+            ratio: ratio.max(1.0),
+            attack,
+            release,
+            envelope: 0.0,
+            last_env_db: -96.0,
+            last_gr_db: 0.0,
+        }
     }
 
-    fn process(&mut self, x: f32) -> f32 {
-        let x_abs = x.abs();
-        self.envelope = if x_abs > self.envelope {
-            self.attack * self.envelope + (1.0 - self.attack) * x_abs
+    fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let peak = l.abs().max(r.abs());
+        if self.ratio <= 1.0 {
+            self.last_env_db = if peak > 1e-5 { 20.0 * peak.log10() } else { -96.0 };
+            self.last_gr_db = 0.0;
+            return (l, r);
+        }
+        self.envelope = if peak > self.envelope {
+            self.attack * self.envelope + (1.0 - self.attack) * peak
         } else {
-            self.release * self.envelope + (1.0 - self.release) * x_abs
+            self.release * self.envelope + (1.0 - self.release) * peak
         };
-        if self.ratio <= 1.0 || self.envelope <= self.threshold { return x; }
-        let env_db = 20.0 * (self.envelope + 1e-30).log10();
-        let thr_db = 20.0 * (self.threshold + 1e-30).log10();
-        let gr_db  = (env_db - thr_db) * (1.0 - 1.0 / self.ratio);
-        x * 10.0f32.powf(-gr_db / 20.0)
+        if self.envelope <= 1e-5 {
+            self.last_env_db = -96.0;
+            self.last_gr_db = 0.0;
+            return (l, r);
+        }
+        const HALF_KNEE_DB: f32 = 3.0;
+        let env_db = 20.0 * self.envelope.log10();
+        self.last_env_db = env_db;
+        let over = env_db - self.threshold_db;
+        if over <= -HALF_KNEE_DB {
+            self.last_gr_db = 0.0;
+            return (l, r);
+        }
+        let slope = 1.0 - 1.0 / self.ratio;
+        let gr_db = if over < HALF_KNEE_DB {
+            slope * (over + HALF_KNEE_DB).powi(2) / (4.0 * HALF_KNEE_DB)
+        } else {
+            over * slope
+        };
+        self.last_gr_db = gr_db;
+        let gain = 10.0f32.powf(-gr_db / 20.0);
+        (l * gain, r * gain)
     }
 }
 
@@ -123,7 +233,7 @@ struct EqComp {
     low_l: Biquad, low_r: Biquad,
     mid_l: Biquad, mid_r: Biquad,
     hi_l:  Biquad, hi_r:  Biquad,
-    comp_l: Compressor, comp_r: Compressor,
+    comp:  Compressor,
 }
 
 impl EqComp {
@@ -132,7 +242,7 @@ impl EqComp {
             low_l: Biquad::identity(), low_r: Biquad::identity(),
             mid_l: Biquad::identity(), mid_r: Biquad::identity(),
             hi_l:  Biquad::identity(), hi_r:  Biquad::identity(),
-            comp_l: Compressor::bypass(), comp_r: Compressor::bypass(),
+            comp:  Compressor::bypass(),
         }
     }
 
@@ -147,19 +257,17 @@ impl EqComp {
         self.mid_r = Biquad::peaking(mf, eq_mid, 0.7, sr);
         self.hi_l  = Biquad::high_shelf(6000.0, eq_high, sr);
         self.hi_r  = Biquad::high_shelf(6000.0, eq_high, sr);
-        if ratio > 1.0 && thr_db < 0.0 {
-            self.comp_l = Compressor::new(thr_db, ratio, atk_ms, rel_ms, sr);
-            self.comp_r = Compressor::new(thr_db, ratio, atk_ms, rel_ms, sr);
+        self.comp = if ratio > 1.0 && thr_db < 0.0 {
+            Compressor::new(thr_db, ratio, atk_ms, rel_ms, sr)
         } else {
-            self.comp_l = Compressor::bypass();
-            self.comp_r = Compressor::bypass();
-        }
+            Compressor::bypass()
+        };
     }
 
     fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let l = self.hi_l.process(self.mid_l.process(self.low_l.process(l)));
         let r = self.hi_r.process(self.mid_r.process(self.low_r.process(r)));
-        (self.comp_l.process(l), self.comp_r.process(r))
+        self.comp.process_stereo(l, r)
     }
 }
 
@@ -292,6 +400,11 @@ impl InsertChain {
 
         (l, r)
     }
+
+    /// Latest pre-fader compressor detector input level (dBFS) and gain reduction (dB >= 0).
+    pub fn comp_telemetry(&self) -> (f32, f32) {
+        (self.eq_comp.comp.last_env_db, self.eq_comp.comp.last_gr_db)
+    }
 }
 
 // ── Meters + master limiter ───────────────────────────────────────────────────
@@ -302,6 +415,10 @@ pub struct StripMeter {
     pub peak: AtomicU32,
     /// Latched at >= 0.999; the UI resets it.
     pub clipped: AtomicBool,
+    /// Latest pre-fader compressor detector level in dBFS (f32 bits).
+    comp_in_db: AtomicU32,
+    /// Latest compressor gain reduction in positive dB (f32 bits).
+    comp_gr_db: AtomicU32,
     /// Pitches currently held on the strip, in MIDI order.
     pressed_keys: [AtomicU64; 2],
 }
@@ -311,6 +428,8 @@ impl StripMeter {
         StripMeter {
             peak: AtomicU32::new(0f32.to_bits()),
             clipped: AtomicBool::new(false),
+            comp_in_db: AtomicU32::new((-96.0f32).to_bits()),
+            comp_gr_db: AtomicU32::new(0.0f32.to_bits()),
             pressed_keys: Default::default(),
         }
     }
@@ -322,6 +441,16 @@ impl StripMeter {
     }
     pub fn read(&self) -> (f32, bool) {
         (f32::from_bits(self.peak.load(Ordering::Relaxed)), self.clipped.load(Ordering::Relaxed))
+    }
+    pub fn store_comp(&self, in_db: f32, gr_db: f32) {
+        self.comp_in_db.store(in_db.clamp(-96.0, 24.0).to_bits(), Ordering::Relaxed);
+        self.comp_gr_db.store(gr_db.clamp(0.0, 48.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn read_comp(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.comp_in_db.load(Ordering::Relaxed)),
+            f32::from_bits(self.comp_gr_db.load(Ordering::Relaxed)),
+        )
     }
     pub fn reset_clip(&self) {
         self.clipped.store(false, Ordering::Relaxed);
@@ -689,8 +818,14 @@ pub enum AudioEvent {
     SetClapParam { uid: String, param_id: u32, value: f64 },
     /// Relay-intercepted: build instances for these specs (diffed).
     LoadClapInstances { specs: Vec<super::clap::ClapSlotSpec> },
+    /// Relay-intercepted: open the native editor window for `uid`.
+    OpenClapEditor { uid: String, reply: crossbeam_channel::Sender<Result<(), String>> },
+    /// Relay-intercepted: close the native editor window for `uid`.
+    CloseClapEditor { uid: String },
     /// Relay-intercepted: collect state blobs from all live instances.
     CollectClapState { reply: crossbeam_channel::Sender<Vec<(String, Vec<u8>)>> },
+    /// Bypass all track inserts, CLAP FX plugins, and return buses (live A/B).
+    SetFxBypass { bypassed: bool },
     /// Immediately silence every synth voice on all strips + utility.
     Panic,
 }
@@ -987,8 +1122,13 @@ pub struct Mixer {
     pub(super) track_monitor: Option<(String, Box<super::track_monitor::TrackMonitorInput>)>,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    tap_l: Vec<f32>,
+    tap_r: Vec<f32>,
+    vis_tap: Option<(Arc<AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
     bpm: f64,
     returns_settings: crate::project::Returns,
+    /// Global FX bypass: skips track built-in inserts, CLAP FX, and return buses.
+    pub fx_bypass: bool,
 }
 
 /// Linear de-click envelope for a voice of length `len`, position
@@ -1029,9 +1169,22 @@ impl Mixer {
             track_monitor: None,
             scratch_l: vec![0.0; MAX_BLOCK],
             scratch_r: vec![0.0; MAX_BLOCK],
+            tap_l: vec![0.0; MAX_BLOCK],
+            tap_r: vec![0.0; MAX_BLOCK],
+            vis_tap: None,
             bpm: 120.,
             returns_settings: crate::project::Returns::default(),
+            fx_bypass: false,
         }
+    }
+
+    /// Attach a lock-free per-track / per-return live audio tap for UI spectrum analysis.
+    pub fn set_vis_tap(
+        &mut self,
+        target: Arc<AtomicU8>,
+        buf: Arc<Mutex<crate::dsp::output::OutputHistory>>,
+    ) {
+        self.vis_tap = Some((target, buf));
     }
 
     fn strip_mut(&mut self, idx: u8) -> Option<&mut Strip> {
@@ -1319,10 +1472,15 @@ impl Mixer {
                     p.queue_param(param_id, value);
                 }
             }
+            AudioEvent::SetFxBypass { bypassed } => {
+                self.fx_bypass = bypassed;
+            }
             // Relay/engine-handled variants: no-ops here.
             AudioEvent::Scheduled(_)
             | AudioEvent::RemoveClapInstance { .. }
             | AudioEvent::LoadClapInstances { .. }
+            | AudioEvent::OpenClapEditor { .. }
+            | AudioEvent::CloseClapEditor { .. }
             | AudioEvent::CollectClapState { .. }
             | AudioEvent::LoadStrips { .. }
             | AudioEvent::LoadAudioClips { .. } => {}
@@ -1339,14 +1497,41 @@ impl Mixer {
         let release_frames = ((self.sample_rate as f32 * 0.03) as usize).max(1);
         // Fader glide ≈15 ms: inaudible as a delay, long enough not to click.
         let glide = 1.0 - (-1.0 / (self.sample_rate.max(1) as f32 * 0.015)).exp();
-        let Mixer { strips, utility, returns, clap, master_meter, scratch_l, scratch_r, track_monitor, sample_rate, .. } = self;
+        let Mixer { strips, utility, returns, clap, master_meter, scratch_l, scratch_r, tap_l, tap_r, vis_tap, track_monitor, sample_rate, fx_bypass, .. } = self;
+        let fx_bypass = *fx_bypass;
+        let tap_target = vis_tap.as_ref().map(|(t, _)| t.load(Ordering::Relaxed)).unwrap_or(VIS_TAP_NONE);
 
         for rb in returns.iter_mut() {
             rb.in_l[..frames].fill(0.0);
             rb.in_r[..frames].fill(0.0);
         }
 
-        for st in strips.iter_mut() {
+        for (strip_idx, st) in strips.iter_mut().enumerate() {
+            let tapping_this = tap_target < MAX_STRIPS as u8 && usize::from(tap_target) == strip_idx;
+            if st.muted
+                && st.gain_l == 0.0
+                && st.gain_r == 0.0
+                && st.synth.is_none()
+                && st.sfz.is_none()
+                && st.clap_instrument.is_none()
+                && st.sample_voices.is_empty()
+                && st.clip_voices.is_empty()
+                && track_monitor.is_none()
+            {
+                st.gain_primed = true;
+                st.meter.store(0.0);
+                st.meter.store_comp(-96.0, 0.0);
+                if tapping_this {
+                    tap_l[..frames].fill(0.0);
+                    tap_r[..frames].fill(0.0);
+                    if let Some((_, buf)) = vis_tap.as_ref() {
+                        if let Ok(mut history) = buf.try_lock() {
+                            history.push(&tap_l[..frames], Some(&tap_r[..frames]));
+                        }
+                    }
+                }
+                continue;
+            }
             let sl = &mut scratch_l[..frames];
             let sr = &mut scratch_r[..frames];
             sl.fill(0.0);
@@ -1442,21 +1627,41 @@ impl Mixer {
             // Fully faded out: skip the chain (as a hard mute always did).
             if st.muted && st.gain_l == 0.0 && st.gain_r == 0.0 {
                 st.meter.store(0.0);
+                st.meter.store_comp(-96.0, 0.0);
+                if tapping_this {
+                    tap_l[..frames].fill(0.0);
+                    tap_r[..frames].fill(0.0);
+                    if let Some((_, buf)) = vis_tap.as_ref() {
+                        if let Ok(mut history) = buf.try_lock() {
+                            history.push(&tap_l[..frames], Some(&tap_r[..frames]));
+                        }
+                    }
+                }
                 continue;
             }
 
             // Built-in inserts (per frame, pre-fader).
-            for i in 0..frames {
-                let (l, r) = st.inserts.process(sl[i], sr[i]);
-                sl[i] = l;
-                sr[i] = r;
-            }
+            if fx_bypass {
+                st.meter.store_comp(-96.0, 0.0);
+            } else {
+                let mut block_in_db = -96.0f32;
+                let mut block_gr_db = 0.0f32;
+                for i in 0..frames {
+                    let (l, r) = st.inserts.process(sl[i], sr[i]);
+                    sl[i] = l;
+                    sr[i] = r;
+                    let (in_db, gr_db) = st.inserts.comp_telemetry();
+                    block_in_db = block_in_db.max(in_db);
+                    block_gr_db = block_gr_db.max(gr_db);
+                }
+                st.meter.store_comp(block_in_db, block_gr_db);
 
-            // CLAP insert chain (per block, in slot order, in place).
-            // Missing uids are skipped: effects pass through.
-            for uid in &st.clap_fx {
-                if let Some(p) = clap.get_mut(uid) {
-                    p.process(sl, sr);
+                // CLAP insert chain (per block, in slot order, in place).
+                // Missing uids are skipped: effects pass through.
+                for uid in &st.clap_fx {
+                    if let Some(p) = clap.get_mut(uid) {
+                        p.process(sl, sr);
+                    }
                 }
             }
 
@@ -1474,13 +1679,17 @@ impl Mixer {
                 }
                 let l = sl[i] * st.gain_l;
                 let r = sr[i] * st.gain_r;
+                if tapping_this {
+                    tap_l[i] = l;
+                    tap_r[i] = r;
+                }
                 peak = peak.max(l.abs()).max(r.abs());
                 // Post-fader sends into the shared return buses.
-                if st.send_reverb > 0.0 {
+                if !fx_bypass && st.send_reverb > 0.0 {
                     returns[0].in_l[i] += l * st.send_reverb;
                     returns[0].in_r[i] += r * st.send_reverb;
                 }
-                if st.send_delay > 0.0 {
+                if !fx_bypass && st.send_delay > 0.0 {
                     returns[1].in_l[i] += l * st.send_delay;
                     returns[1].in_r[i] += r * st.send_delay;
                 }
@@ -1488,11 +1697,19 @@ impl Mixer {
                 out_r[i] += r;
             }
             st.meter.store(peak);
+            if tapping_this {
+                if let Some((_, buf)) = vis_tap.as_ref() {
+                    if let Ok(mut history) = buf.try_lock() {
+                        history.push(&tap_l[..frames], Some(&tap_r[..frames]));
+                    }
+                }
+            }
         }
 
-        // Return buses: FX → gain → meter → (unless muted) sum into master.
-        // Muted buses keep processing so tails stay warm across unmute.
-        for rb in returns.iter_mut() {
+        // Return buses: FX → gain → meter → (unless muted/bypassed) sum into master.
+        // Muted or bypassed buses keep processing so tails decay cleanly across toggles.
+        for (ri, rb) in returns.iter_mut().enumerate() {
+            let tapping_return = (ri == 0 && tap_target == VIS_TAP_REVERB) || (ri == 1 && tap_target == VIS_TAP_DELAY);
             let mut peak = 0f32;
             for i in 0..frames {
                 let (l, r) = match &mut rb.fx {
@@ -1501,13 +1718,26 @@ impl Mixer {
                 };
                 let l = l * rb.gain;
                 let r = r * rb.gain;
-                peak = peak.max(l.abs()).max(r.abs());
-                if !rb.muted {
-                    out_l[i] += l;
-                    out_r[i] += r;
+                if tapping_return {
+                    tap_l[i] = if fx_bypass { 0.0 } else { l };
+                    tap_r[i] = if fx_bypass { 0.0 } else { r };
+                }
+                if !fx_bypass {
+                    peak = peak.max(l.abs()).max(r.abs());
+                    if !rb.muted {
+                        out_l[i] += l;
+                        out_r[i] += r;
+                    }
                 }
             }
             rb.meter.store(peak);
+            if tapping_return {
+                if let Some((_, buf)) = vis_tap.as_ref() {
+                    if let Ok(mut history) = buf.try_lock() {
+                        history.push(&tap_l[..frames], Some(&tap_r[..frames]));
+                    }
+                }
+            }
         }
 
         // Utility synth (metronome/previews), dry to master.
@@ -1547,6 +1777,31 @@ pub fn build_strips(
     (strips, meters)
 }
 
+/// Bounded process-wide SoundFont cache keyed by `(path, len, mtime)`.
+fn cached_soundfont(path: &str) -> Option<Arc<rustysynth::SoundFont>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+    type SfKey = (std::path::PathBuf, u64, Option<SystemTime>);
+    const MAX_SF_CACHE: usize = 8;
+
+    static CACHE: OnceLock<Mutex<HashMap<SfKey, Arc<rustysynth::SoundFont>>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key: SfKey = (std::path::PathBuf::from(path), meta.len(), meta.modified().ok());
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = lock.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Some(hit);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let sf = Arc::new(rustysynth::SoundFont::new(&mut file).ok()?);
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_SF_CACHE {
+        map.clear();
+    }
+    map.insert(key, Arc::clone(&sf));
+    Some(sf)
+}
+
 /// Build on a worker and report assets that could not be loaded.
 pub fn build_strips_report(specs: &[StripSpec], main_sf2: &std::path::Path, sample_rate: u32)
     -> (Vec<Strip>, Vec<Arc<StripMeter>>, Vec<String>) {
@@ -1562,15 +1817,10 @@ pub fn build_strips_report(specs: &[StripSpec], main_sf2: &std::path::Path, samp
      -> Option<Arc<SoundFont>> {
         fonts
             .entry(path.to_string())
-            .or_insert_with(|| {
-                std::fs::File::open(path)
-                    .ok()
-                    .and_then(|mut f| SoundFont::new(&mut f).ok())
-                    .map(Arc::new)
-            })
+            .or_insert_with(|| cached_soundfont(path))
             .clone()
     };
-    let main_font = load_font(&main_key, &mut fonts);
+    let mut main_font: Option<Option<Arc<SoundFont>>> = None;
     let mut sfz_instruments: std::collections::HashMap<String, Arc<super::sfz::SfzInstrument>> =
         std::collections::HashMap::new();
     let mut sfz_samples: std::collections::HashMap<std::path::PathBuf, Arc<super::sfz::SampleBuf>> =
@@ -1587,7 +1837,7 @@ pub fn build_strips_report(specs: &[StripSpec], main_sf2: &std::path::Path, samp
                 let sf = font
                     .as_deref()
                     .and_then(|p| load_font(p, &mut fonts))
-                    .or_else(|| main_font.clone());
+                    .or_else(|| main_font.get_or_insert_with(|| load_font(&main_key, &mut fonts)).clone());
                 if let Some(path) = font {
                     if fonts.get(path).is_some_and(|f| f.is_none()) { errors.push(format!("soundfont could not be loaded: {path}")); }
                 }
@@ -1605,12 +1855,12 @@ pub fn build_strips_report(specs: &[StripSpec], main_sf2: &std::path::Path, samp
             }
             StripKind::Sampler { pads } => {
                 for pad in pads {
-                    match super::load_wav_stereo(std::path::Path::new(&pad.path), sample_rate) {
+                    match super::load_sample_stereo(std::path::Path::new(&pad.path), sample_rate) {
                         Ok((left, right)) => {
                             let mut loaded = SamplerPadAudio::new(Arc::new(left), Arc::new(right), pad.gain);
                             loaded.gate = pad.gate;
                             for variant in &pad.variants {
-                                match super::load_wav_stereo(std::path::Path::new(&variant.path), sample_rate) {
+                                match super::load_sample_stereo(std::path::Path::new(&variant.path), sample_rate) {
                                     Ok((left, right)) => loaded.add_take(variant.min_velocity, variant.max_velocity,
                                         Arc::new(left), Arc::new(right), pad.gain * variant.gain),
                                     Err(e) => errors.push(format!("sampler variant {}: {e}", variant.path)),
@@ -2160,6 +2410,64 @@ mod tests {
     }
 
     #[test]
+    fn fx_bypass_mutes_inserts_clap_fx_and_returns_while_passing_dry_audio() {
+        let mut s = Strip::new(48_000);
+        let buf = Arc::new(vec![0.4f32; 4096]);
+        s.pads.insert(60, SamplerPadAudio::new(Arc::clone(&buf), buf, 1.0));
+        // Heavy drive + reverb send so active FX audibly alters level and adds a tail.
+        let fx = crate::project::EffectChain {
+            drive: 1.0,
+            reverb: 1.0,
+            ..Default::default()
+        };
+        s.inserts.configure(&fx);
+        s.send_reverb = 1.0;
+
+        let clap_plug = testplug("libdaw_clap_testplug_gain.so").map(|path| {
+            let mut inst = crate::audio::clap::ClapInstance::load(&path, "test.gain", 48_000, 8192).unwrap();
+            let gid = inst.handle.param_infos[0].id;
+            inst.processor.as_mut().unwrap().queue_param(gid, 0.25);
+            s.clap_fx = vec!["fx1".into()];
+            inst
+        });
+
+        let (mut m, _) = mixer_with_returns(vec![s]);
+        let mut handle = clap_plug.map(|mut inst| {
+            let proc_ = inst.processor.take().unwrap();
+            m.handle_event(AudioEvent::AddClapInstance { uid: "fx1".into(), processor: proc_ });
+            inst.handle
+        });
+
+        m.handle_event(AudioEvent::SetFxBypass { bypassed: true });
+        m.handle_event(AudioEvent::TriggerSample { strip: 0, pitch: 60, gain: 1.0 });
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        m.render_block(&mut l, &mut r);
+        // Dry sample at frame 128 should pass untouched (~0.4), without drive or 0.25 CLAP gain.
+        assert!((l[128] - 0.4).abs() < 1e-4, "dry signal under bypass got {}", l[128]);
+
+        // Unbypass: drive + CLAP gain (0.25) changes level, and return tail builds up.
+        m.handle_event(AudioEvent::SetFxBypass { bypassed: false });
+        m.render_block(&mut l, &mut r);
+        assert!(l[128] < 0.35, "FX should process when unbypassed, got {}", l[128]);
+
+        // Drain past the 4096-sample clip so only the reverb return tail remains, then toggle bypass.
+        let (mut tail_l, mut tail_r) = (vec![0.0f32; 4096], vec![0.0f32; 4096]);
+        m.render_block(&mut tail_l, &mut tail_r);
+        m.render_block(&mut l, &mut r);
+        let active_tail: f32 = l.iter().map(|v| v.abs()).sum();
+        assert!(active_tail > 0.01, "expected return tail when FX enabled");
+
+        m.handle_event(AudioEvent::SetFxBypass { bypassed: true });
+        m.render_block(&mut l, &mut r);
+        let bypassed_tail: f32 = l.iter().map(|v| v.abs()).sum();
+        assert!(bypassed_tail < 1e-6, "return tail should be silenced under bypass, got {bypassed_tail}");
+
+        if let Some(mut h) = handle.take() {
+            h.deactivate(m.remove_clap("fx1").unwrap());
+        }
+    }
+
+    #[test]
     fn strip_meter_round_trip_and_clip_latch() {
         let m = StripMeter::new();
         m.store(0.42);
@@ -2318,5 +2626,87 @@ mod sampler_expression_tests {
         assert_eq!(s.sample_voices.len(),MAX_SAMPLE_VOICES);
         assert_eq!(s.sample_voices.capacity(),capacity);
         assert!(SAMPLER_VOICE_STEALS.load(std::sync::atomic::Ordering::Relaxed)>=before+10);
+    }
+
+    #[test]
+    fn stereo_soft_knee_compressor_bypasses_and_preserves_stereo_image() {
+        let mut byp = Compressor::bypass();
+        assert_eq!(byp.process_stereo(0.8, -0.4), (0.8, -0.4));
+
+        let mut comp = Compressor::new(-20.0, 4.0, 2.0, 100.0, 44_100.0);
+        let mut last = (0.0f32, 0.0f32);
+        for _ in 0..4000 {
+            last = comp.process_stereo(0.8, 0.4);
+        }
+        assert!(last.0 < 0.45 && last.0 > 0.15, "compressed L should be attenuated, got {}", last.0);
+        assert!((last.0 / last.1 - 2.0).abs() < 1e-4, "stereo L/R ratio must stay 2:1, got {} / {}", last.0, last.1);
+    }
+
+    #[test]
+    fn dsp_curve_helpers_match_audio_processing() {
+        let mut fx = crate::project::EffectChain::default();
+        assert!(eq_filter_magnitude_db(&fx, 1000.0, 48_000.0).abs() < 1e-4);
+
+        fx.eq_mid_freq = 2500.0;
+        fx.eq_mid_gain = -4.0;
+        let mid_db = eq_filter_magnitude_db(&fx, 2500.0, 48_000.0);
+        assert!((mid_db + 4.0).abs() < 0.2, "mid cut magnitude {mid_db}");
+
+        fx.cutoff = 0.5;
+        assert!(eq_filter_magnitude_db(&fx, 12_000.0, 48_000.0) < -8.0);
+
+        // Soft-knee compressor continuity at thr - 3, thr, and far above thr.
+        assert!((compressor_output_db(-30.0, -20.0, 4.0) - (-30.0)).abs() < 1e-4);
+        assert!((compressor_output_db(-23.0, -20.0, 4.0) - (-23.0)).abs() < 1e-4);
+        let at_thr = compressor_output_db(-20.0, -20.0, 4.0);
+        assert!(at_thr < -20.0 && at_thr > -23.0, "soft knee at threshold: {at_thr}");
+        assert!((compressor_output_db(0.0, -20.0, 4.0) - (-15.0)).abs() < 1e-4);
+        assert_eq!(compressor_output_db(-5.0, -20.0, 1.0), -5.0);
+
+        assert_eq!(drive_transfer(0.5, 0.0), 0.5);
+        assert!((drive_transfer(0.5, 1.0) - (5.0f32).tanh()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn strip_meter_reports_compressor_gr_and_vis_tap_captures_target_strip() {
+        let tap_target = Arc::new(AtomicU8::new(1));
+        let tap_buf = Arc::new(Mutex::new(crate::dsp::output::OutputHistory::default()));
+        let mut m = Mixer::new(44100, None, Default::default(), Default::default());
+        m.set_vis_tap(Arc::clone(&tap_target), Arc::clone(&tap_buf));
+
+        let buf0 = Arc::new(vec![0.15; 4410]);
+        let mut s0 = Strip::new(44100);
+        s0.pads.insert(36, SamplerPadAudio::new(buf0.clone(), buf0, 1.0));
+        let meter0 = Arc::clone(&s0.meter);
+
+        let buf1 = Arc::new(vec![0.5; 4410]);
+        let mut s1 = Strip::new(44100);
+        s1.pads.insert(38, SamplerPadAudio::new(buf1.clone(), buf1, 1.0));
+        let fx1 = crate::project::EffectChain {
+            comp_threshold: -20.0,
+            comp_ratio: 4.0,
+            comp_attack_ms: 0.5,
+            ..Default::default()
+        };
+        s1.inserts.configure(&fx1);
+        let meter1 = Arc::clone(&s1.meter);
+
+        m.strips.push(s0);
+        m.strips.push(s1);
+        m.handle_event(AudioEvent::TriggerSample { strip: 0, pitch: 36, gain: 1.0 });
+        m.handle_event(AudioEvent::TriggerSample { strip: 1, pitch: 38, gain: 1.0 });
+
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        m.render_block(&mut l, &mut r);
+
+        let (in0, gr0) = meter0.read_comp();
+        let (in1, gr1) = meter1.read_comp();
+        assert!(in0 > -20.0 && gr0 == 0.0, "uncompressed strip0: in={in0} gr={gr0}");
+        assert!(in1 > -10.0 && gr1 > 5.0, "compressed strip1: in={in1} gr={gr1}");
+
+        // Tap target 1 captures strip 1 (~0.18..0.5), NOT strip 0 + strip 1 sum.
+        let tapped: Vec<_> = tap_buf.lock().unwrap().recent(256).collect();
+        assert_eq!(tapped.len(), 256);
+        assert!(tapped[255][0] < 0.35 && l[255] > tapped[255][0] + 0.10, "master={}, tapped={}", l[255], tapped[255][0]);
     }
 }

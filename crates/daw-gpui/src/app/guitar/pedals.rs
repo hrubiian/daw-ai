@@ -80,7 +80,7 @@ impl DawView {
     pub(super) fn drive_pedals(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme();
         let s = self.config.guitar.amp.pedals.drive;
-        pedal_panel(theme, "Drive pedal · before the amp")
+        pedal_panel(theme, "Drive pedal")
             .child(
                 div().flex().flex_wrap().gap_1().children(
                     [
@@ -143,7 +143,7 @@ impl DawView {
     pub(super) fn modulation_pedal(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme();
         let s = self.config.guitar.amp.pedals.modulation;
-        let mut panel = pedal_panel(theme, "Modulation · after the cabinet")
+        let mut panel = pedal_panel(theme, "Modulation")
             .child(
                 div().flex().flex_wrap().gap_1().children(
                     [

@@ -113,27 +113,31 @@ impl EffectParam {
         }
     }
 
-    fn apply(self, fx: &mut EffectChain, delta: f32) {
+    fn set(self, fx: &mut EffectChain, value: f32) {
         match self {
-            EffectParam::Reverb => fx.reverb = (fx.reverb + delta).clamp(0.0, 1.0),
-            EffectParam::Chorus => fx.chorus = (fx.chorus + delta).clamp(0.0, 1.0),
-            EffectParam::Cutoff => fx.cutoff = (fx.cutoff + delta).clamp(0.0, 1.0),
-            EffectParam::Resonance => fx.resonance = (fx.resonance + delta).clamp(0.0, 1.0),
-            EffectParam::LfoDepth => fx.lfo_depth = (fx.lfo_depth + delta).clamp(0.0, 1.0),
-            EffectParam::SendDelay => fx.send_delay = (fx.send_delay + delta).clamp(0.0, 1.0),
-            EffectParam::DelayTimeMs => fx.delay_time_ms = (fx.delay_time_ms as f32 + delta).clamp(0.0, 2000.0) as u32,
-            EffectParam::DelayFeedback => fx.delay_feedback = (fx.delay_feedback + delta).clamp(0.0, 0.95),
-            EffectParam::DelayMix => fx.delay_mix = (fx.delay_mix + delta).clamp(0.0, 1.0),
-            EffectParam::Drive => fx.drive = (fx.drive + delta).clamp(0.0, 1.0),
-            EffectParam::EqLowGain => fx.eq_low_gain = (fx.eq_low_gain + delta).clamp(-12.0, 12.0),
-            EffectParam::EqMidGain => fx.eq_mid_gain = (fx.eq_mid_gain + delta).clamp(-12.0, 12.0),
-            EffectParam::EqHighGain => fx.eq_high_gain = (fx.eq_high_gain + delta).clamp(-12.0, 12.0),
-            EffectParam::EqMidFreq => fx.eq_mid_freq = (fx.eq_mid_freq + delta).clamp(200.0, 8000.0),
-            EffectParam::CompThreshold => fx.comp_threshold = (fx.comp_threshold + delta).clamp(-60.0, 0.0),
-            EffectParam::CompRatio => fx.comp_ratio = (fx.comp_ratio + delta).clamp(1.0, 20.0),
-            EffectParam::CompAttackMs => fx.comp_attack_ms = (fx.comp_attack_ms + delta).clamp(0.5, 100.0),
-            EffectParam::CompReleaseMs => fx.comp_release_ms = (fx.comp_release_ms + delta).clamp(10.0, 1000.0),
+            EffectParam::Reverb => fx.reverb = value.clamp(0.0, 1.0),
+            EffectParam::Chorus => fx.chorus = value.clamp(0.0, 1.0),
+            EffectParam::Cutoff => fx.cutoff = value.clamp(0.0, 1.0),
+            EffectParam::Resonance => fx.resonance = value.clamp(0.0, 1.0),
+            EffectParam::LfoDepth => fx.lfo_depth = value.clamp(0.0, 1.0),
+            EffectParam::SendDelay => fx.send_delay = value.clamp(0.0, 1.0),
+            EffectParam::DelayTimeMs => fx.delay_time_ms = value.clamp(0.0, 2000.0).round() as u32,
+            EffectParam::DelayFeedback => fx.delay_feedback = value.clamp(0.0, 0.95),
+            EffectParam::DelayMix => fx.delay_mix = value.clamp(0.0, 1.0),
+            EffectParam::Drive => fx.drive = value.clamp(0.0, 1.0),
+            EffectParam::EqLowGain => fx.eq_low_gain = value.clamp(-12.0, 12.0),
+            EffectParam::EqMidGain => fx.eq_mid_gain = value.clamp(-12.0, 12.0),
+            EffectParam::EqHighGain => fx.eq_high_gain = value.clamp(-12.0, 12.0),
+            EffectParam::EqMidFreq => fx.eq_mid_freq = value.clamp(200.0, 8000.0),
+            EffectParam::CompThreshold => fx.comp_threshold = value.clamp(-60.0, 0.0),
+            EffectParam::CompRatio => fx.comp_ratio = value.clamp(1.0, 20.0),
+            EffectParam::CompAttackMs => fx.comp_attack_ms = value.clamp(0.5, 100.0),
+            EffectParam::CompReleaseMs => fx.comp_release_ms = value.clamp(10.0, 1000.0),
         }
+    }
+
+    fn apply(self, fx: &mut EffectChain, delta: f32) {
+        self.set(fx, self.value(fx) + delta);
     }
 }
 
@@ -146,6 +150,9 @@ pub struct Project {
     pub arrangement: Vec<ArrangementSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_clips: Vec<AudioClip>,
+    /// Capture selected for offline guitar reamping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_capture: Option<String>,
     /// Shared send-return buses (reverb + delay), fed post-fader per track.
     #[serde(default)]
     pub returns: Returns,
@@ -317,24 +324,31 @@ impl ReturnParam {
         }
     }
 
-    fn apply(self, r: &mut Returns, delta: f32) {
+    fn set(self, r: &mut Returns, value: f32) {
         match self {
-            ReturnParam::RevGain => r.reverb.gain = (r.reverb.gain + delta).clamp(0.0, 1.25),
-            ReturnParam::RevRoomSize => r.reverb.room_size = (r.reverb.room_size + delta).clamp(0.0, 1.0),
-            ReturnParam::RevDamping => r.reverb.damping = (r.reverb.damping + delta).clamp(0.0, 1.0),
-            ReturnParam::RevWidth => r.reverb.width = (r.reverb.width + delta).clamp(0.0, 1.0),
-            ReturnParam::DlyGain => r.delay.gain = (r.delay.gain + delta).clamp(0.0, 1.25),
-            ReturnParam::DlyTimeMs => { r.delay.sync = None; r.delay.time_ms = (r.delay.time_ms as f32 + delta).clamp(1.0, 12000.0) as u32; },
-            ReturnParam::DlyFeedback => r.delay.feedback = (r.delay.feedback + delta).clamp(0.0, 0.95),
-            Self::RevPredelay => r.reverb.predelay_ms = (r.reverb.predelay_ms as f32 + delta).clamp(0., 250.) as u32,
-            Self::RevLowCut => r.reverb.low_cut_hz = (r.reverb.low_cut_hz+delta).clamp(0., 2000.).min(r.reverb.high_cut_hz-10.),
-            Self::RevHighCut => r.reverb.high_cut_hz = (r.reverb.high_cut_hz+delta).clamp(500., 20000.).max(r.reverb.low_cut_hz+10.),
-            Self::DlyLowCut => r.delay.low_cut_hz = (r.delay.low_cut_hz+delta).clamp(0., 2000.).min(r.delay.high_cut_hz-10.),
-            Self::DlyHighCut => r.delay.high_cut_hz = (r.delay.high_cut_hz+delta).clamp(500., 20000.).max(r.delay.low_cut_hz+10.),
-            Self::DlyWidth => r.delay.width = (r.delay.width+delta).clamp(0., 1.),
-            Self::DlyModDepth => r.delay.modulation_ms = (r.delay.modulation_ms+delta).clamp(0., 20.),
-            Self::DlyModRate => r.delay.modulation_hz = (r.delay.modulation_hz+delta).clamp(0.05, 8.),
+            ReturnParam::RevGain => r.reverb.gain = value.clamp(0.0, 1.25),
+            ReturnParam::RevRoomSize => r.reverb.room_size = value.clamp(0.0, 1.0),
+            ReturnParam::RevDamping => r.reverb.damping = value.clamp(0.0, 1.0),
+            ReturnParam::RevWidth => r.reverb.width = value.clamp(0.0, 1.0),
+            ReturnParam::DlyGain => r.delay.gain = value.clamp(0.0, 1.25),
+            ReturnParam::DlyTimeMs => {
+                r.delay.sync = None;
+                r.delay.time_ms = value.clamp(1.0, 12000.0).round() as u32;
+            }
+            ReturnParam::DlyFeedback => r.delay.feedback = value.clamp(0.0, 0.95),
+            Self::RevPredelay => r.reverb.predelay_ms = value.clamp(0., 250.).round() as u32,
+            Self::RevLowCut => r.reverb.low_cut_hz = value.clamp(0., 2000.).min(r.reverb.high_cut_hz - 10.),
+            Self::RevHighCut => r.reverb.high_cut_hz = value.clamp(500., 20000.).max(r.reverb.low_cut_hz + 10.),
+            Self::DlyLowCut => r.delay.low_cut_hz = value.clamp(0., 2000.).min(r.delay.high_cut_hz - 10.),
+            Self::DlyHighCut => r.delay.high_cut_hz = value.clamp(500., 20000.).max(r.delay.low_cut_hz + 10.),
+            Self::DlyWidth => r.delay.width = value.clamp(0., 1.),
+            Self::DlyModDepth => r.delay.modulation_ms = value.clamp(0., 20.),
+            Self::DlyModRate => r.delay.modulation_hz = value.clamp(0.05, 8.),
         }
+    }
+
+    fn apply(self, r: &mut Returns, delta: f32) {
+        self.set(r, self.value(r) + delta);
     }
 }
 
@@ -499,6 +513,7 @@ pub struct Modulator {
 }
 
 impl ModDest {
+    pub const ALL: [Self; 4] = [ModDest::Cutoff, ModDest::Resonance, ModDest::Volume, ModDest::Pan];
     /// MIDI CC number this destination maps to for soundfont tracks.
     pub fn cc(self) -> u8 {
         match self {
@@ -517,6 +532,7 @@ impl ModDest {
 }
 
 impl LfoShape {
+    pub const ALL: [Self; 4] = [LfoShape::Sine, LfoShape::Triangle, LfoShape::Saw, LfoShape::Square];
     pub fn label(self) -> &'static str {
         match self {
             LfoShape::Sine => "sine", LfoShape::Triangle => "tri",
@@ -980,6 +996,7 @@ impl Project {
                 ArrangementSlot { track: "t2".into(), pattern: "p2".into(), bar: 0, offset_ticks: 0, len_bars: None, gain: 1.0 },
             ],
             audio_clips: Vec::new(),
+            nam_capture: None,
             returns: Returns::default(),
             loop_region: LoopRegion::default(),
             tempo_changes: Vec::new(),
@@ -1268,9 +1285,38 @@ impl Project {
         }
     }
 
+    /// Set a clamped absolute effect parameter on a track. `false` if no such track.
+    pub fn set_effect(&mut self, track_id: &str, param: EffectParam, value: f32) -> bool {
+        match self.track_mut(track_id) {
+            Some(t) => { param.set(&mut t.effects, value); true }
+            None => false,
+        }
+    }
+
     /// Nudge a return-bus parameter (clamped per param).
     pub fn nudge_return(&mut self, param: ReturnParam, delta: f32) {
         param.apply(&mut self.returns, delta);
+    }
+
+    /// Set a clamped absolute return-bus parameter.
+    pub fn set_return(&mut self, param: ReturnParam, value: f32) {
+        param.set(&mut self.returns, value);
+    }
+
+    /// Append a modulator to a track. `false` if no such track.
+    pub fn add_modulator(&mut self, track_id: &str, modulator: Modulator) -> bool {
+        match self.track_mut(track_id) {
+            Some(t) => { t.modulators.push(modulator); true }
+            None => false,
+        }
+    }
+
+    /// Remove a modulator by index from a track. `false` if out of bounds or missing track.
+    pub fn remove_modulator(&mut self, track_id: &str, idx: usize) -> bool {
+        match self.track_mut(track_id) {
+            Some(t) if idx < t.modulators.len() => { t.modulators.remove(idx); true }
+            _ => false,
+        }
     }
 
     /// Toggle mute on return 0 (reverb) or 1 (delay). Other indices: no-op.
@@ -1623,7 +1669,7 @@ impl Project {
     }
 
     /// Append a full-length audio clip on `track` at `start_sec` (clamped ≥0).
-    /// `src_len_sec` is the source WAV's duration. Returns the new clip's index.
+    /// `src_len_sec` is the source file's duration. Returns the new clip's index.
     pub fn add_audio_clip(&mut self, track: &str, path: &str, start_sec: f64, src_len_sec: f64) -> usize {
         self.audio_clips.push(AudioClip {
             track: track.to_string(),

@@ -1,26 +1,32 @@
 //! Local live-session bridge. One request per connection, bounded framing and
 //! timeouts; never falls back to editing a file when the session disappears.
-use anyhow::{ensure, Result};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::Result;
 use daw_core::{
     audio::input::TRANSPORT_STOPPED,
     project::{format, ClapSlot, Instrument, Project},
     sequencer::SequencerCommand,
     session::{Command, Edit, Request, Response, Session, SessionError},
 };
-use std::os::unix::{
-    fs::{MetadataExt, PermissionsExt},
-    net::{UnixListener, UnixStream},
-};
+#[cfg(unix)]
 use std::{
     io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    time::Duration,
+};
+use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
 const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
 /// These commands describe persisted edits. Frontends must publish their staged
 /// project through revision checks before the engine receives the edit.
@@ -52,14 +58,16 @@ pub fn operation_id() -> String {
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
+#[cfg(unix)]
 pub fn runtime_dir() -> Result<PathBuf> {
-    let uid = std::fs::metadata("/proc/self")?.uid();
+    // SAFETY: geteuid reads the process's effective UID without a pointer.
+    let uid = unsafe { libc::geteuid() };
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join(format!("daw-ai-{uid}"));
-    match std::fs::create_dir(&dir) {
-        Ok(()) => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?,
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
@@ -70,12 +78,14 @@ pub fn runtime_dir() -> Result<PathBuf> {
     );
     Ok(dir)
 }
+#[cfg(unix)]
 pub fn discover() -> Result<Vec<PathBuf>> {
     Ok(std::fs::read_dir(runtime_dir()?)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "sock") && UnixStream::connect(p).is_ok())
         .collect())
 }
+#[cfg(unix)]
 pub fn call(path: &Path, request: &Request) -> Result<Response> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -92,6 +102,16 @@ pub fn call(path: &Path, request: &Request) -> Result<Response> {
         .take(MAX_MESSAGE)
         .read_line(&mut text)?;
     Ok(serde_json::from_str(&text)?)
+}
+
+#[cfg(not(unix))]
+pub fn discover() -> Result<Vec<PathBuf>> {
+    anyhow::bail!("live MCP sessions require Unix sockets; open a .daw.json project file instead")
+}
+
+#[cfg(not(unix))]
+pub fn call(_: &Path, _: &Request) -> Result<Response> {
+    anyhow::bail!("live MCP sessions require Unix sockets; open a .daw.json project file instead")
 }
 struct Service {
     session: Mutex<Session>,
@@ -290,6 +310,7 @@ pub struct LiveSession {
     pub socket: PathBuf,
 }
 impl LiveSession {
+    #[cfg(unix)]
     pub fn start(
         project: Project,
         project_path: Option<&Path>,
@@ -323,9 +344,14 @@ impl LiveSession {
         Self::bind(
             service,
             hash,
-            runtime_dir()?.join(format!("{}.sock", operation_id())),
+            runtime_dir()?.join(format!(
+                "{}-{}.sock",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )),
         )
     }
+    #[cfg(unix)]
     fn bind(service: Arc<Service>, hash: String, socket: PathBuf) -> Result<Self> {
         let listener = UnixListener::bind(&socket)?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -558,6 +584,7 @@ impl LiveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn remote_instrument_load_waits_for_pause_while_drum_loop_keeps_scheduling() {
@@ -710,6 +737,7 @@ mod tests {
         assert!(service.execute(&request).unwrap().error.is_none());
         assert_eq!(*service.base.lock().unwrap(), PathBuf::from("/old/project"));
     }
+    #[cfg(unix)]
     #[test]
     fn socket_clients_conflict_retry_undo_and_disconnect() {
         let project = Project::default_project();
@@ -728,7 +756,11 @@ mod tests {
             base: Mutex::new(std::env::temp_dir()),
             legacy: std::env::temp_dir(),
         });
-        let socket = std::env::temp_dir().join(format!("daw-test-{}.sock", operation_id()));
+        let socket = std::env::temp_dir().join(format!(
+            "daw-test-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let live = LiveSession::bind(
             service,
             format::project_revision(&project).unwrap(),

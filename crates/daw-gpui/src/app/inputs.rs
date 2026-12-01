@@ -59,20 +59,12 @@ impl DawView {
         if self.capture_guitar && self.config.guitar.ampforge_enabled {
             if self.audio_take_active || self.audio_take_finishing { return Ok(()); }
             self.save_ampforge_state()?;
-            let slot = self.config.guitar.active_ampforge()?.cloned().ok_or_else(|| anyhow::anyhow!("AmpForge is not configured"))?;
-            let bpm = self.st.bpm();
-            if let Some(capture) = &mut self.host.capture { capture.set_plugin(&slot)?; capture.pump_plugin(bpm); }
-            return Ok(());
         }
+        let bpm = self.st.bpm();
         if let Some(capture) = &mut self.host.capture {
-            let ir = if self.capture_guitar
-                && self.config.guitar.amp.cabinet == daw_core::audio::amp::Cabinet::Ir
-            {
-                daw_io::cabinet::build_ir(&self.config.guitar, capture.sample_rate)?
-            } else {
-                Vec::new()
-            };
-            capture.set_guitar(self.capture_guitar.then_some(self.config.guitar.amp), &ir);
+            let guitar = self.capture_guitar.then_some(&self.config.guitar);
+            daw_io::host::set_capture_rig(capture, guitar)?;
+            capture.pump_plugin(bpm);
         }
         Ok(())
     }

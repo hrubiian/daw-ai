@@ -222,7 +222,9 @@ pub struct TakeResult {
 }
 
 /// An open take file: WAV writer, destination path, frames written so far.
-type OpenTake = (hound::WavWriter<std::io::BufWriter<std::fs::File>>, PathBuf, u64);
+/// Writer, path, frames written, and leading frames already trimmed to
+/// compensate the guitar rig's processing latency (NAM resampling).
+type OpenTake = (hound::WavWriter<std::io::BufWriter<std::fs::File>>, PathBuf, u64, u64);
 
 enum CaptureDsp {
     Dry,
@@ -251,17 +253,32 @@ fn drain_ring(
     let n = avail.min(buf.len());
     let got = consumer.pop_slice(&mut buf[..n]);
     let frames = got / ch;
-    if let Some((wav, _, written)) = take.as_mut() {
+    if let Some((wav, _, written, trimmed)) = take.as_mut() {
         let mut samples = extract_channels(&buf[..frames * ch], in_channels, selection);
+        // A NAM capture at another sample rate delays the rig's output; drop
+        // that many leading frames so the take lines up like a dry one.
+        let latency = match dsp {
+            CaptureDsp::Guitar(rigs) if selection.out_channels() == 1 => u64::from(rigs[0].latency_frames()),
+            _ => 0,
+        };
         match dsp {
             CaptureDsp::Dry => {},
+            CaptureDsp::Guitar(rigs) if selection.out_channels() == 1 => {
+                rigs[0].process_block(&mut samples);
+            }
             CaptureDsp::Guitar(rigs) => {
-                for (i, s) in samples.iter_mut().enumerate() { *s = rigs[i % selection.out_channels() as usize].process(*s); }
+                for frame in samples.as_chunks_mut::<2>().0.iter_mut() {
+                    frame[0] = rigs[0].process(frame[0]);
+                    frame[1] = rigs[1].process(frame[1]);
+                }
             }
             CaptureDsp::Plugin(plugin) => plugin.process(&mut samples),
         }
-        for sample in samples { let _ = wav.write_sample(sample); }
-        *written += frames as u64;
+        let drop = latency.saturating_sub(*trimmed).min(frames as u64) as usize;
+        *trimmed += drop as u64;
+        let out_channels = usize::from(selection.out_channels());
+        for &sample in &samples[drop * out_channels..] { let _ = wav.write_sample(sample); }
+        *written += (frames - drop) as u64;
     }
     *frames_consumed += frames as u64;
     true
@@ -275,7 +292,7 @@ fn finalize_take(
     start_tick: u32,
     out_tx: &Sender<TakeResult>,
 ) {
-    if let Some((wav, path, written)) = take {
+    if let Some((wav, path, written, _)) = take {
         let _ = wav.finalize();
         if written == 0 {
             let _ = std::fs::remove_file(&path);
@@ -368,7 +385,7 @@ pub fn run_writer(
                 take_tick = roll_start_tick.load(Ordering::Acquire);
                 let path = PathBuf::from(format!("{}-p{pass}.wav", base.display()));
                 match hound::WavWriter::create(&path, spec) {
-                    Ok(w) => take = Some((w, path, 0)),
+                    Ok(w) => take = Some((w, path, 0, 0)),
                     Err(e) => eprintln!("cannot create take {}: {e}", path.display()),
                 }
             }
@@ -532,13 +549,30 @@ impl CaptureStream {
         take_gate: Arc<AtomicU32>,
         roll_start_tick: Arc<AtomicU32>,
     ) -> Result<CaptureStream> {
+        Self::open_routed_with_buffer(
+            device_name, server_source, source_channels, selection, take_gate, roll_start_tick, None,
+        )
+    }
+
+    pub fn open_routed_with_buffer(
+        device_name: Option<&str>,
+        server_source: Option<&str>,
+        source_channels: Option<u16>,
+        selection: InputChannels,
+        take_gate: Arc<AtomicU32>,
+        roll_start_tick: Arc<AtomicU32>,
+        buffer_frames: Option<u32>,
+    ) -> Result<CaptureStream> {
         super::monitor::with_target(server_source, || Self::open_device(
-            if server_source.is_some() { None } else { device_name }, source_channels, selection, take_gate, roll_start_tick))
+            if server_source.is_some() { None } else { device_name },
+            source_channels, selection, take_gate, roll_start_tick, buffer_frames,
+        ))
     }
 
     fn open_device(
         device_name: Option<&str>, source_channels: Option<u16>, selection: InputChannels,
         take_gate: Arc<AtomicU32>, roll_start_tick: Arc<AtomicU32>,
+        buffer_frames: Option<u32>,
     ) -> Result<CaptureStream> {
         let host = cpal::default_host();
         let device = match device_name {
@@ -547,7 +581,6 @@ impl CaptureStream {
             None => host.default_input_device().ok_or_else(|| anyhow::anyhow!("no input device available"))?,
         };
 
-        let resolved = device.name().unwrap_or_default();
         let mut config = device.default_input_config()?;
         let last_channel = match selection { InputChannels::Mono(c) => c, InputChannels::Stereo(l, r) => l.max(r) };
         let required = super::monitor::required_input_channel(last_channel, source_channels)?;
@@ -555,8 +588,28 @@ impl CaptureStream {
             config = super::monitor::input_config_at(&device, config.sample_rate().0, required)?;
         }
         anyhow::ensure!(required < config.channels(), "cannot open all {} required input channels", u32::from(required) + 1);
-        let channels = config.channels();
-        let sample_rate = config.sample_rate().0;
+        let sample_format = config.sample_format();
+        let config: cpal::StreamConfig = config.into();
+        super::monitor::open_with_audio_buffer("capture", buffer_frames, |size| {
+            let mut stream_config = config.clone();
+            stream_config.buffer_size = size;
+            Self::start_stream(
+                &device, &stream_config, sample_format, selection,
+                take_gate.clone(), roll_start_tick.clone(),
+            )
+        })
+    }
+
+    fn start_stream(
+        device: &cpal::Device,
+        stream_config: &cpal::StreamConfig,
+        sample_format: cpal::SampleFormat,
+        selection: InputChannels,
+        take_gate: Arc<AtomicU32>,
+        roll_start_tick: Arc<AtomicU32>,
+    ) -> Result<CaptureStream> {
+        let channels = stream_config.channels;
+        let sample_rate = stream_config.sample_rate.0;
         let selection = selection.clamped(channels);
 
         let shared = Arc::new(CaptureShared::new());
@@ -570,16 +623,14 @@ impl CaptureStream {
         // to f32 in the callback. Requesting f32 unconditionally makes raw
         // ALSA `hw:` devices (e.g. the UMC404HD, S32_LE only) fail with
         // EINVAL in snd_pcm_hw_params_set_format; only plug layers convert.
-        let sample_format = config.sample_format();
-        let stream_config: cpal::StreamConfig = config.into();
         let stream = match sample_format {
-            cpal::SampleFormat::F32 => build_capture_stream::<f32>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::I32 => build_capture_stream::<i32>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::I16 => build_capture_stream::<i16>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::U16 => build_capture_stream::<u16>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::I8  => build_capture_stream::<i8>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::U8  => build_capture_stream::<u8>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
-            cpal::SampleFormat::F64 => build_capture_stream::<f64>(&device, &stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::F32 => build_capture_stream::<f32>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::I32 => build_capture_stream::<i32>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::I16 => build_capture_stream::<i16>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::U16 => build_capture_stream::<u16>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::I8  => build_capture_stream::<i8>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::U8  => build_capture_stream::<u8>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
+            cpal::SampleFormat::F64 => build_capture_stream::<f64>(device, stream_config, channels, selection, Arc::clone(&take_gate), Arc::clone(&shared), producer, monitor),
             other => anyhow::bail!("unsupported input sample format {other:?}"),
         }?;
         stream.play()?;
@@ -595,7 +646,7 @@ impl CaptureStream {
         Ok(CaptureStream {
             _stream: Some(stream),
             shared,
-            device_name: resolved,
+            device_name: device.name().unwrap_or_default(),
             channels,
             sample_rate,
             selection,
@@ -649,6 +700,19 @@ impl CaptureStream {
         })));
         let _ = self.ctrl_tx.send(WriterCmd::Guitar(rigs));
         self.plugin = None; // Writer returned any external processor before controller teardown.
+    }
+
+    pub fn set_nam(&mut self, settings: super::amp::AmpSettings, ir: &[f32], model: super::nam::NamModel) -> Result<()> {
+        anyhow::ensure!(self.selection.out_channels() == 1, "NAM recording needs a mono input; select Mono in the track input picker");
+        let mut rig = super::amp::GuitarRig::new(self.sample_rate);
+        rig.set(settings);
+        rig.set_ir(ir);
+        rig.set_nam(model);
+        let rigs = Box::new([rig, super::amp::GuitarRig::new(self.sample_rate)]);
+        self.ctrl_tx.send(WriterCmd::Guitar(Some(rigs)))
+            .map_err(|_| anyhow::anyhow!("recording writer disconnected"))?;
+        self.plugin = None;
+        Ok(())
     }
 
     /// Update controls without clearing filter, gate, or pedal histories.

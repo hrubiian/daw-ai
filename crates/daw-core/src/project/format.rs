@@ -206,6 +206,9 @@ pub fn resolve_assets(project: &Project, base: &Path, legacy_root: &Path) -> Pro
     for c in &mut p.audio_clips {
         resolve(&mut c.path);
     }
+    if let Some(path) = &mut p.nam_capture {
+        resolve(path);
+    }
     p
 }
 

@@ -53,7 +53,8 @@ pub fn fingerprint(project: &Project, r: &crate::analysis::AnalysisReport) -> Fi
 
 /// Render the project and fingerprint the result.
 pub fn render_fingerprint(project: &Project, sf2: &Path) -> anyhow::Result<Fingerprint> {
-    let (samples, sr) = daw_core::audio::export::render_project_samples(project, sf2, false)?;
+    let rendered = crate::render_cache::render_cached(project, sf2, None)?;
+    let (samples, sr) = (&rendered.0, rendered.1);
     let l: Vec<f32> = samples.iter().step_by(2).copied().collect();
     let r: Vec<f32> = samples.iter().skip(1).step_by(2).copied().collect();
     let rep = crate::analysis::analyze_with_timing(

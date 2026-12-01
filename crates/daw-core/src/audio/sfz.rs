@@ -616,26 +616,47 @@ fn inspect_wav_metadata(path: &Path) -> (u32, Option<(usize, usize)>) {
     (sample_rate, smpl_loop)
 }
 
+fn global_sample_cache() -> &'static std::sync::Mutex<
+    HashMap<(PathBuf, u64, Option<std::time::SystemTime>, u32), (Arc<SampleBuf>, u32)>,
+> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, u64, Option<std::time::SystemTime>, u32), (Arc<SampleBuf>, u32)>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn load_sample_cached(
     path: &Path,
     target_sr: u32,
     cache: &mut HashMap<PathBuf, Arc<SampleBuf>>,
 ) -> Result<(Arc<SampleBuf>, u32)> {
-    let (src_sr, raw_loop) = inspect_wav_metadata(path);
-    if let Some(buf) = cache.get(path) {
-        return Ok((Arc::clone(buf), src_sr));
-    }
+    const MAX_GLOBAL_SAMPLES: usize = 2048;
+
     let wav_path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
         path.to_path_buf()
     } else {
         let alt = path.with_extension("wav");
         if alt.exists() { alt } else { path.to_path_buf() }
     };
-    let (src_sr, raw_loop) = if wav_path != path {
-        inspect_wav_metadata(&wav_path)
-    } else {
-        (src_sr, raw_loop)
-    };
+    let meta = std::fs::metadata(&wav_path).ok();
+    let global_key = meta
+        .as_ref()
+        .map(|m| (wav_path.clone(), m.len(), m.modified().ok(), target_sr));
+
+    if let Some(key) = &global_key {
+        if let Some((buf, src_sr)) = global_sample_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+        {
+            cache.entry(wav_path).or_insert_with(|| Arc::clone(&buf));
+            return Ok((buf, src_sr));
+        }
+    }
+
+    let (src_sr, raw_loop) = inspect_wav_metadata(&wav_path);
     if let Some(buf) = cache.get(&wav_path) {
         return Ok((Arc::clone(buf), src_sr));
     }
@@ -654,6 +675,13 @@ fn load_sample_cached(
         embedded_loop,
     });
     cache.insert(wav_path, Arc::clone(&buf));
+    if let Some(key) = global_key {
+        let mut g = global_sample_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_GLOBAL_SAMPLES {
+            g.clear();
+        }
+        g.insert(key, (Arc::clone(&buf), src_sr));
+    }
     Ok((buf, src_sr))
 }
 

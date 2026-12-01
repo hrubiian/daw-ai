@@ -38,38 +38,9 @@ play.
 
 ## Quickstart
 
-Building on Linux needs a recent stable Rust and a few system libraries
-(Debian/Ubuntu names):
-
-```bash
-sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev \
-  libvulkan-dev libxcb1-dev libfontconfig1-dev libssl-dev pkg-config fluid-soundfont-gm
-```
-
-From the repository, open **First Light**, an eight-bar demo that uses only
-the default General MIDI SoundFont:
-
-```bash
-./fetch-assets.sh --quickstart
-cargo run --release --locked -- --gui examples/quickstart.daw.json
-```
-
-The setup links the distribution's FluidR3 GM SoundFont to `assets/GeneralUser.sf2`
-if needed. On other Linux distributions, put a General MIDI `.sf2` file at that
-location. Press **Space** to play the demo.
-
-If you hear silence, run `cargo run --release --locked -- doctor examples/quickstart.daw.json`
-to check the project, SoundFont, output configuration, MIDI inputs and CLAP paths.
-Use `doctor --headless` to skip hardware checks. For a render without audio hardware,
-run `cargo run --release --locked -- examples/quickstart.daw.json --export-wav first-light.wav`.
-
-`ffmpeg` is optional (needed for MP3 export); Surge XT is optional
-(sound design from words through the MCP server).
-
-- GNOME/Wayland: use `./run-gui.sh` for a normal resizable window
-  on systems that need XWayland. Native Wayland also has client window controls.
-- Terminal UI: `cargo run --release --locked -- examples/quickstart.daw.json` ([TUI guide](docs/tui.md)).
-- See [Examples](examples/README.md) for the longer, sample-based MCP demo.
+See the [installation guide](docs/installation.md) for setup and the First Light demo on
+[Linux](docs/installation.md#linux), [macOS](docs/installation.md#macos), and
+[Windows](docs/installation.md#windows).
 
 ## Basic workflow
 
@@ -179,7 +150,7 @@ Native VST2/VST3 binaries require separate host support.
 | **Recording** | Transport-synced takes with count-in, punch-in/out, loop-cycle takes (one WAV per pass), MIDI recording into patterns, input metering with clip latch |
 | **Plugins** | CLAP hosting: instruments and insert effects, plugin discovery, generic param editing, state saved in the project |
 | **AI** | MCP server (about 75 tools), JSON project format, live shared sessions, JAM hot-reload, listening and analysis tools (mix, melody, groove, arrangement), auditions, auto-balance, track comments the agent can read |
-| **Guitar** | Low-latency live amp rig (gate, boost, amp, modeled cabinets with A/B blend, pedals), custom cabinet IRs, presets, recording dry or through the rig, optional AmpForge CLAP backend ([guide](docs/guitar-amp.md)) |
+| **Guitar** | Low-latency live amp rig (gate, boost, amp, modeled cabinets with A/B blend, pedals), custom cabinet IRs, presets, recording dry or through the rig, optional native NAM and AmpForge CLAP backends ([guide](docs/guitar-amp.md)) |
 | **I/O** | GM soundfonts (per-track `.sf2`), SFZ multi-sampled instruments, velocity-layered samplers with alternate takes, audio clips, MIDI input, WAV and MP3 export |
 
 ## Architecture
