@@ -240,6 +240,35 @@ impl Project {
                 );
             }
         }
+        // L5 · Validate sidechain source existence and acyclicity across all tracks.
+        let mut sc_map: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for t in &self.tracks {
+            if let Some(src) = t.sidechain_source.as_deref() {
+                ensure!(
+                    tracks.contains(src),
+                    "track {} sidechain_source '{}' does not exist",
+                    t.id,
+                    src
+                );
+                ensure!(
+                    src != t.id.as_str(),
+                    "track {} cannot sidechain from itself",
+                    t.id
+                );
+                sc_map.insert(t.id.as_str(), src);
+            }
+        }
+        for &start in sc_map.keys() {
+            let mut cur = start;
+            let mut visited = HashSet::new();
+            while let Some(&next) = sc_map.get(cur) {
+                ensure!(
+                    visited.insert(cur),
+                    "sidechain routing cycle detected involving track '{cur}'"
+                );
+                cur = next;
+            }
+        }
         for s in &self.arrangement {
             ensure!(
                 tracks.contains(s.track.as_str()) && patterns.contains(s.pattern.as_str()),
@@ -299,6 +328,73 @@ impl Project {
                 && self.loop_region.end_bar.checked_mul(tpb).is_some(),
             "invalid loop bounds"
         );
+
+        // I1 · Validate optional section markers and chord changes.
+        ensure!(self.sections.len() <= MAX_SECTIONS, "too many sections");
+        let mut section_ids = HashSet::new();
+        for (idx, sec) in self.sections.iter().enumerate() {
+            ensure!(
+                !sec.id.trim().is_empty() && section_ids.insert(sec.id.as_str()),
+                "empty or duplicate section id: {}",
+                sec.id
+            );
+            ensure!(
+                !sec.name.trim().is_empty() && sec.name.len() <= 128,
+                "section '{}' needs a non-empty name (<=128 chars)",
+                sec.id
+            );
+            ensure!(
+                sec.start_tick < sec.end_tick,
+                "section '{}' requires start_tick < end_tick ({}..{})",
+                sec.id,
+                sec.start_tick,
+                sec.end_tick
+            );
+            if idx > 0 {
+                let prev = &self.sections[idx - 1];
+                ensure!(
+                    prev.end_tick <= sec.start_tick,
+                    "sections '{}' and '{}' must be sorted and non-overlapping",
+                    prev.id,
+                    sec.id
+                );
+            }
+            for fg in &sec.foreground_track_ids {
+                ensure!(
+                    tracks.contains(fg.as_str()),
+                    "section '{}' references missing foreground track '{}'",
+                    sec.id,
+                    fg
+                );
+            }
+            if let Some(energy) = sec.intended_energy {
+                range("section intended_energy", f64::from(energy), 0., 1.)?;
+            }
+            ensure!(
+                sec.transition_notes.len() <= 512,
+                "section '{}' transition_notes exceed 512 chars",
+                sec.id
+            );
+        }
+
+        ensure!(self.chords.len() <= MAX_CHORDS, "too many chord changes");
+        ensure!(
+            self.chords.windows(2).all(|w| w[0].tick < w[1].tick),
+            "chord changes must have unique, ascending ticks"
+        );
+        for chord in &self.chords {
+            ensure!(
+                !chord.symbol.trim().is_empty() && chord.symbol.len() <= 32,
+                "chord symbol must be 1..=32 chars"
+            );
+            if let Some(dur) = chord.duration_ticks {
+                ensure!(
+                    dur > 0 && chord.tick.checked_add(dur).is_some(),
+                    "chord '{}' has invalid duration_ticks",
+                    chord.symbol
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -365,5 +461,93 @@ mod tests {
         assert!(p.set_pattern_swing("p2", Some(1.2)).is_err());
         assert!(p.set_track_pitch_bend_range("t2", 0).is_err());
         assert!(p.set_track_pitch_bend_range("t2", 25).is_err());
+    }
+
+    #[test]
+    fn sections_and_chords_validate_legacy_3_4_tempo_change_adjacent_deleted_fg_and_preserve_events() {
+        // 1. Legacy JSON without sections/chords loads and validates cleanly.
+        let legacy_json = r#"{
+            "version": "0.1",
+            "project": {"name":"Legacy","bpm":120.0,"time_signature":[4,4],"key":"C","scale":"major"},
+            "tracks": [],
+            "patterns": [],
+            "arrangement": []
+        }"#;
+        let legacy: Project = serde_json::from_str(legacy_json).unwrap();
+        legacy.validate().unwrap();
+        assert!(legacy.sections.is_empty() && legacy.chords.is_empty());
+
+        // 2. 3/4 meter (360 ticks/bar), adjacent sections, chord held across tempo change,
+        //    deleted foreground track cleanup, and unchanged scheduled event trace.
+        let mut p = Project::default_project();
+        p.set_time_signature(3, 4).unwrap();
+        let tpb = p.ticks_per_bar();
+        assert_eq!(tpb, 360);
+        p.set_tempo_changes(vec![TempoPoint { tick: 2 * tpb, bpm: 96.0, ramp: false }]).unwrap();
+        let events_before: Vec<_> = p
+            .tracks
+            .iter()
+            .map(|t| crate::project::phrase::capture_track_scheduled_events(&p, &t.id, 8 * tpb))
+            .collect();
+
+        p.sections = vec![
+            SectionMarker {
+                id: "intro".into(),
+                name: "Intro".into(),
+                start_tick: 0,
+                end_tick: 4 * tpb,
+                pulse: Some("3/4 waltz".into()),
+                foreground_track_ids: vec!["t2".into()],
+                intended_energy: Some(0.35),
+                transition_notes: "swell into verse".into(),
+            },
+            SectionMarker {
+                id: "verse".into(),
+                name: "Verse".into(),
+                start_tick: 4 * tpb, // adjacent!
+                end_tick: 8 * tpb,
+                pulse: Some("3/4 waltz".into()),
+                foreground_track_ids: vec!["t2".into()],
+                intended_energy: Some(0.65),
+                transition_notes: String::new(),
+            },
+        ];
+        // Chord held from bar 1 (tick 0) across tempo change at bar 3 (tick 2*tpb) until bar 5!
+        p.chords = vec![
+            ChordChange { tick: 0, symbol: "Am9".into(), duration_ticks: Some(4 * tpb) },
+            ChordChange { tick: 4 * tpb, symbol: "Fmaj7".into(), duration_ticks: None },
+        ];
+        p.validate().unwrap();
+
+        // Active chord across tempo change at tick 3*tpb is still Am9; at 4*tpb is Fmaj7.
+        assert_eq!(p.active_chord_at(3 * tpb).unwrap().symbol, "Am9");
+        assert_eq!(p.active_chord_at(4 * tpb).unwrap().symbol, "Fmaj7");
+
+        // Offscreen section start: inspecting bars 2..4 (720..1440) still finds Intro (0..1440)!
+        let ov = p.sections_overlapping(2 * tpb, 4 * tpb);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].id, "intro");
+
+        // Annotations alone MUST leave scheduled events bit-for-bit identical!
+        let events_after: Vec<_> = p
+            .tracks
+            .iter()
+            .map(|t| crate::project::phrase::capture_track_scheduled_events(&p, &t.id, 8 * tpb))
+            .collect();
+        assert_eq!(events_before, events_after);
+
+        // Reject overlapping sections, duplicate chord ticks, or missing foreground track.
+        let mut bad_ov = p.clone();
+        bad_ov.sections[1].start_tick = 4 * tpb - 1;
+        assert!(bad_ov.validate().is_err());
+
+        let mut bad_fg = p.clone();
+        bad_fg.sections[0].foreground_track_ids.push("ghost_track".into());
+        assert!(bad_fg.validate().is_err());
+
+        // Removing a foreground track automatically prunes it from sections so project stays valid!
+        assert!(p.remove_track("t2"));
+        p.validate().unwrap();
+        assert!(p.sections[0].foreground_track_ids.is_empty());
     }
 }

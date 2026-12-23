@@ -32,8 +32,10 @@ pub struct ScheduledEvent {
 }
 impl ScheduledEvent {
     pub fn cancelled(&self, generation: u64) -> bool {
-        // Project/control changes still apply and acknowledge on pause. Only
-        // obsolete performance events must be suppressed after seek/stop.
+        // Project/control changes still apply and acknowledge on pause/seek.
+        // Obsolete performance notes AND performance controls (sustain, CC,
+        // pitch bend, LFO modulation, volume automation) must be suppressed
+        // after seek/stop so a stale sustain-on or bend never latches.
         self.generation != generation
             && matches!(
                 self.event,
@@ -41,9 +43,57 @@ impl ScheduledEvent {
                     | AudioEvent::NoteOff { .. }
                     | AudioEvent::TriggerSample { .. }
                     | AudioEvent::TriggerAudioClip { .. }
+                    | AudioEvent::RawCC { .. }
+                    | AudioEvent::PitchBend { .. }
+                    | AudioEvent::Modulate { .. }
+                    | AudioEvent::SetStripVolumeAutomation { .. }
                     | AudioEvent::PublishU32 { .. }
                     | AudioEvent::PublishU8 { .. }
             )
+    }
+
+    /// True for release, panic, lifecycle, and acknowledgement events that
+    /// may use the reserved tail of bounded rings/queues under overload.
+    pub fn is_critical(&self) -> bool {
+        is_critical_audio_event(&self.event)
+    }
+}
+
+/// True for release, panic, resource-swap, and revision-acknowledgement events
+/// that must bypass non-critical overload throttling to avoid stuck voices or
+/// lost lifecycle state.
+pub fn is_critical_audio_event(event: &AudioEvent) -> bool {
+    match event {
+        AudioEvent::NoteOff { .. }
+        | AudioEvent::Panic
+        | AudioEvent::StopAudioClips
+        | AudioEvent::SetStrips { .. }
+        | AudioEvent::PreparedAudioClips { .. }
+        | AudioEvent::SetAudioClips { .. }
+        | AudioEvent::RetireAudioBuffer { .. }
+        | AudioEvent::SetTrackMonitor { .. }
+        | AudioEvent::AddClapInstance { .. }
+        | AudioEvent::RemoveClapInstance { .. }
+        | AudioEvent::Applied { .. }
+        | AudioEvent::PublishU32 { .. }
+        | AudioEvent::PublishU8 { .. } => true,
+        // Pedal-up (CC64 < 64), All Sound Off (CC120), All Notes Off (CC123).
+        AudioEvent::RawCC { cc: 64, value, .. } => *value < 64,
+        AudioEvent::RawCC { cc: 120 | 123, .. } => true,
+        AudioEvent::Scheduled(inner) => is_critical_audio_event(&inner.event),
+        _ => false,
+    }
+}
+
+/// True for voice-releasing events that must trigger a deterministic immediate
+/// release fallback if even reserved queue capacity is exhausted.
+pub fn is_release_audio_event(event: &AudioEvent) -> bool {
+    match event {
+        AudioEvent::NoteOff { .. } | AudioEvent::Panic | AudioEvent::StopAudioClips => true,
+        AudioEvent::RawCC { cc: 64, value, .. } => *value < 64,
+        AudioEvent::RawCC { cc: 120 | 123, .. } => true,
+        AudioEvent::Scheduled(inner) => is_release_audio_event(&inner.event),
+        _ => false,
     }
 }
 struct Entry {
@@ -70,17 +120,46 @@ pub struct EventQueue {
     events: BinaryHeap<Entry>,
     serial: u64,
     capacity: usize,
+    critical_reserve: usize,
 }
 impl EventQueue {
+    /// Create a queue holding up to `capacity` non-critical events plus a
+    /// dedicated `critical_reserve` tail reserved exclusively for note-offs,
+    /// pedal-up, panic, lifecycle swaps, and revision acknowledgements.
     pub fn new(capacity: usize) -> Self {
+        let critical_reserve = if capacity >= 16 {
+            (capacity / 8).clamp(2, 256)
+        } else if capacity > 0 {
+            2
+        } else {
+            0
+        };
         Self {
-            events: BinaryHeap::with_capacity(capacity),
+            events: BinaryHeap::with_capacity(capacity.saturating_add(critical_reserve)),
             serial: 0,
             capacity,
+            critical_reserve,
         }
     }
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn critical_reserve(&self) -> usize {
+        self.critical_reserve
+    }
     pub fn push(&mut self, event: Box<ScheduledEvent>) -> Result<(), Box<ScheduledEvent>> {
-        if self.events.len() == self.capacity {
+        let limit = if event.is_critical() {
+            self.capacity.saturating_add(self.critical_reserve)
+        } else {
+            self.capacity
+        };
+        if self.events.len() >= limit {
             return Err(event);
         }
         self.events.push(Entry {

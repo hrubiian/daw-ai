@@ -174,6 +174,91 @@ pub fn seconds_to_tick(base_bpm: f64, points: &[TempoPoint], sec: f64) -> u32 {
     cur_tick.saturating_add((rem * cur_bpm / k).round() as u32)
 }
 
+fn segment_duration_f64(du: f64, b0: f64, b1: f64, ramp: bool) -> f64 {
+    if du <= 0.0 {
+        return 0.0;
+    }
+    let k = 60.0 / f64::from(TICKS_PER_BEAT);
+    if !ramp || (b1 - b0).abs() <= 1e-9 {
+        du * k / b0
+    } else {
+        k * (du / (b1 - b0)) * (b1 / b0).ln()
+    }
+}
+
+pub fn tick_f64_to_seconds(base_bpm: f64, points: &[TempoPoint], tick: f64) -> f64 {
+    if tick <= 0.0 || !tick.is_finite() {
+        return 0.0;
+    }
+    let mut cur_bpm = clamp_bpm(base_bpm);
+    let k = 60.0 / f64::from(TICKS_PER_BEAT);
+    if points.is_empty() {
+        return tick * k / cur_bpm;
+    }
+    let mut cur_tick = 0.0f64;
+    let mut secs = 0.0f64;
+    for pt in points {
+        let pt_bpm = clamp_bpm(pt.bpm);
+        let pt_tick = f64::from(pt.tick);
+        if pt.tick == 0 {
+            cur_bpm = pt_bpm;
+            continue;
+        }
+        if tick <= pt_tick {
+            let du = (tick - cur_tick).max(0.0);
+            if pt.ramp && pt_tick > cur_tick {
+                let frac = du / (pt_tick - cur_tick);
+                let end_bpm = cur_bpm + (pt_bpm - cur_bpm) * frac;
+                secs += segment_duration_f64(du, cur_bpm, end_bpm, true);
+            } else {
+                secs += segment_duration_f64(du, cur_bpm, cur_bpm, false);
+            }
+            return secs;
+        }
+        let du = (pt_tick - cur_tick).max(0.0);
+        secs += segment_duration_f64(du, cur_bpm, pt_bpm, pt.ramp);
+        cur_tick = pt_tick;
+        cur_bpm = pt_bpm;
+    }
+    secs + segment_duration_f64((tick - cur_tick).max(0.0), cur_bpm, cur_bpm, false)
+}
+
+pub fn seconds_to_tick_f64(base_bpm: f64, points: &[TempoPoint], sec: f64) -> f64 {
+    if sec <= 0.0 || !sec.is_finite() {
+        return 0.0;
+    }
+    let mut cur_bpm = clamp_bpm(base_bpm);
+    let k = 60.0 / f64::from(TICKS_PER_BEAT);
+    if points.is_empty() {
+        return sec * cur_bpm / k;
+    }
+    let mut cur_tick = 0.0f64;
+    let mut rem = sec;
+    for pt in points {
+        let pt_bpm = clamp_bpm(pt.bpm);
+        let pt_tick = f64::from(pt.tick);
+        if pt.tick == 0 {
+            cur_bpm = pt_bpm;
+            continue;
+        }
+        let du = (pt_tick - cur_tick).max(0.0);
+        let seg_sec = segment_duration_f64(du, cur_bpm, pt_bpm, pt.ramp);
+        if rem <= seg_sec {
+            let offset = if !pt.ramp || (pt_bpm - cur_bpm).abs() <= 1e-9 || du <= 0.0 {
+                rem * cur_bpm / k
+            } else {
+                let bt = cur_bpm * (rem * (pt_bpm - cur_bpm) / (k * du)).exp();
+                du * (bt - cur_bpm) / (pt_bpm - cur_bpm)
+            };
+            return cur_tick + offset.clamp(0.0, du);
+        }
+        rem -= seg_sec;
+        cur_tick = pt_tick;
+        cur_bpm = pt_bpm;
+    }
+    cur_tick + (rem * cur_bpm / k)
+}
+
 pub fn bar_sample_map(
     bar: u32,
     base_bpm: f64,
@@ -244,5 +329,12 @@ mod tests {
         assert_eq!(bpm_at_tick(320.0, &pts_fast, 480), 400.0);
         assert_eq!(bpm_at_tick(450.0, &[], 0), MAX_BPM);
         assert!((tick_to_seconds(400.0, &[], 480) - 0.6).abs() < 1e-9);
+
+        // Fractional sub-tick round trip across step and ramp.
+        for sec in [0.0, 0.00137, 2.0, 2.51234, 4.12345, 7.89123] {
+            let tick = seconds_to_tick_f64(120.0, &pts, sec);
+            let back = tick_f64_to_seconds(120.0, &pts, tick);
+            assert!((back - sec).abs() < 1e-9, "sub-tick round-trip failed: sec={sec}, tick={tick}, back={back}");
+        }
     }
 }

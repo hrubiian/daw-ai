@@ -2,6 +2,10 @@
 
 ## Compose, render, revise
 
+Use `compose` for a set of parts in the same display bars. Supply the guide
+first, then its followers. Prefer native edits to intermediate scripts. Use
+`edit_batch` for exact tick-level edits. See [composition examples](compose.md).
+
 1. Turn the brief into a testable musical intent. Describe who carries the
    pulse, who carries the melody, and what changes by the end of the phrase.
    Write an original motif of two to four bars and an answer. Save the
@@ -29,10 +33,12 @@
 
 ### Listening tools
 
+`listen` renders a bar range and returns numerical technical measurements (peak/RMS dBFS, clipping, per-bar loudness, stereo correlation, mono-fold and stereo spectral balance). Treat these as technical diagnostics, not musical judgment.
+
 `audition_excerpt` takes a completed render ID, `offset_seconds` from the start
 of the render and `duration_seconds` up to six seconds. It returns mono PCM WAV
-audio. For stereo balance and spatial detail, play the full WAV or a listening
-pair. The legacy `listen` tool reports numerical measurements.
+audio by default, or stereo PCM WAV when `stereo: true` is passed (use stereo
+when checking wide mixes or phase/mono cancellation).
 
 `prepare_audition` takes `first`, `second` (completed render IDs), an
 `offset_seconds`, a `duration_seconds` from 5 to 30, and a `question`. It
@@ -46,6 +52,83 @@ project's `auditions/` directory. The listener sees randomized A/B labels.
 `tie`, or `neither`), and the listener's optional `comment`. It logs the vote
 alongside the render IDs and project hashes. Votes help choose revisions in
 this project and do not update a model's weights.
+
+## Task branches
+
+Pick the branch that matches the musician's actual request; do not force
+composition rules onto unrelated tasks.
+
+### Administrative edits
+
+For direct housekeeping (changing tempo, renaming, muting/unmuting, fixing a
+clip boundary, trimming a region, deleting a track), skip composition exercises
+and apply the requested change directly using a checked live batch
+(`edit_batch`) or the specific tool. Reinspect if a conflict occurs.
+
+### Melody (Two-Stave Gate)
+
+Use for lead-oriented music (songs, themes, solos, melodic hooks):
+
+1. Write a two-stave reduction first: lead melody + chord/bass foundation.
+2. Author rests, varied note durations, anacrusis/pickups, and a two-to-four
+   bar motif with a clear answer instead of wall-to-wall uniform notes.
+3. Add phrasing with `set_notes` (120 ticks per quarter note; bar length is the
+   project's `ticks_per_bar`), `set_pattern_cc`, and `set_legato`.
+4. Check technical contour and balance with `analyze_melody` and `listen`
+   before orchestrating additional layers.
+5. Keep one foreground protagonist clear per section using
+   `set_volume_automation`, `set_clip_gain`, and `analyze_mix(lead_track_id=...)`.
+
+### Groove
+
+Use for rhythm-first, beat, or pocket work:
+
+1. Establish the pulse with a small set of strong rhythmic anchors (kick, snare,
+   bass) before adding fills or percussion layers.
+2. Shape feel through deliberate velocity contrast, ghost notes, note lengths,
+   and intentional tick offsets (`set_notes` / `set_steps`) rather than heavy
+   random humanization.
+3. Use `set_sampler_pad` (`gate=true` when the sample should follow note
+   duration) and `set_sampler_variants` for velocity layers and alternate takes.
+4. Check scheduled onset alignment with `compare_groove`; use `start_listen`
+   with `dry=true` when investigating whether an attack comes from the score or
+   an envelope/echo.
+
+### Texture
+
+Use for ambient beds, evolving pads, drones, or arrangement-shape work:
+
+1. Plan section density and dynamic arc across bars rather than stacking every
+   part from bar 0; verify shape with `analyze_arrangement`.
+2. Create movement over time with `set_modulators` (filter/volume/pan LFOs),
+   `set_volume_automation`, `set_clip_gain`, and `apply_spatial_preset`.
+3. Leave frequency and stereo space between layers; confirm stereo width and
+   mono compatibility with `listen` and `analyze_mix`.
+
+### Sound design
+
+Use when shaping or designing an instrument patch (Surge XT CLAP):
+
+1. Follow the five-step loop: `find_patches` → `load_patch` →
+   `describe_sound` → `shape_sound` → `audition_sound`.
+2. Use `audition_sound` trait numbers to guide the next tweak, then let the
+   musician judge by ear.
+3. Use `sound_history` / `revert_sound` to backtrack safely and `print_sound`
+   when freezing a rendered audio clip onto the timeline.
+
+### Mix repair
+
+Use when diagnosing mud, harshness, buried leads, quiet bars, or phase issues:
+
+1. Run `check_tracks` over the problem bar range to spot muted/quiet bars,
+   sudden level jumps, render errors, and negative stereo correlation.
+2. Use `listen_track` for an isolated stereo excerpt of any suspect track
+   (including muted tracks without changing saved mute state).
+3. Run `analyze_mix` (pass `lead_track_id` when checking foreground clarity) to
+   inspect masking, stereo RMS vs mono-cancellation warnings, and LAR.
+4. For sustained bowed/wind/brass leads, aim for `+0.5` to `+4.5 dB` LAR, roll
+   off harshness (`2–3 kHz`), share room reverb, and tame peaks with gentle
+   per-track compression (`set_effects`).
 
 ## Research and evaluation
 
@@ -136,7 +219,7 @@ or RMS level:
   bow/breath surges are tucked down smoothly without forcing the whole fader
   down.
 
-Current limits include persisted sustain/expression curves, tempo maps, plugin
+Current limits include persisted sustain/expression curves, plugin
 transport/latency support and hardware MIDI timing qualification. These should
 be addressed through specific musical use cases and playback tests. A framework
 rewrite alone does not solve performance or composition quality.

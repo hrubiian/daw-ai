@@ -3,7 +3,18 @@
 Select **Mixer** in the transport to open the channel strips between the
 arrangement and the editor. On shorter windows, select a bottom tab to return
 to the editor. Drag the divider above a panel to resize it when both are shown.
-**Arrange ⛶** expands the timeline. Switching views preserves playback.
+**Expand ⛶** expands the timeline. Switching views (**Arrange** / **Room**)
+preserves playback.
+
+The transport bar centers **Play**, **Stop**, **Rec**, and the live **time / bar**
+display. Click the BPM readout to type an exact tempo, or click **Tap** repeatedly
+for tap tempo. Open **Settings** (**Ctrl+,**) for Appearance, Audio, MCP
+Configuration, MIDI, Plugin folders, and Asset paths.
+
+Drag the bottom edge of any track header to resize that track (double-click to
+reset), use **Height − / +** or **Ctrl+Shift+Wheel** to scale all track heights,
+and drag the vertical divider on the right edge of the track headers to widen or
+narrow the header column.
 
 Each channel shows its name, instrument, level in dB, pan, mute/solo, reverb and
 echo sends, and a live peak meter. Use +/− or the wheel over a level bar; Shift
@@ -32,16 +43,27 @@ last-channel access after scrolling/resizing, and playback/pattern preservation.
 Hardware playback depends on the selected device and compositor.
 After updating the binary, save your work and restart an existing GUI process.
 
-## Import audio samples
+## Audio clip editing & Clip View
 
 Select an **Audio** track, move the playhead to the start position, and choose
-**Import Sample** in the toolbar or **File** menu. Pick a WAV or MP3 file.
-daw-ai creates an Audio track if needed and places the sample at the playhead.
-The clip references the original file, so keep it available when reopening the
-project.
-
+**Import** in the toolbar or **File → Import Sample…** to place a WAV or MP3 clip.
 On Sampler tracks, use **Load sample** on a pad to trigger a WAV or MP3 with MIDI
 notes.
+
+Click an audio clip to select it, or double-click it to open the **Clip** dock:
+
+- **Crop:** Drag the left or right edge handles (respects the toolbar **Grid Snap**
+  setting; hold **Alt** while dragging to bypass snap).
+- **Squeeze / Expand (Time-Stretch):** Drag the bottom-right accent corner handle
+  (or hold **Shift** while dragging the right edge), or use **÷2 Squeeze**,
+  **×2 Expand**, and **±10%** in the Clip dock. Toggle between **Pitch-Preserve**
+  and **Tape / Varispeed** mode per clip.
+- **Reverse, Fades & Gain:** Toggle **Reverse** (`⇄ REV`), adjust **Fade In /
+  Fade Out**, and trim clip **Gain** in the Clip dock or right-click menu.
+- **Split & Clipboard:** Press **Ctrl+E** to split at the playhead, **Ctrl+X** to
+  cut, **Ctrl+C** to copy, **Ctrl+V** to paste at the playhead, **Ctrl+D** to
+  duplicate, and **Delete / Backspace** to remove. Right-click any audio clip for
+  the full action menu.
 
 ## Laptop keys in the Piano Roll
 

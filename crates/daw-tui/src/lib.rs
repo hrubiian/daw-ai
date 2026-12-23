@@ -50,17 +50,16 @@ fn event_loop(
         // Drain MIDI events — audio is already sent by the midir thread;
         // here we handle step-recording, button dispatch, and monitor updates
         while let Ok(ev) = app.midi_ev_rx.try_recv() {
+            app.mark_local_edit();
             match ev {
-                crate::midi::MidiEvent::NoteOn { pitch, velocity } => {
-                    if app.active_tab == crate::app::Tab::PianoRoll {
-                        if app.pr_midi_record {
-                            app.pr_note_on_record(pitch, velocity);
-                        } else {
-                            app.midi_step_record(pitch, velocity);
-                        }
+                crate::midi::MidiEvent::NoteOn { pitch, velocity, .. } => {
+                    if app.pr_midi_record {
+                        app.record_midi_event(&ev);
+                    } else if app.active_tab == crate::app::Tab::PianoRoll {
+                        app.midi_step_record(pitch, velocity);
                     }
                 }
-                crate::midi::MidiEvent::ControlChange { cc, value } => {
+                crate::midi::MidiEvent::ControlChange { cc, value, .. } => {
                     app.midi_last_cc = Some((cc, value));
                     let knob  = app.midi_map.knob_for_cc(cc);
                     let fader = app.midi_map.fader_for_cc(cc);
@@ -68,33 +67,33 @@ fn event_loop(
                     else if let Some(f) = fader  { app.on_fader_cc(f, value); }
                     let action = app.midi_map.button_for_cc(cc, value);
                     if let Some(action) = action { app.handle_midi_button(action); }
+                    else if knob.is_none() && fader.is_none() { app.record_midi_event(&ev); }
                 }
-                crate::midi::MidiEvent::NoteOff { pitch } => {
-                    if app.pr_midi_record {
-                        app.pr_note_off_record(pitch);
-                    }
+                crate::midi::MidiEvent::NoteOff { .. } | crate::midi::MidiEvent::PitchBend { .. } => {
+                    app.record_midi_event(&ev);
                 }
                 crate::midi::MidiEvent::KeyLab(_) => {}
             }
         }
 
-        if let Ok(buf) = app.vis_buf.try_lock() {
-            app.vis_snapshot.clear();
-            app.vis_snapshot.extend(buf.recent_mono(4096));
+        if app.prepare_frame(std::time::Instant::now()) {
+            terminal.draw(|frame| views::render(frame, app))?;
         }
 
-        terminal.draw(|frame| views::render(frame, app))?;
-
         if crossterm::event::poll(Duration::from_millis(16))? {
-            if let crossterm::event::Event::Key(key) = crossterm::event::read()? {
-                if key.kind == crossterm::event::KeyEventKind::Press {
+            match crossterm::event::read()? {
+                crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
                     crate::event::handle_key(app, key);
+                    app.mark_local_edit();
                 }
+                crossterm::event::Event::Resize(_, _) => {
+                    app.mark_ui_dirty();
+                }
+                _ => {}
             }
         }
 
         if app.should_quit {
-            let _ = app.save();
             return Ok(());
         }
     }

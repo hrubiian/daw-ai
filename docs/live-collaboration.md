@@ -1,12 +1,15 @@
 # Local collaboration and reliable rendering
 
 Run the GUI or TUI normally. Each process publishes one local Unix socket. In
-the desktop app, open **Agent Session** to see the current song, latest edit,
-and engine status. Use **Copy MCP configuration** and add the copied `daw`
-entry to your client's MCP settings, replacing the file-mode entry if present.
+the desktop app, open **Settings (`Ctrl+,`) → MCP Configuration** to see the
+live socket status and copy a client-ready configuration (Antigravity, Claude
+Desktop, Claude Code / Codex, or ChatGPT). Use **Copy MCP Configuration** and
+add it to your client's MCP settings, replacing any file-mode entry if present.
 Build both binaries in the same Cargo profile. The copied configuration uses
-`daw-mcp --live` and works before daw-ai opens and across restarts. In Codex, set
-`args = ["--live"]` under `[mcp_servers.daw]`.
+`daw-mcp --live` and works before daw-ai opens and across restarts. Open
+**Live Log** in the transport bar to watch incoming MCP chat commands, settings,
+and live edits in real time. In Codex, set `args = ["--live"]` under
+`[mcp_servers.daw]`.
 
 With one DAW session open, the agent connects automatically. After a session
 change, ask the agent to read the open song before continuing an edit. If several

@@ -1,0 +1,1069 @@
+{
+  "version": "0.1",
+  "project": {
+    "name": "Drift & Return (0.2.4 Showcase)",
+    "bpm": 112.0,
+    "time_signature": [
+      4,
+      4
+    ],
+    "key": "D",
+    "scale": "minor",
+    "swing": 0.12,
+    "metronome": false,
+    "humanize": 0.15,
+    "timing": 0.08
+  },
+  "tracks": [
+    {
+      "id": "drums",
+      "name": "Drum Kit",
+      "type": "drum",
+      "instrument": {
+        "type": "soundfont",
+        "preset": 0,
+        "bank": 128
+      },
+      "volume": 0.96,
+      "pan": 0.0,
+      "muted": false,
+      "patterns": [
+        "drums_soft",
+        "drums_halftime",
+        "drums_drive"
+      ],
+      "effects": {
+        "reverb": 0.08,
+        "chorus": 0.0,
+        "cutoff": 1.0,
+        "resonance": 0.0,
+        "lfo_depth": 0.0,
+        "send_delay": 0.0,
+        "delay_time_ms": 0,
+        "delay_feedback": 0.4,
+        "delay_mix": 0.0,
+        "drive": 0.0,
+        "eq_low_gain": 0.0,
+        "eq_mid_gain": 0.0,
+        "eq_high_gain": 0.0,
+        "eq_mid_freq": 1000.0,
+        "comp_threshold": 0.0,
+        "comp_ratio": 1.0,
+        "comp_attack_ms": 10.0,
+        "comp_release_ms": 100.0
+      },
+      "modulators": []
+    },
+    {
+      "id": "bass",
+      "name": "Finger Bass",
+      "type": "melodic",
+      "instrument": {
+        "type": "soundfont",
+        "preset": 33,
+        "bank": 0
+      },
+      "volume": 0.9,
+      "pan": 0.0,
+      "muted": false,
+      "patterns": [
+        "bass_main",
+        "bass_halftime",
+        "bass_pickup_fill"
+      ],
+      "effects": {
+        "reverb": 0.04,
+        "chorus": 0.0,
+        "cutoff": 1.0,
+        "resonance": 0.0,
+        "lfo_depth": 0.0,
+        "send_delay": 0.0,
+        "delay_time_ms": 0,
+        "delay_feedback": 0.4,
+        "delay_mix": 0.0,
+        "drive": 0.0,
+        "eq_low_gain": 0.0,
+        "eq_mid_gain": 0.0,
+        "eq_high_gain": 0.0,
+        "eq_mid_freq": 1000.0,
+        "comp_threshold": 0.0,
+        "comp_ratio": 1.0,
+        "comp_attack_ms": 10.0,
+        "comp_release_ms": 100.0
+      },
+      "modulators": []
+    },
+    {
+      "id": "keys",
+      "name": "Warm Rhodes",
+      "type": "melodic",
+      "instrument": {
+        "type": "soundfont",
+        "preset": 4,
+        "bank": 0
+      },
+      "volume": 0.88,
+      "volume_automation": [
+        {
+          "tick": 0,
+          "gain": 0.75
+        },
+        {
+          "tick": 1920,
+          "gain": 1.0
+        },
+        {
+          "tick": 3840,
+          "gain": 0.92
+        },
+        {
+          "tick": 5760,
+          "gain": 1.05
+        }
+      ],
+      "pan": -0.18,
+      "muted": false,
+      "patterns": [
+        "keys_chords"
+      ],
+      "effects": {
+        "reverb": 0.24,
+        "chorus": 0.0,
+        "cutoff": 1.0,
+        "resonance": 0.0,
+        "lfo_depth": 0.0,
+        "send_delay": 0.14,
+        "delay_time_ms": 0,
+        "delay_feedback": 0.4,
+        "delay_mix": 0.0,
+        "drive": 0.0,
+        "eq_low_gain": 0.0,
+        "eq_mid_gain": 0.0,
+        "eq_high_gain": 0.0,
+        "eq_mid_freq": 1000.0,
+        "comp_threshold": 0.0,
+        "comp_ratio": 1.0,
+        "comp_attack_ms": 10.0,
+        "comp_release_ms": 100.0
+      },
+      "modulators": []
+    },
+    {
+      "id": "lead",
+      "name": "Cinematic Flute",
+      "type": "melodic",
+      "instrument": {
+        "type": "soundfont",
+        "preset": 73,
+        "bank": 0
+      },
+      "volume": 0.62,
+      "pan": 0.14,
+      "muted": false,
+      "patterns": [
+        "lead_drift",
+        "lead_return"
+      ],
+      "effects": {
+        "reverb": 0.3,
+        "chorus": 0.0,
+        "cutoff": 0.78,
+        "resonance": 0.0,
+        "lfo_depth": 0.0,
+        "send_delay": 0.18,
+        "delay_time_ms": 0,
+        "delay_feedback": 0.4,
+        "delay_mix": 0.0,
+        "drive": 0.0,
+        "eq_low_gain": 0.0,
+        "eq_mid_gain": 0.0,
+        "eq_high_gain": 0.0,
+        "eq_mid_freq": 1000.0,
+        "comp_threshold": 0.0,
+        "comp_ratio": 1.0,
+        "comp_attack_ms": 10.0,
+        "comp_release_ms": 100.0
+      },
+      "modulators": []
+    },
+    {
+      "id": "pad_audio",
+      "name": "Stereo Horizon Pad",
+      "type": "audio",
+      "instrument": {
+        "type": "audio_file",
+        "path": ""
+      },
+      "volume": 0.66,
+      "pan": 0.0,
+      "muted": false,
+      "patterns": [],
+      "effects": {
+        "reverb": 0.14,
+        "chorus": 0.0,
+        "cutoff": 1.0,
+        "resonance": 0.0,
+        "lfo_depth": 0.0,
+        "send_delay": 0.0,
+        "delay_time_ms": 0,
+        "delay_feedback": 0.4,
+        "delay_mix": 0.0,
+        "drive": 0.0,
+        "eq_low_gain": -4.0,
+        "eq_mid_gain": 0.0,
+        "eq_high_gain": 0.0,
+        "eq_mid_freq": 1000.0,
+        "comp_threshold": 0.0,
+        "comp_ratio": 1.0,
+        "comp_attack_ms": 10.0,
+        "comp_release_ms": 100.0
+      },
+      "modulators": []
+    }
+  ],
+  "patterns": [
+    {
+      "type": "piano_roll",
+      "id": "drums_soft",
+      "name": "live",
+      "bars": 2,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 11,
+          "tick": 0,
+          "duration": 960,
+          "vel": 100
+        }
+      ],
+      "legato": false
+    },
+    {
+      "type": "step",
+      "id": "drums_halftime",
+      "name": "Half-Time Drift",
+      "bars": 2,
+      "steps": 32,
+      "rows": [
+        {
+          "name": "Kick",
+          "pitch": 36,
+          "vel": 100,
+          "steps": [
+            100,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            76,
+            0,
+            96,
+            0,
+            0,
+            0,
+            0,
+            0,
+            70,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "Snare",
+          "pitch": 38,
+          "vel": 88,
+          "steps": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            88,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            86,
+            0,
+            0,
+            0,
+            0,
+            0,
+            52,
+            0
+          ]
+        },
+        {
+          "name": "CHat",
+          "pitch": 42,
+          "vel": 54,
+          "steps": [
+            52,
+            0,
+            38,
+            0,
+            50,
+            0,
+            36,
+            0,
+            56,
+            0,
+            38,
+            0,
+            48,
+            0,
+            42,
+            0,
+            52,
+            0,
+            38,
+            0,
+            50,
+            0,
+            36,
+            0,
+            56,
+            0,
+            40,
+            0,
+            50,
+            0,
+            44,
+            0
+          ]
+        }
+      ],
+      "gate": 0.5
+    },
+    {
+      "type": "step",
+      "id": "drums_drive",
+      "name": "Return Drive",
+      "bars": 2,
+      "steps": 32,
+      "rows": [
+        {
+          "name": "Kick",
+          "pitch": 36,
+          "vel": 108,
+          "steps": [
+            108,
+            0,
+            0,
+            0,
+            0,
+            0,
+            84,
+            0,
+            0,
+            0,
+            98,
+            0,
+            0,
+            0,
+            0,
+            0,
+            108,
+            0,
+            0,
+            0,
+            0,
+            0,
+            86,
+            0,
+            0,
+            0,
+            96,
+            0,
+            0,
+            0,
+            78,
+            0
+          ]
+        },
+        {
+          "name": "Snare",
+          "pitch": 38,
+          "vel": 96,
+          "steps": [
+            0,
+            0,
+            0,
+            0,
+            96,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            92,
+            0,
+            0,
+            52,
+            0,
+            0,
+            0,
+            0,
+            96,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            94,
+            0,
+            62,
+            0
+          ]
+        },
+        {
+          "name": "CHat",
+          "pitch": 42,
+          "vel": 68,
+          "steps": [
+            68,
+            0,
+            54,
+            0,
+            66,
+            0,
+            52,
+            0,
+            68,
+            0,
+            56,
+            0,
+            66,
+            0,
+            54,
+            0,
+            68,
+            0,
+            54,
+            0,
+            66,
+            0,
+            52,
+            0,
+            68,
+            0,
+            56,
+            0,
+            72,
+            0,
+            58,
+            0
+          ]
+        },
+        {
+          "name": "OHat",
+          "pitch": 46,
+          "vel": 62,
+          "steps": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            62,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            66,
+            0
+          ]
+        }
+      ],
+      "gate": 0.5
+    },
+    {
+      "type": "piano_roll",
+      "id": "bass_main",
+      "name": "Bass Pulse",
+      "bars": 2,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 38,
+          "tick": 0,
+          "duration": 180,
+          "vel": 94
+        },
+        {
+          "pitch": 38,
+          "tick": 240,
+          "duration": 90,
+          "vel": 82
+        },
+        {
+          "pitch": 41,
+          "tick": 360,
+          "duration": 100,
+          "vel": 88
+        },
+        {
+          "pitch": 34,
+          "tick": 480,
+          "duration": 180,
+          "vel": 92
+        },
+        {
+          "pitch": 36,
+          "tick": 720,
+          "duration": 100,
+          "vel": 84
+        },
+        {
+          "pitch": 41,
+          "tick": 840,
+          "duration": 100,
+          "vel": 88
+        }
+      ],
+      "legato": false
+    },
+    {
+      "type": "piano_roll",
+      "id": "bass_halftime",
+      "name": "Bass Drift",
+      "bars": 4,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 38,
+          "tick": 0,
+          "duration": 360,
+          "vel": 92
+        },
+        {
+          "pitch": 41,
+          "tick": 420,
+          "duration": 60,
+          "vel": 76
+        },
+        {
+          "pitch": 34,
+          "tick": 480,
+          "duration": 360,
+          "vel": 90
+        },
+        {
+          "pitch": 36,
+          "tick": 840,
+          "duration": 90,
+          "vel": 78
+        },
+        {
+          "pitch": 43,
+          "tick": 960,
+          "duration": 330,
+          "vel": 90
+        },
+        {
+          "pitch": 41,
+          "tick": 1320,
+          "duration": 120,
+          "vel": 80
+        },
+        {
+          "pitch": 45,
+          "tick": 1440,
+          "duration": 330,
+          "vel": 92
+        },
+        {
+          "pitch": 43,
+          "tick": 1800,
+          "duration": 90,
+          "vel": 82
+        }
+      ],
+      "legato": false
+    },
+    {
+      "type": "piano_roll",
+      "id": "bass_pickup_fill",
+      "name": "Bass Pickup Fill",
+      "bars": 1,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 45,
+          "tick": 0,
+          "duration": 90,
+          "vel": 90
+        },
+        {
+          "pitch": 48,
+          "tick": 120,
+          "duration": 90,
+          "vel": 92
+        },
+        {
+          "pitch": 50,
+          "tick": 240,
+          "duration": 180,
+          "vel": 96
+        }
+      ],
+      "legato": false
+    },
+    {
+      "type": "piano_roll",
+      "id": "keys_chords",
+      "name": "Dm9 Progression",
+      "bars": 4,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 62,
+          "tick": 0,
+          "duration": 420,
+          "vel": 76
+        },
+        {
+          "pitch": 65,
+          "tick": 8,
+          "duration": 412,
+          "vel": 72
+        },
+        {
+          "pitch": 69,
+          "tick": 16,
+          "duration": 404,
+          "vel": 74
+        },
+        {
+          "pitch": 72,
+          "tick": 24,
+          "duration": 396,
+          "vel": 68
+        },
+        {
+          "pitch": 76,
+          "tick": 32,
+          "duration": 388,
+          "vel": 64
+        },
+        {
+          "pitch": 58,
+          "tick": 480,
+          "duration": 420,
+          "vel": 74
+        },
+        {
+          "pitch": 62,
+          "tick": 488,
+          "duration": 412,
+          "vel": 70
+        },
+        {
+          "pitch": 65,
+          "tick": 496,
+          "duration": 404,
+          "vel": 72
+        },
+        {
+          "pitch": 69,
+          "tick": 504,
+          "duration": 396,
+          "vel": 68
+        },
+        {
+          "pitch": 55,
+          "tick": 960,
+          "duration": 420,
+          "vel": 74
+        },
+        {
+          "pitch": 58,
+          "tick": 968,
+          "duration": 412,
+          "vel": 70
+        },
+        {
+          "pitch": 62,
+          "tick": 976,
+          "duration": 404,
+          "vel": 72
+        },
+        {
+          "pitch": 65,
+          "tick": 984,
+          "duration": 396,
+          "vel": 68
+        },
+        {
+          "pitch": 69,
+          "tick": 992,
+          "duration": 388,
+          "vel": 64
+        },
+        {
+          "pitch": 57,
+          "tick": 1440,
+          "duration": 420,
+          "vel": 76
+        },
+        {
+          "pitch": 62,
+          "tick": 1448,
+          "duration": 220,
+          "vel": 70
+        },
+        {
+          "pitch": 61,
+          "tick": 1680,
+          "duration": 180,
+          "vel": 72
+        },
+        {
+          "pitch": 64,
+          "tick": 1456,
+          "duration": 404,
+          "vel": 70
+        },
+        {
+          "pitch": 67,
+          "tick": 1464,
+          "duration": 396,
+          "vel": 68
+        }
+      ],
+      "legato": false
+    },
+    {
+      "type": "piano_roll",
+      "id": "lead_drift",
+      "name": "Drift Melody",
+      "bars": 4,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 69,
+          "tick": 60,
+          "duration": 180,
+          "vel": 88
+        },
+        {
+          "pitch": 72,
+          "tick": 240,
+          "duration": 120,
+          "vel": 94
+        },
+        {
+          "pitch": 74,
+          "tick": 360,
+          "duration": 210,
+          "vel": 98
+        },
+        {
+          "pitch": 72,
+          "tick": 600,
+          "duration": 120,
+          "vel": 86
+        },
+        {
+          "pitch": 69,
+          "tick": 720,
+          "duration": 180,
+          "vel": 84
+        },
+        {
+          "pitch": 70,
+          "tick": 1020,
+          "duration": 180,
+          "vel": 90
+        },
+        {
+          "pitch": 74,
+          "tick": 1200,
+          "duration": 120,
+          "vel": 96
+        },
+        {
+          "pitch": 77,
+          "tick": 1320,
+          "duration": 210,
+          "vel": 102
+        },
+        {
+          "pitch": 76,
+          "tick": 1560,
+          "duration": 120,
+          "vel": 92
+        },
+        {
+          "pitch": 74,
+          "tick": 1680,
+          "duration": 180,
+          "vel": 88
+        }
+      ],
+      "legato": true,
+      "legato_overlap_ticks": 12,
+      "legato_max_gap_ticks": 90
+    },
+    {
+      "type": "piano_roll",
+      "id": "lead_return",
+      "name": "Return Melody",
+      "bars": 4,
+      "ticks_per_bar": 480,
+      "notes": [
+        {
+          "pitch": 74,
+          "tick": 0,
+          "duration": 180,
+          "vel": 96
+        },
+        {
+          "pitch": 76,
+          "tick": 180,
+          "duration": 120,
+          "vel": 98
+        },
+        {
+          "pitch": 77,
+          "tick": 300,
+          "duration": 150,
+          "vel": 102
+        },
+        {
+          "pitch": 79,
+          "tick": 480,
+          "duration": 240,
+          "vel": 106
+        },
+        {
+          "pitch": 77,
+          "tick": 720,
+          "duration": 150,
+          "vel": 94
+        },
+        {
+          "pitch": 74,
+          "tick": 960,
+          "duration": 180,
+          "vel": 96
+        },
+        {
+          "pitch": 72,
+          "tick": 1140,
+          "duration": 120,
+          "vel": 90
+        },
+        {
+          "pitch": 74,
+          "tick": 1260,
+          "duration": 150,
+          "vel": 98
+        },
+        {
+          "pitch": 76,
+          "tick": 1440,
+          "duration": 180,
+          "vel": 102
+        },
+        {
+          "pitch": 74,
+          "tick": 1620,
+          "duration": 240,
+          "vel": 98
+        }
+      ],
+      "legato": true,
+      "legato_overlap_ticks": 10,
+      "legato_max_gap_ticks": 90
+    }
+  ],
+  "arrangement": [
+    {
+      "track": "keys",
+      "pattern": "keys_chords",
+      "bar": 0,
+      "len_bars": 4,
+      "gain": 0.88
+    },
+    {
+      "track": "keys",
+      "pattern": "keys_chords",
+      "bar": 4,
+      "len_bars": 4,
+      "gain": 0.78
+    },
+    {
+      "track": "keys",
+      "pattern": "keys_chords",
+      "bar": 8,
+      "len_bars": 4,
+      "gain": 0.92
+    },
+    {
+      "track": "bass",
+      "pattern": "bass_main",
+      "bar": 2,
+      "len_bars": 2,
+      "gain": 0.9
+    },
+    {
+      "track": "bass",
+      "pattern": "bass_halftime",
+      "bar": 4,
+      "len_bars": 4,
+      "gain": 0.95
+    },
+    {
+      "track": "bass",
+      "pattern": "bass_main",
+      "bar": 8,
+      "len_bars": 4
+    },
+    {
+      "track": "drums",
+      "pattern": "drums_soft",
+      "bar": 2,
+      "len_bars": 2,
+      "gain": 0.78
+    },
+    {
+      "track": "drums",
+      "pattern": "drums_halftime",
+      "bar": 4,
+      "len_bars": 4,
+      "gain": 0.92
+    },
+    {
+      "track": "drums",
+      "pattern": "drums_drive",
+      "bar": 8,
+      "len_bars": 4,
+      "gain": 1.05
+    },
+    {
+      "track": "lead",
+      "pattern": "lead_drift",
+      "bar": 4,
+      "len_bars": 4
+    },
+    {
+      "track": "lead",
+      "pattern": "lead_return",
+      "bar": 8,
+      "len_bars": 4,
+      "gain": 1.08
+    }
+  ],
+  "audio_clips": [
+    {
+      "track": "pad_audio",
+      "path": "tempo-shift-pad.wav",
+      "start_sec": 8.571428571428571,
+      "offset_sec": 0.0,
+      "len_sec": 12.63157894736842,
+      "gain": 0.85
+    }
+  ],
+  "returns": {
+    "reverb": {
+      "gain": 1.0,
+      "muted": false,
+      "room_size": 0.85,
+      "damping": 0.45,
+      "width": 1.0,
+      "predelay_ms": 35,
+      "low_cut_hz": 160.0,
+      "high_cut_hz": 12000.0
+    },
+    "delay": {
+      "gain": 1.0,
+      "muted": false,
+      "time_ms": 300,
+      "feedback": 0.35,
+      "sync": null,
+      "mode": "ping_pong",
+      "low_cut_hz": 0.0,
+      "high_cut_hz": 20000.0,
+      "width": 1.0,
+      "modulation_ms": 0.0,
+      "modulation_hz": 0.3
+    }
+  },
+  "loop_region": {
+    "start_bar": 0,
+    "end_bar": 4,
+    "enabled": false,
+    "punch_in": false,
+    "punch_out": false
+  },
+  "tempo_changes": [
+    {
+      "tick": 1920,
+      "bpm": 76.0
+    },
+    {
+      "tick": 3840,
+      "bpm": 76.0
+    },
+    {
+      "tick": 5760,
+      "bpm": 128.0,
+      "ramp": true
+    }
+  ]
+}

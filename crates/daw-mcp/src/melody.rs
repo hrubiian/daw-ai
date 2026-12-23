@@ -2,11 +2,27 @@
 //! designated lead track actually carries a singable, rhythmically independent,
 //! breathing, recurring melody rather than chord-tone wallpaper.
 
-use daw_core::project::{Pattern, Project, TrackType};
+use crate::evidence::{EvidenceSource, ScopedEvidence};
+use daw_core::project::{format, Pattern, Project, TrackType};
 use daw_core::sequencer::engine::{
-    arranged_track_patterns, pattern_length_ticks, piano_note_duration,
+    arranged_track_patterns, pattern_length_ticks, PatternEventIndex,
 };
 use std::collections::HashMap;
+
+/// Window (in ticks) within which simultaneous/grace notes are grouped by skyline reduction.
+pub const SKYLINE_GROUP_TICKS: u32 = 20;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MelodyEvidenceReport {
+    pub evidence: ScopedEvidence,
+    pub skyline_group_ticks: u32,
+    pub raw_scheduled_notes: usize,
+    pub skyline_notes: usize,
+    pub unison_groups: usize,
+    pub grace_groups: usize,
+    pub solo_rest_bars: Vec<u32>,
+    pub summary: String,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct MelEvent {
@@ -15,74 +31,140 @@ struct MelEvent {
     pitch: u8,
 }
 
-fn collect_track_events(
+struct CollectedMelody {
+    skyline: Vec<MelEvent>,
+    poly_frac: f32,
+    raw_count: usize,
+    unison_groups: usize,
+    grace_groups: usize,
+    muted_or_zero_gain: bool,
+}
+
+fn collect_track_events_detailed(
     project: &Project,
     track_id: &str,
     start_bar: u32,
     end_bar: u32,
-) -> (Vec<MelEvent>, f32) {
+) -> CollectedMelody {
     let tpb = project.ticks_per_bar();
     let start_tick = start_bar * tpb;
     let end_tick = end_bar * tpb;
+    let Some((strip_idx, track)) = project
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == track_id)
+    else {
+        return CollectedMelody {
+            skyline: Vec::new(),
+            poly_frac: 0.0,
+            raw_count: 0,
+            unison_groups: 0,
+            grace_groups: 0,
+            muted_or_zero_gain: false,
+        };
+    };
+    if track.muted || track.volume <= 0.0 {
+        return CollectedMelody {
+            skyline: Vec::new(),
+            poly_frac: 0.0,
+            raw_count: 0,
+            unison_groups: 0,
+            grace_groups: 0,
+            muted_or_zero_gain: true,
+        };
+    }
+
+    let strip = strip_idx as u8;
+    let swing = project.project.swing;
+    let timing = project.project.timing;
     let mut raw: Vec<MelEvent> = Vec::new();
 
     if !project.arrangement.is_empty() {
-        for slot in arranged_track_patterns(project, track_id) {
-            let Pattern::PianoRoll(pr) = slot.pattern else { continue };
+        let clips = arranged_track_patterns(project, track_id);
+        let indices: Vec<PatternEventIndex> = clips
+            .iter()
+            .map(|c| PatternEventIndex::build(c.pattern, strip, swing, timing))
+            .collect();
+        for (idx, slot) in clips.iter().enumerate() {
+            if slot.gain <= 0.0 || slot.start >= end_tick || slot.end <= start_tick {
+                continue;
+            }
             let pat_len = pattern_length_ticks(slot.pattern).max(1);
-            let mut offset = 0u32;
-            while slot.start + offset < slot.end {
-                for n in pr.active_notes() {
-                    let abs_tick = slot.start + offset + n.tick;
-                    if abs_tick >= slot.end {
+            let eff_start = slot.start.max(start_tick);
+            let eff_end = slot.end.min(end_tick);
+            // Playback precedence: first matching slot in `arranged_track_patterns` wins.
+            let is_active = |abs_tick: u32| -> bool {
+                !clips[..idx]
+                    .iter()
+                    .any(|earlier| abs_tick >= earlier.start && abs_tick < earlier.end)
+            };
+            let first_cycle = if slot.repeats {
+                eff_start.saturating_sub(slot.start) / pat_len
+            } else {
+                0
+            };
+            let last_cycle = if slot.repeats {
+                eff_end.saturating_sub(1).saturating_sub(slot.start) / pat_len
+            } else {
+                0
+            };
+            for cycle in first_cycle..=last_cycle {
+                let origin = slot.start.saturating_add(cycle.saturating_mul(pat_len));
+                for &(fire_tick, _strip, pitch, vel, dur) in indices[idx].all_notes() {
+                    if vel == 0 {
                         continue;
                     }
-                    if abs_tick >= start_tick && abs_tick < end_tick {
+                    let abs_tick = origin.saturating_add(fire_tick);
+                    if abs_tick >= eff_start && abs_tick < eff_end && is_active(abs_tick) {
                         raw.push(MelEvent {
                             tick: abs_tick,
-                            duration: piano_note_duration(pr, n),
-                            pitch: n.pitch,
+                            duration: dur,
+                            pitch,
                         });
                     }
                 }
-                if !slot.repeats {
-                    break;
-                }
-                offset += pat_len;
             }
         }
-    } else if let Some(track) = project.tracks.iter().find(|t| t.id == track_id) {
-        if let Some(pid) = track.patterns.first() {
-            if let Some(Pattern::PianoRoll(pr)) = project.patterns.iter().find(|p| p.id() == pid) {
-                for n in pr.active_notes() {
-                    if n.tick >= start_tick && n.tick < end_tick {
-                        raw.push(MelEvent {
-                            tick: n.tick,
-                            duration: piano_note_duration(pr, n),
-                            pitch: n.pitch,
-                        });
-                    }
+    } else if let Some(pid) = track.patterns.first() {
+        if let Some(pat @ Pattern::PianoRoll(_)) = project.patterns.iter().find(|p| p.id() == pid) {
+            let index = PatternEventIndex::build(pat, strip, swing, timing);
+            for &(fire_tick, _strip, pitch, vel, dur) in index.all_notes() {
+                if vel > 0 && fire_tick >= start_tick && fire_tick < end_tick {
+                    raw.push(MelEvent {
+                        tick: fire_tick,
+                        duration: dur,
+                        pitch,
+                    });
                 }
             }
         }
     }
 
     raw.sort_by_key(|e| (e.tick, e.pitch));
+    let raw_count = raw.len();
     if raw.is_empty() {
-        return (raw, 0.0);
+        return CollectedMelody {
+            skyline: raw,
+            poly_frac: 0.0,
+            raw_count: 0,
+            unison_groups: 0,
+            grace_groups: 0,
+            muted_or_zero_gain: false,
+        };
     }
 
-    // Collapse simultaneous chord notes (within 20 ticks) to the top/skyline pitch,
-    // while tracking polyphonic chord fraction so callers see if a lead is block chords.
     let mut skyline: Vec<MelEvent> = Vec::new();
     let mut chord_groups = 0usize;
+    let mut unison_groups = 0usize;
+    let mut grace_groups = 0usize;
     let mut total_groups = 0usize;
     let mut i = 0usize;
     while i < raw.len() {
         let anchor = raw[i].tick;
         let mut best = raw[i];
         let mut j = i + 1;
-        while j < raw.len() && raw[j].tick - anchor <= 20 {
+        while j < raw.len() && raw[j].tick - anchor <= SKYLINE_GROUP_TICKS {
             if raw[j].pitch >= best.pitch {
                 best = raw[j];
             }
@@ -90,13 +172,39 @@ fn collect_track_events(
         }
         total_groups += 1;
         if j - i >= 2 {
-            chord_groups += 1;
+            let group = &raw[i..j];
+            let all_same_pitch = group.iter().all(|e| e.pitch == group[0].pitch);
+            let spread = group.last().unwrap().tick - group[0].tick;
+            if all_same_pitch {
+                unison_groups += 1;
+            } else if spread > 0 {
+                grace_groups += 1;
+            } else {
+                chord_groups += 1;
+            }
         }
         skyline.push(best);
         i = j;
     }
     let poly_frac = chord_groups as f32 / total_groups.max(1) as f32;
-    (skyline, poly_frac)
+    CollectedMelody {
+        skyline,
+        poly_frac,
+        raw_count,
+        unison_groups,
+        grace_groups,
+        muted_or_zero_gain: false,
+    }
+}
+
+fn collect_track_events(
+    project: &Project,
+    track_id: &str,
+    start_bar: u32,
+    end_bar: u32,
+) -> (Vec<MelEvent>, f32) {
+    let d = collect_track_events_detailed(project, track_id, start_bar, end_bar);
+    (d.skyline, d.poly_frac)
 }
 
 fn collect_accomp_onsets(
@@ -370,6 +478,74 @@ pub fn melody_report(
     Ok(out)
 }
 
+/// G2 · Structured scoped melodic evidence alongside the free-text summary.
+pub fn melody_evidence(
+    project: &Project,
+    track_id: &str,
+    start_bar: Option<u32>,
+    end_bar: Option<u32>,
+    revision: Option<u64>,
+) -> Result<MelodyEvidenceReport, String> {
+    if !project.tracks.iter().any(|t| t.id == track_id) {
+        return Err(format!("unknown track '{track_id}'"));
+    }
+    let sb = start_bar.unwrap_or(0);
+    let eb = end_bar.unwrap_or_else(|| project.song_bars()).max(sb + 1);
+    let tpb = project.ticks_per_bar();
+    let det = collect_track_events_detailed(project, track_id, sb, eb);
+    let mut solo_rest_bars = Vec::new();
+    for b in sb..eb {
+        let lo = b * tpb;
+        let hi = lo + tpb;
+        if !det.skyline.iter().any(|e| e.tick >= lo && e.tick < hi) {
+            solo_rest_bars.push(b);
+        }
+    }
+    let summary = melody_report(project, track_id, Some(sb), Some(eb))?;
+    let project_hash = format::project_revision(project).map_err(|e| e.to_string())?;
+    let observation = if det.muted_or_zero_gain {
+        format!("track '{track_id}' is muted or at zero gain in bars {sb}..{eb}; 0 scheduled audible notes")
+    } else if det.skyline.is_empty() {
+        format!("missing melodic evidence: 0 scheduled notes on '{track_id}' in bars {sb}..{eb}")
+    } else {
+        format!(
+            "{} skyline notes (from {} scheduled notes) on '{track_id}' in bars {sb}..{eb}; {} unison group(s), {} grace-note group(s), {} rest bar(s)",
+            det.skyline.len(),
+            det.raw_count,
+            det.unison_groups,
+            det.grace_groups,
+            solo_rest_bars.len()
+        )
+    };
+    let limitation = Some(format!(
+        "Uses scheduled note events via PatternEventIndex with skyline reduction ({SKYLINE_GROUP_TICKS}-tick grouping); rapid grace notes/unisons within {SKYLINE_GROUP_TICKS} ticks collapse to the highest pitch, and timbre/echoes require rendered listening."
+    ));
+    let audition_suggestion = Some(format!(
+        "Audition bars {}–{} with '{track_id}' soloed and in full mix to judge phrasing and breath by ear.",
+        sb + 1,
+        eb
+    ));
+    Ok(MelodyEvidenceReport {
+        evidence: ScopedEvidence {
+            source: EvidenceSource::Scheduled,
+            project_hash,
+            revision,
+            range: [sb, eb],
+            track_ids: vec![track_id.to_string()],
+            observation,
+            limitation,
+            audition_suggestion,
+        },
+        skyline_group_ticks: SKYLINE_GROUP_TICKS,
+        raw_scheduled_notes: det.raw_count,
+        skyline_notes: det.skyline.len(),
+        unison_groups: det.unison_groups,
+        grace_groups: det.grace_groups,
+        solo_rest_bars,
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +633,55 @@ mod tests {
         });
         let rep = melody_report(&p, &tid, None, None).unwrap();
         assert!(rep.contains("no melodic lint warnings"), "{rep}");
+    }
+
+    #[test]
+    fn g2_evidence_covers_unisons_grace_notes_call_and_response_muted_overlap_and_solo_rest() {
+        use daw_core::project::{ArrangementSlot, Note, Pattern, PianoRollPattern, Project};
+        let mut p = Project::default_project();
+        p.patterns = vec![Pattern::PianoRoll(PianoRollPattern {
+            id: "lead_p".into(),
+            name: "Lead".into(),
+            bars: 2,
+            ticks_per_bar: 480,
+            notes: vec![
+                Note { pitch: 60, tick: 0, duration: 120, vel: 100 },
+                Note { pitch: 60, tick: 0, duration: 120, vel: 90 },   // unison
+                Note { pitch: 62, tick: 230, duration: 20, vel: 85 },  // grace note (10t before 240)
+                Note { pitch: 64, tick: 240, duration: 200, vel: 105 },
+            ],
+            swing: None,
+            legato: false,
+            legato_max_gap_ticks: None,
+            legato_overlap_ticks: 0,
+            cc_events: vec![],
+            pitch_bends: vec![],
+        })];
+        p.tracks[1].patterns = vec!["lead_p".into()];
+        p.arrangement = vec![ArrangementSlot {
+            track: "t2".into(),
+            pattern: "lead_p".into(),
+            bar: 0,
+            offset_ticks: 0,
+            len_bars: Some(2),
+            gain: 1.0,
+        }];
+
+        let ev = melody_evidence(&p, "t2", Some(0), Some(2), Some(3)).unwrap();
+        assert_eq!(ev.evidence.source, EvidenceSource::Scheduled);
+        assert_eq!(ev.evidence.revision, Some(3));
+        assert_eq!(ev.skyline_group_ticks, 20);
+        assert_eq!(ev.raw_scheduled_notes, 4);
+        assert_eq!(ev.skyline_notes, 2);
+        assert_eq!(ev.unison_groups, 1);
+        assert_eq!(ev.grace_groups, 1);
+        assert_eq!(ev.solo_rest_bars, vec![1]);
+        assert!(ev.evidence.limitation.as_deref().unwrap().contains("20-tick"));
+
+        // Muted track produces 0 scheduled audible notes with explicit observation.
+        p.tracks[1].muted = true;
+        let muted_ev = melody_evidence(&p, "t2", Some(0), Some(2), None).unwrap();
+        assert_eq!(muted_ev.skyline_notes, 0);
+        assert!(muted_ev.evidence.observation.contains("muted or at zero gain"));
     }
 }

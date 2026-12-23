@@ -1,13 +1,13 @@
 //! Compare scheduled note attacks in the arrangement without rendering audio.
 
+use crate::evidence::{EvidenceSource, ScopedEvidence};
 use anyhow::{ensure, Context, Result};
-use daw_core::project::{Pattern, Project, TrackType};
+use daw_core::project::{format, Project, TrackType};
 use daw_core::sequencer::engine::{
-    arranged_track_patterns, note_fire_tick, pattern_length_ticks, swung_piano_tick,
-    swung_step_tick, TICKS_PER_BEAT,
+    arranged_track_patterns, pattern_length_ticks, PatternEventIndex, TICKS_PER_BEAT,
 };
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 const MAX_BARS: u32 = 32;
@@ -41,6 +41,8 @@ pub struct GrooveComparison {
     search_window_ticks: u32,
     total: OnsetCounts,
     bars: Vec<BarComparison>,
+    /// G2 · Structured evidence scope for scheduled groove comparison.
+    pub evidence: ScopedEvidence,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -160,6 +162,35 @@ pub fn compare(project: &Project, args: GrooveCompareArgs) -> Result<GrooveCompa
             offsets,
         });
     }
+    let project_hash = format::project_revision(project).unwrap_or_default();
+    let observation = format!(
+        "{} target onsets vs {} reference onsets in bars {start_bar}..{end_bar} ({} exact, {} within {:.0}ms, {} with no reference in window)",
+        total.target_onsets,
+        total.reference_onsets,
+        total.exact,
+        total.within_tolerance,
+        tolerance_ms,
+        total.no_reference_in_window
+    );
+    let evidence = ScopedEvidence {
+        source: EvidenceSource::Scheduled,
+        project_hash,
+        revision: None,
+        range: [start_bar, end_bar],
+        track_ids: vec![reference.track_id.clone(), target.track_id.clone()],
+        observation,
+        limitation: Some(
+            "Scheduled note onsets only (via PatternEventIndex, honoring playback priority, mute, and zero gain); does not measure synth attack latency, sample pre-delay, or post-FX echoes — use dry vs wet listening to separate a delay repeat from an authored note."
+                .into(),
+        ),
+        audition_suggestion: Some(format!(
+            "Audition bars {}–{} with '{}' and '{}' together (dry and wet) to evaluate pocket feel by ear.",
+            start_bar + 1,
+            end_bar,
+            reference.track_id,
+            target.track_id
+        )),
+    };
     Ok(GrooveComparison {
         reference,
         target,
@@ -168,6 +199,7 @@ pub fn compare(project: &Project, args: GrooveCompareArgs) -> Result<GrooveCompa
         search_window_ticks: window,
         total,
         bars,
+        evidence,
     })
 }
 
@@ -194,70 +226,61 @@ fn arranged_onsets(project: &Project, source: &OnsetSource, range: Range<u32>) -
         track.id
     );
     ensure!(!track.muted, "track '{}' is muted", track.id);
-    let mut placements = arranged_track_patterns(project, &track.id);
-    placements.retain(|clip| clip.start < range.end && clip.end > range.start);
-    let mut notes_by_pattern = HashMap::new();
-    for clip in &placements {
-        notes_by_pattern
-            .entry(clip.pattern.id())
-            .or_insert_with(|| pattern_onsets(project, clip.pattern, strip as u8, source.pitch));
+    if track.volume <= 0.0 {
+        return Ok(Vec::new());
     }
-    Ok(range
-        .filter(|&tick| {
-            placements
-                .iter()
-                .find_map(|clip| clip.local_tick_at(tick).map(|local| (clip.pattern, local)))
-                .is_some_and(|(pattern, local)| notes_by_pattern[pattern.id()].contains(&local))
-        })
-        .collect())
-}
-
-fn pattern_onsets(
-    project: &Project,
-    pattern: &Pattern,
-    strip: u8,
-    pitch: Option<u8>,
-) -> BTreeSet<u32> {
-    let mut hits = BTreeSet::new();
-    let length = pattern_length_ticks(pattern);
-    let mut hit = |note_pitch, nominal| {
-        if pitch.is_none_or(|pitch| pitch == note_pitch) {
-            hits.insert(note_fire_tick(
-                note_pitch,
-                nominal,
-                strip,
+    // Consume F4's shared PatternEventIndex, honoring arrangement playback priority
+    // (later overlapping slot wins) and zero-gain clips.
+    let clips = arranged_track_patterns(project, &track.id);
+    let indices: Vec<PatternEventIndex> = clips
+        .iter()
+        .map(|clip| {
+            PatternEventIndex::build(
+                clip.pattern,
+                strip as u8,
+                project.project.swing,
                 project.project.timing,
-                length,
-            ));
+            )
+        })
+        .collect();
+    let mut hits = BTreeSet::new();
+    for (idx, clip) in clips.iter().enumerate() {
+        if clip.gain <= 0.0 || clip.start >= range.end || clip.end <= range.start {
+            continue;
         }
-    };
-    match pattern {
-        Pattern::PianoRoll(pattern) => {
-            let sw = pattern.swing.unwrap_or(0.0);
-            for note in pattern.active_notes() {
-                if note.vel > 0 {
-                    hit(note.pitch, swung_piano_tick(note.tick, sw));
-                }
-            }
-        }
-        Pattern::Step(pattern) => {
-            let sw = pattern.swing.unwrap_or(project.project.swing);
-            for row in &pattern.rows {
-                if pitch.is_some_and(|pitch| pitch != row.pitch) {
+        let pat_len = pattern_length_ticks(clip.pattern).max(1);
+        let eff_start = clip.start.max(range.start);
+        let eff_end = clip.end.min(range.end);
+        // Playback precedence: first matching slot in `arranged_track_patterns` wins.
+        let is_active = |abs_tick: u32| -> bool {
+            !clips[..idx]
+                .iter()
+                .any(|earlier| abs_tick >= earlier.start && abs_tick < earlier.end)
+        };
+        let first_cycle = if clip.repeats {
+            eff_start.saturating_sub(clip.start) / pat_len
+        } else {
+            0
+        };
+        let last_cycle = if clip.repeats {
+            eff_end.saturating_sub(1).saturating_sub(clip.start) / pat_len
+        } else {
+            0
+        };
+        for cycle in first_cycle..=last_cycle {
+            let origin = clip.start.saturating_add(cycle.saturating_mul(pat_len));
+            for &(fire_tick, _strip, pitch, vel, _dur) in indices[idx].all_notes() {
+                if vel == 0 || source.pitch.is_some_and(|wanted| wanted != pitch) {
                     continue;
                 }
-                for step in 0..usize::from(pattern.steps).min(row.steps.len()) {
-                    if row.step_velocity(step).is_some_and(|velocity| velocity > 0) {
-                        hit(
-                            row.pitch,
-                            swung_step_tick(step as u32, sw),
-                        );
-                    }
+                let abs_tick = origin.saturating_add(fire_tick);
+                if abs_tick >= eff_start && abs_tick < eff_end && is_active(abs_tick) {
+                    hits.insert(abs_tick);
                 }
             }
         }
     }
-    hits
+    Ok(hits.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -320,5 +343,7 @@ mod tests {
         assert_eq!(report.bars[0].offsets[1].nearest_delta_ticks, Some(-10));
         assert_eq!(report.bars[1].offsets[0].previous_delta_ms, Some(250.0));
         assert_eq!(report.bars[1].offsets[0].next_delta_ms, Some(-250.0));
+        assert_eq!(report.evidence.source, EvidenceSource::Scheduled);
+        assert!(report.evidence.limitation.as_deref().unwrap().contains("dry vs wet"));
     }
 }

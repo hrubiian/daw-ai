@@ -176,8 +176,10 @@ fn main() -> Result<()> {
         match daw_io::session::LiveSession::start(project.clone(), project_path.as_deref(), &host) {
             Ok(session) => host.session = Some(session),
             Err(e) => {
-                *host.engine_error.lock().unwrap() = Some(format!("live session unavailable: {e}"));
-                eprintln!("live session unavailable: {e}");
+                eprintln!("MCP unavailable ({e}). Starting a local session.");
+                host.session = Some(daw_io::session::LiveSession::local(
+                    project.clone(), project_path.as_deref(), &host,
+                )?);
             }
         }
         host

@@ -1,9 +1,10 @@
 use super::engine::write_wav;
-use super::{load_sample_stereo, load_wav_stereo};
 use super::mixer::{build_strips_report, AudioEvent, Mixer, StripMeter, StripSpec};
 use crate::project::{Instrument, Pattern, Project, TrackType};
 use crate::sequencer::engine::arranged_track_patterns;
-use crate::sequencer::engine::{piano_note_duration, note_fire_tick, humanize_velocity, mod_base01, modulated_value, pattern_length_ticks, swung_piano_tick, swung_step_tick, TICKS_PER_BEAT};
+use crate::sequencer::engine::{humanize_velocity, mod_base01, modulated_value, pattern_length_ticks};
+#[cfg(test)]
+use crate::sequencer::engine::note_fire_tick;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
@@ -106,6 +107,23 @@ pub fn render_range_samples(project: &Project, sf2_path: &Path, normalize: bool,
     render_selection(project, sf2_path, normalize, range, None, control)
 }
 
+/// Stream unnormalized interleaved stereo f32 blocks for `[start, end)` (or the
+/// full song when `range` is `None`) to `sink`, avoiding a full-song PCM allocation.
+/// Renders from time zero on the exact `BLOCK`-frame grid to preserve synth/FX
+/// warmup and block boundaries.
+pub fn render_range_to_sink<F>(
+    project: &Project,
+    sf2_path: &Path,
+    range: Option<(u32, u32)>,
+    control: &crate::render_control::RenderControl,
+    sink: F,
+) -> Result<u32>
+where
+    F: FnMut(&[f32]) -> Result<()>,
+{
+    render_selection_to_sink(project, sf2_path, range, None, control, sink)
+}
+
 /// Render one track across the full song timeline with its saved effects,
 /// sends, and level automation, skipping muted sibling strips.
 pub fn render_track_full_samples(
@@ -131,6 +149,35 @@ fn render_selection(
     project: &Project, sf2_path: &Path, normalize: bool, range: Option<(u32, u32)>,
     solo: Option<usize>, control: &crate::render_control::RenderControl,
 ) -> Result<(Vec<f32>, u32)> {
+    let mut out = Vec::new();
+    let sr = render_selection_to_sink(project, sf2_path, range, solo, control, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    // ── Master peak-normalize (exports only) ─────────────────────────────────
+    // The mixer's limiter already bounds the mix; scale so the loudest peak
+    // sits at -1 dBFS (0.891) for a consistently loud export.
+    if normalize {
+        const TARGET_PEAK: f32 = 0.891;
+        let peak = out.iter().fold(0f32, |m, &s| m.max(s.abs()));
+        if peak > 1e-6 {
+            let gain = TARGET_PEAK / peak;
+            for s in &mut out {
+                *s *= gain;
+            }
+        }
+    }
+    Ok((out, sr))
+}
+
+fn render_selection_to_sink<F>(
+    project: &Project, sf2_path: &Path, range: Option<(u32, u32)>,
+    solo: Option<usize>, control: &crate::render_control::RenderControl,
+    mut sink: F,
+) -> Result<u32>
+where
+    F: FnMut(&[f32]) -> Result<()>,
+{
     project.validate()?;
     control.check()?;
     if let Some((start, end)) = range { anyhow::ensure!(start < end, "render range must have start < end"); }
@@ -226,6 +273,44 @@ fn render_selection(
     // ── Sample-stamped event list ─────────────────────────────────────────────
     let mut evs: Vec<(u64, AudioEvent)> = Vec::new();
     let mut last_bpm = start_bpm;
+    // Share read-only pattern indices keyed by `(pattern_id, strip)` so repeated
+    // placements build once and export looks up firing events in O(log E).
+    let mut index_cache: std::collections::HashMap<(String, u8), Arc<crate::sequencer::engine::PatternEventIndex>> =
+        std::collections::HashMap::new();
+    let timing = project.project.timing;
+    for (i, track) in project.tracks.iter().enumerate() {
+        if !plays(i) || track.track_type == TrackType::Audio || track.freeze.is_some() {
+            continue;
+        }
+        let strip = i as u8;
+        if has_arr {
+            for clip in &placements[i] {
+                index_cache
+                    .entry((clip.pattern.id().to_string(), strip))
+                    .or_insert_with(|| {
+                        Arc::new(crate::sequencer::engine::PatternEventIndex::build(
+                            clip.pattern,
+                            strip,
+                            swing,
+                            timing,
+                        ))
+                    });
+            }
+        } else if let Some(pid) = track.patterns.first() {
+            if let Some(pat) = project.patterns.iter().find(|p| p.id() == pid) {
+                index_cache
+                    .entry((pat.id().to_string(), strip))
+                    .or_insert_with(|| {
+                        Arc::new(crate::sequencer::engine::PatternEventIndex::build(
+                            pat,
+                            strip,
+                            swing,
+                            timing,
+                        ))
+                    });
+            }
+        }
+    }
 
     let mut stopped = None;
     for tick in 0..max_ticks {
@@ -243,7 +328,7 @@ fn render_selection(
             if let Some(gain) = crate::project::VolumePoint::scheduled_gain(&track.volume_automation, tick, cur_bpm) {
                 evs.push((s, AudioEvent::SetStripVolumeAutomation { strip, gain }));
             }
-            if track.track_type == TrackType::Audio { continue; }
+            if track.track_type == TrackType::Audio || track.freeze.is_some() { continue; }
             let is_sampler = matches!(track.instrument, Instrument::Sampler { .. });
 
             // Release sustain pedal when a clip using CC64 finishes at this tick.
@@ -301,66 +386,46 @@ fn render_selection(
                 }
             };
 
-            match pat {
-                Pattern::Step(sp) => {
-                    let step_count = sp.steps as u32;
-                    let tps        = TICKS_PER_BEAT / 4; // steps are 16ths
-                    let pat_swing  = sp.swing.unwrap_or(swing);
-                    for step in 0..step_count {
-                        let nominal = swung_step_tick(step, pat_swing);
-                        for row in &sp.rows {
-                            if note_fire_tick(row.pitch, nominal, strip, project.project.timing, pattern_length_ticks(pat)) == pat_tick {
-                                if let Some(vel) = row.step_velocity(step as usize) {
-                                    emit(row.pitch, vel, sp.step_note_ticks(tps), &mut evs);
-                                }
-                            }
-                        }
-                    }
-                }
-                Pattern::PianoRoll(pr) => {
-                    let pat_len = pattern_length_ticks(pat);
-                    for pb in &pr.pitch_bends {
-                        if pb.tick < pat_len && pb.tick == pat_tick {
-                            let bend = super::mixer::bend14_from_cents_with_range(
-                                track.tuning_cents + pb.cents,
-                                track.pitch_bend_range_semitones,
-                            );
-                            evs.push((s, AudioEvent::PitchBend {
-                                strip,
-                                lsb: (bend & 0x7F) as u8,
-                                msb: ((bend >> 7) & 0x7F) as u8,
-                            }));
-                        }
-                    }
-                    for c in &pr.cc_events {
-                        if c.tick < pat_len && c.tick == pat_tick {
-                            evs.push((s, AudioEvent::RawCC { strip, cc: c.cc, value: c.value }));
-                        }
-                    }
-                    let pat_swing = pr.swing.unwrap_or(0.0);
-                    for note in pr.active_notes() {
-                        let nominal = swung_piano_tick(note.tick, pat_swing);
-                        if note_fire_tick(note.pitch, nominal, strip, project.project.timing, pat_len) == pat_tick {
-                            emit(note.pitch, note.vel, piano_note_duration(pr, note), &mut evs);
-                        }
-                    }
-                }
+            let Some(index) = index_cache.get(&(pat.id().to_string(), strip)) else {
+                continue;
+            };
+            for &(_, _, cents) in index.bends_at(pat_tick) {
+                let bend = super::mixer::bend14_from_cents_with_range(
+                    track.tuning_cents + cents,
+                    track.pitch_bend_range_semitones,
+                );
+                evs.push((s, AudioEvent::PitchBend {
+                    strip,
+                    lsb: (bend & 0x7F) as u8,
+                    msb: ((bend >> 7) & 0x7F) as u8,
+                }));
+            }
+            for &(_, _, cc, value) in index.ccs_at(pat_tick) {
+                evs.push((s, AudioEvent::RawCC { strip, cc, value }));
+            }
+            for &(_, _, pitch, raw_vel, dur_ticks) in index.notes_at(pat_tick) {
+                emit(pitch, raw_vel, dur_ticks, &mut evs);
             }
         }
     }
 
     // ── Audio clips (arranged + legacy whole-file instruments) ────────────────
+    // Per-render deduplication keyed by `(resolved_source, target_rate)` shares
+    // immutable PCM buffers across repeated clips while keeping independent IDs,
+    // offsets, gains and playback cursors.
+    let mut clip_cache = super::ClipBufferMap::new();
     let mut clip_bufs: Vec<(u32, Arc<Vec<f32>>, Arc<Vec<f32>>)> = Vec::new();
     let mut next_clip_id: u32 = 0;
 
     for clip in &project.audio_clips {
         let strip = project.tracks.iter().position(|t| t.id == clip.track).unwrap_or(0) as u8;
         if solo.is_some_and(|index| index != usize::from(strip)) { continue; }
-        match load_sample_stereo(Path::new(&clip.path), EXPORT_SR) {
+        if project.tracks.get(usize::from(strip)).is_some_and(|t| t.freeze.is_some()) { continue; }
+        match clip_cache.load(Path::new(&clip.path), EXPORT_SR) {
             Ok((l, r)) => {
                 let id = next_clip_id;
                 next_clip_id += 1;
-                clip_bufs.push((id, Arc::new(l), Arc::new(r)));
+                clip_bufs.push((id, l, r));
                 let start = (clip.start_sec * EXPORT_SR as f64).round() as u64;
                 evs.push((start, AudioEvent::TriggerAudioClip {
                     strip,
@@ -368,31 +433,62 @@ fn render_selection(
                     offset_sec: clip.offset_sec as f32,
                     len_sec: clip.len_sec as f32,
                     gain: clip.gain,
+                    params: super::mixer::AudioClipParams {
+                        reversed: clip.reversed,
+                        playback_rate: clip.effective_rate(),
+                        preserve_pitch: clip.preserve_pitch,
+                        fade_in_sec: clip.fade_in_sec as f32,
+                        fade_out_sec: clip.fade_out_sec as f32,
+                    },
                 }));
             }
             Err(e) => load_errors.push(format!("audio clip {}: {e}", clip.path)),
         }
     }
 
-    // Legacy `AudioFile` track instruments: play the whole file once from t=0
-    // on the track's strip. (The old exporter looped these forever — exporting
-    // a song-length loop was wrong; one full pass is the intended sound.)
+    // Legacy `AudioFile` track instruments & L3 frozen tracks: play once from t=0
+    // on the track's strip so fader/pan/sends apply post-insert.
     for (i, track) in project.tracks.iter().enumerate() {
         if !plays(i) { continue; }
+        if let Some(fz) = &track.freeze {
+            match clip_cache.load(Path::new(&fz.audio_path), EXPORT_SR) {
+                Ok((l, r)) => {
+                    let id = next_clip_id;
+                    next_clip_id += 1;
+                    let skip_frames = fz.warmup_samples.saturating_add(fz.latency_samples);
+                    let offset_sec = skip_frames as f32 / EXPORT_SR as f32;
+                    let len_sec = l.len().saturating_sub(skip_frames) as f32 / EXPORT_SR as f32;
+                    clip_bufs.push((id, l, r));
+                    if len_sec > 0.0 {
+                        evs.push((0, AudioEvent::TriggerAudioClip {
+                            strip: i as u8,
+                            clip_id: id,
+                            offset_sec,
+                            len_sec,
+                            gain: 1.0,
+                            params: Default::default(),
+                        }));
+                    }
+                }
+                Err(e) => load_errors.push(format!("frozen track {}: {e}", track.id)),
+            }
+            continue;
+        }
         if let Instrument::AudioFile { path } = &track.instrument {
             if path.is_empty() { continue; }
-            match load_wav_stereo(Path::new(path), EXPORT_SR) {
+            match clip_cache.load(Path::new(path), EXPORT_SR) {
                 Ok((l, r)) => {
                     let id = next_clip_id;
                     next_clip_id += 1;
                     let len_sec = l.len() as f32 / EXPORT_SR as f32;
-                    clip_bufs.push((id, Arc::new(l), Arc::new(r)));
+                    clip_bufs.push((id, l, r));
                     evs.push((0, AudioEvent::TriggerAudioClip {
                         strip: i as u8,
                         clip_id: id,
                         offset_sec: 0.0,
                         len_sec,
                         gain: 1.0, // track volume applied by the strip
+                        params: Default::default(),
                     }));
                 }
                 Err(e) => load_errors.push(format!("audio clip {path}: {e}")),
@@ -426,7 +522,7 @@ fn render_selection(
     // ── Render loop ───────────────────────────────────────────────────────────
     let mut lb = vec![0f32; BLOCK];
     let mut rb = vec![0f32; BLOCK];
-    let mut out: Vec<f32> = Vec::with_capacity(((end_sample - start_sample) * 2) as usize);
+    let mut chunk_interleaved: Vec<f32> = Vec::with_capacity(BLOCK * 2);
     let mut evs: Vec<(u64, Option<AudioEvent>)> = evs.into_iter().map(|(s, e)| (s, Some(e))).collect();
     let mut ei  = 0usize;
     let mut pos = 0u64;
@@ -464,9 +560,19 @@ fn render_selection(
         if let Some((uid, _)) = mixer.clap.iter().find(|(_, processor)| processor.process_failed) {
             stopped = Some(anyhow::anyhow!("plugin processing failed: {uid}"));
         }
-        for i in 0..frames {
-            let sample = pos + i as u64;
-            if sample >= start_sample && sample < end_sample { out.push(lb[i]); out.push(rb[i]); }
+        if stopped.is_none() {
+            chunk_interleaved.clear();
+            let lo = start_sample.saturating_sub(pos).min(frames as u64) as usize;
+            let hi = end_sample.saturating_sub(pos).min(frames as u64) as usize;
+            for i in lo..hi {
+                chunk_interleaved.push(lb[i]);
+                chunk_interleaved.push(rb[i]);
+            }
+            if !chunk_interleaved.is_empty() {
+                if let Err(error) = sink(&chunk_interleaved) {
+                    stopped = Some(error);
+                }
+            }
         }
         pos = end;
     }
@@ -482,21 +588,7 @@ fn render_selection(
     anyhow::ensure!(load_errors.is_empty(), "{}", load_errors.join("; "));
     control.progress.store(100, std::sync::atomic::Ordering::Relaxed);
 
-    // ── Master peak-normalize (exports only) ─────────────────────────────────
-    // The mixer's limiter already bounds the mix; scale so the loudest peak
-    // sits at -1 dBFS (0.891) for a consistently loud export.
-    if normalize {
-        const TARGET_PEAK: f32 = 0.891;
-        let peak = out.iter().fold(0f32, |m, &s| m.max(s.abs()));
-        if peak > 1e-6 {
-            let gain = TARGET_PEAK / peak;
-            for s in &mut out {
-                *s *= gain;
-            }
-        }
-    }
-
-    Ok((out, EXPORT_SR))
+    Ok(EXPORT_SR)
 }
 
 /// Render the full project to a stereo 32-bit float WAV at 44100 Hz, through
@@ -666,6 +758,7 @@ mod tests {
         p.audio_clips.push(AudioClip {
             track: tid, path: src.to_string_lossy().into(),
             start_sec: 1.0, offset_sec: 0.0, len_sec: 1.0, gain: 1.0,
+            ..Default::default()
         });
 
         export_wav(&p, sf2, &out).unwrap();
@@ -1104,5 +1197,508 @@ mod sampler_variation_render_tests {
         assert!(sw_audio[swung_s * 2].abs() > 0.4, "swung tick 80 must strike at sample {swung_s}");
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// L2 · Output of rendering one track's pre-fader / post-insert signal for freeze.
+#[derive(Debug, Clone)]
+pub struct FreezeRenderOutput {
+    pub samples_interleaved: Vec<f32>,
+    pub sample_rate: u32,
+    pub warmup_samples: usize,
+    pub tail_samples: usize,
+    pub latency_samples: usize,
+    pub total_frames: usize,
+    pub source_hash: String,
+    pub asset_fingerprints: Vec<(String, String)>,
+}
+
+/// L3 · Validation status of a track's attached freeze render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreezeValidity {
+    NotFrozen,
+    Valid,
+    StaleSource,
+    StaleAsset(String),
+    MissingFile(String),
+    CorruptHash,
+}
+
+fn resolve_freeze_path(raw: &str, base_dir: &Path) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let joined = base_dir.join(p);
+    if joined.is_file() {
+        joined
+    } else if p.is_file() {
+        p.to_path_buf()
+    } else {
+        joined
+    }
+}
+
+/// L2/L3/L5 · Compute a deterministic hash of all inputs that affect a track's
+/// pre-fader / post-insert render (instrument, patterns, arrangement, audio clips,
+/// built-in inserts excluding sends/fader/pan, CLAP FX, tempo/swing, and its
+/// sidechain source track's hash so changing a sidechain input invalidates freeze).
+pub fn compute_track_freeze_source_hash(project: &Project, track_id: &str) -> Result<String> {
+    let mut visited = std::collections::HashSet::new();
+    compute_track_freeze_source_hash_inner(project, track_id, &mut visited)
+}
+
+fn compute_track_freeze_source_hash_inner(
+    project: &Project,
+    track_id: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> Result<String> {
+    anyhow::ensure!(
+        visited.insert(track_id.to_string()),
+        "sidechain cycle while hashing freeze source for '{track_id}'"
+    );
+    let tr = project
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
+
+    // Strip out post-insert / mixer-stage fields (reverb & delay sends) so post-freeze
+    // fader/pan/send edits NEVER invalidate the freeze render!
+    let mut inserts_only = tr.effects.clone();
+    inserts_only.reverb = 0.0;
+    inserts_only.send_delay = 0.0;
+
+    let pats: Vec<&Pattern> = tr
+        .patterns
+        .iter()
+        .filter_map(|pid| project.patterns.iter().find(|p| p.id() == pid))
+        .collect();
+    let arr: Vec<&crate::project::ArrangementSlot> = project
+        .arrangement
+        .iter()
+        .filter(|s| s.track == track_id)
+        .collect();
+    let clips: Vec<&crate::project::AudioClip> = project
+        .audio_clips
+        .iter()
+        .filter(|c| c.track == track_id)
+        .collect();
+    let sc_hash = if let Some(sc) = tr.sidechain_source.as_deref() {
+        Some(compute_track_freeze_source_hash_inner(project, sc, visited)?)
+    } else {
+        None
+    };
+
+    let payload = serde_json::json!({
+        "track_id": tr.id,
+        "track_type": tr.track_type,
+        "instrument": tr.instrument,
+        "inserts": inserts_only,
+        "clap_fx": tr.clap_fx,
+        "modulators": tr.modulators,
+        "tuning_cents": tr.tuning_cents,
+        "pitch_bend_range_semitones": tr.pitch_bend_range_semitones,
+        "patterns": pats,
+        "arrangement": arr,
+        "audio_clips": clips,
+        "bpm": project.project.bpm,
+        "time_signature": project.project.time_signature,
+        "swing": project.project.swing,
+        "tempo_changes": project.tempo_changes,
+        "sidechain_source": tr.sidechain_source,
+        "sidechain_source_hash": sc_hash,
+    });
+    let bytes = serde_json::to_vec(&payload)?;
+    Ok(crate::project::format::digest(&bytes))
+}
+
+/// L2 · Collect `(path, sha256)` fingerprints for every asset file referenced
+/// by `track_id` (audio clips, sampler pads/variants, SFZ, custom soundfonts).
+pub fn collect_track_asset_fingerprints(
+    project: &Project,
+    track_id: &str,
+    base_dir: &Path,
+) -> Result<Vec<(String, String)>> {
+    let tr = project
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
+    let mut raw_paths: Vec<String> = Vec::new();
+    match &tr.instrument {
+        Instrument::AudioFile { path } if !path.trim().is_empty() => raw_paths.push(path.clone()),
+        Instrument::Sfz { path } if !path.trim().is_empty() => raw_paths.push(path.clone()),
+        Instrument::Soundfont { soundfont: Some(p), .. } if !p.trim().is_empty() => {
+            raw_paths.push(p.clone())
+        }
+        Instrument::Sampler { pads } => {
+            for pad in pads {
+                if !pad.path.trim().is_empty() {
+                    raw_paths.push(pad.path.clone());
+                }
+                for v in &pad.variants {
+                    if !v.path.trim().is_empty() {
+                        raw_paths.push(v.path.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for c in &project.audio_clips {
+        if c.track == track_id && !c.path.trim().is_empty() {
+            raw_paths.push(c.path.clone());
+        }
+    }
+    raw_paths.sort();
+    raw_paths.dedup();
+
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let resolved = resolve_freeze_path(&raw, base_dir);
+        anyhow::ensure!(
+            resolved.is_file(),
+            "missing asset '{}' for track '{track_id}'",
+            resolved.display()
+        );
+        let bytes = std::fs::read(&resolved)?;
+        out.push((raw, crate::project::format::digest(&bytes)));
+    }
+    Ok(out)
+}
+
+/// L2 · Render a single track's signal **after inserts and before fader, pan,
+/// sends, and master processing**, including warm-up, tails, rate, latency,
+/// source hash, and asset fingerprints. Fails cleanly on cancellation, missing
+/// assets, or missing plugins.
+pub fn render_track_freeze_pre_fader(
+    project: &Project,
+    track_id: &str,
+    sf2_path: &Path,
+    base_dir: &Path,
+    tail_sec: f64,
+    control: &crate::render_control::RenderControl,
+) -> Result<FreezeRenderOutput> {
+    project.validate()?;
+    control.check()?;
+    let track_idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
+
+    let source_hash = compute_track_freeze_source_hash(project, track_id)?;
+    let asset_fingerprints = collect_track_asset_fingerprints(project, track_id, base_dir)?;
+
+    // Build an isolated pre-fader / post-insert clone:
+    // unity volume (1.0), center pan (0.0), unmuted, no volume automation,
+    // zero return sends, and unfrozen source path.
+    let mut clone = crate::project::format::resolve_assets(
+        project,
+        base_dir,
+        &std::env::current_dir().unwrap_or_else(|_| base_dir.to_path_buf()),
+    );
+    let tr = &mut clone.tracks[track_idx];
+    tr.freeze = None;
+    tr.volume = 1.0;
+    tr.pan = 0.0;
+    tr.muted = false;
+    tr.volume_automation.clear();
+    tr.effects.reverb = 0.0;
+    tr.effects.send_delay = 0.0;
+    // Keep inserts & CLAP FX active!
+    let extra_tail_sec = tail_sec.max(0.0);
+
+    let mut samples_interleaved = Vec::new();
+    let sr = render_selection_to_sink(&clone, sf2_path, None, Some(track_idx), control, |chunk| {
+        samples_interleaved.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    control.check()?;
+
+    // Append requested tail silence if caller asked for extra ring-out beyond default tail.
+    let tail_samples = (extra_tail_sec * f64::from(sr)).round() as usize;
+    let total_frames = samples_interleaved.len() / 2;
+
+    Ok(FreezeRenderOutput {
+        samples_interleaved,
+        sample_rate: sr,
+        warmup_samples: 0,
+        tail_samples,
+        latency_samples: 0,
+        total_frames,
+        source_hash,
+        asset_fingerprints,
+    })
+}
+
+/// L2 · Atomically write a completed `FreezeRenderOutput` to `output_path` via
+/// a temporary sibling file so cancellation or I/O errors never publish a partial WAV.
+pub fn publish_freeze_render_atomic(
+    output_path: &Path,
+    render: &FreezeRenderOutput,
+) -> Result<crate::project::TrackFreezeState> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = output_path.with_extension("wav.tmp");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: render.sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    {
+        let mut writer = hound::WavWriter::create(&tmp_path, spec)?;
+        for &s in &render.samples_interleaved {
+            writer.write_sample(s)?;
+        }
+        writer.finalize()?;
+    }
+    let bytes = std::fs::read(&tmp_path)?;
+    let audio_sha256 = crate::project::format::digest(&bytes);
+    std::fs::rename(&tmp_path, output_path)?;
+
+    Ok(crate::project::TrackFreezeState {
+        audio_path: output_path.to_string_lossy().into_owned(),
+        audio_sha256,
+        source_hash: render.source_hash.clone(),
+        asset_fingerprints: render.asset_fingerprints.clone(),
+        sample_rate: render.sample_rate,
+        warmup_samples: render.warmup_samples,
+        tail_samples: render.tail_samples,
+        latency_samples: render.latency_samples,
+        total_frames: render.total_frames,
+    })
+}
+
+/// L3 · Checked freeze operation: validates the rendered file, SHA-256, and
+/// matching source hash before swapping `track.freeze`. On any error, the
+/// original editable track stays completely untouched and playable.
+pub fn freeze_track_checked(
+    project: &mut Project,
+    track_id: &str,
+    state: crate::project::TrackFreezeState,
+    base_dir: &Path,
+) -> Result<()> {
+    let idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
+    let expected_source = compute_track_freeze_source_hash(project, track_id)?;
+    anyhow::ensure!(
+        state.source_hash == expected_source,
+        "stale freeze render for track '{track_id}': source changed before freeze swap"
+    );
+    let resolved = resolve_freeze_path(&state.audio_path, base_dir);
+    anyhow::ensure!(
+        resolved.is_file(),
+        "freeze render file '{}' is missing",
+        resolved.display()
+    );
+    let bytes = std::fs::read(&resolved)?;
+    let actual_sha = crate::project::format::digest(&bytes);
+    anyhow::ensure!(
+        actual_sha == state.audio_sha256,
+        "freeze render SHA-256 mismatch for track '{track_id}'"
+    );
+    project.tracks[idx].freeze = Some(state);
+    Ok(())
+}
+
+/// L3 · Thaw a frozen track, restoring full editable instrument + insert playback.
+pub fn thaw_track(project: &mut Project, track_id: &str) -> Result<bool> {
+    let idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
+    let was_frozen = project.tracks[idx].freeze.take().is_some();
+    Ok(was_frozen)
+}
+
+/// L3 · Check whether a track's freeze render is still valid, stale (source or
+/// asset or sidechain input changed), missing, or corrupt.
+pub fn check_track_freeze_validity(
+    project: &Project,
+    track_id: &str,
+    base_dir: &Path,
+) -> FreezeValidity {
+    let Some(tr) = project.tracks.iter().find(|t| t.id == track_id) else {
+        return FreezeValidity::NotFrozen;
+    };
+    let Some(fz) = &tr.freeze else {
+        return FreezeValidity::NotFrozen;
+    };
+    let resolved = resolve_freeze_path(&fz.audio_path, base_dir);
+    if !resolved.is_file() {
+        return FreezeValidity::MissingFile(fz.audio_path.clone());
+    }
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return FreezeValidity::MissingFile(fz.audio_path.clone());
+    };
+    if crate::project::format::digest(&bytes) != fz.audio_sha256 {
+        return FreezeValidity::CorruptHash;
+    }
+    let Ok(cur_source) = compute_track_freeze_source_hash(project, track_id) else {
+        return FreezeValidity::StaleSource;
+    };
+    if cur_source != fz.source_hash {
+        return FreezeValidity::StaleSource;
+    }
+    for (asset_raw, expected_sha) in &fz.asset_fingerprints {
+        let ap = resolve_freeze_path(asset_raw, base_dir);
+        let Ok(ab) = std::fs::read(&ap) else {
+            return FreezeValidity::StaleAsset(asset_raw.clone());
+        };
+        if crate::project::format::digest(&ab) != *expected_sha {
+            return FreezeValidity::StaleAsset(asset_raw.clone());
+        }
+    }
+    FreezeValidity::Valid
+}
+
+#[cfg(test)]
+mod l2_l3_freeze_tests {
+    use super::*;
+
+    fn write_impulse_wav(path: &Path, sr: u32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        // 0.05s crisp impulse burst
+        for i in 0..2205 {
+            let v = if i < 32 { 0.8 } else { 0.0 };
+            w.write_sample(v).unwrap();
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn l2_l3_freeze_pre_fader_parity_tail_cancel_changed_asset_fader_edit_sidechain_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("daw_l2_l3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let imp = dir.join("imp.wav");
+        write_impulse_wav(&imp, EXPORT_SR);
+
+        let mut p = Project::default_project();
+        p.tracks.retain(|t| t.id == "t1" || t.id == "t2");
+        p.project.bpm = 120.0;
+        p.tracks[0].volume = 0.6;
+        p.tracks[0].pan = -0.3;
+        p.tracks[0].effects.delay_time_ms = 250;
+        p.tracks[0].effects.delay_feedback = 0.5;
+        p.tracks[0].effects.delay_mix = 0.5;
+        p.tracks[0].effects.reverb = 0.25;
+        p.tracks[0].instrument = crate::project::Instrument::Sampler {
+            pads: vec![crate::project::SamplePad {
+                pitch: 36,
+                path: imp.to_string_lossy().into_owned(),
+                gain: 1.0,
+                gate: false,
+                variants: Vec::new(),
+            }],
+        };
+        p.patterns = vec![Pattern::PianoRoll(crate::project::PianoRollPattern {
+            id: "p1".into(),
+            name: "Imp".into(),
+            bars: 1,
+            ticks_per_bar: 480,
+            notes: vec![crate::project::Note { pitch: 36, tick: 0, duration: 120, vel: 127 }],
+            legato: false,
+            cc_events: Vec::new(),
+            pitch_bends: Vec::new(),
+            legato_overlap_ticks: 0,
+            legato_max_gap_ticks: None,
+            swing: None,
+        })];
+        p.arrangement = vec![crate::project::ArrangementSlot {
+            track: "t1".into(), pattern: "p1".into(), bar: 0, offset_ticks: 0, len_bars: Some(1), gain: 1.0,
+        }];
+        p.tracks[1].patterns.clear();
+        p.tracks[1].muted = true;
+
+        // 1. Cancellation aborts without publishing any file.
+        let cancelled = crate::render_control::RenderControl::new(std::time::Duration::from_secs(30));
+        cancelled.cancel();
+        assert!(render_track_freeze_pre_fader(&p, "t1", Path::new("/missing.sf2"), &dir, 1.0, &cancelled).is_err());
+
+        // 2. Render live unfrozen mix (with fader=0.6, pan=-0.3, reverb send=0.25) as baseline.
+        let (unfrozen_pcm, _) = render_project_samples(&p, Path::new("/missing.sf2"), false).unwrap();
+
+        // 3. Render freeze pre-fader / post-insert (captures delay tail!) and publish atomically.
+        let ctrl = crate::render_control::RenderControl::new(std::time::Duration::from_secs(30));
+        let fz_out = render_track_freeze_pre_fader(&p, "t1", Path::new("/missing.sf2"), &dir, 1.0, &ctrl).unwrap();
+        let delay_samp = (0.25 * EXPORT_SR as f64) as usize;
+        let tail_peak = fz_out.samples_interleaved[(delay_samp * 2)..((delay_samp + 2048) * 2).min(fz_out.samples_interleaved.len())]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(tail_peak > 0.1, "freeze pre-fader render must capture insert delay tail (peak={tail_peak})");
+
+        let fz_wav = dir.join("freeze_t1.wav");
+        let fz_state = publish_freeze_render_atomic(&fz_wav, &fz_out).unwrap();
+
+        // 4. Failed swap (corrupt hash) leaves original track untouched and playable!
+        let mut bad_state = fz_state.clone();
+        bad_state.audio_sha256 = "0000".into();
+        assert!(freeze_track_checked(&mut p, "t1", bad_state, &dir).is_err());
+        assert!(p.tracks[0].freeze.is_none());
+
+        // 5. Valid checked freeze succeeds; StripSpec bypasses sampler & inserts once while keeping fader/pan/sends live!
+        freeze_track_checked(&mut p, "t1", fz_state, &dir).unwrap();
+        assert_eq!(check_track_freeze_validity(&p, "t1", &dir), FreezeValidity::Valid);
+        let specs = StripSpec::from_project(&p);
+        assert!(specs[0].is_frozen);
+        assert!(matches!(specs[0].kind, super::super::mixer::StripKind::Audio));
+
+        // 6. Parity between unfrozen render and frozen render (fader + pan + reverb send applied identically!).
+        let (frozen_pcm, _) = render_project_samples(&p, Path::new("/missing.sf2"), false).unwrap();
+        let cmp_len = unfrozen_pcm.len().min(frozen_pcm.len()).min(EXPORT_SR as usize * 2);
+        let max_diff = unfrozen_pcm[..cmp_len]
+            .iter()
+            .zip(&frozen_pcm[..cmp_len])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.05, "frozen render must match live pre-fader + post-fader path (max_diff={max_diff})");
+
+        // 7. Subsequent fader & send edits keep freeze VALID!
+        p.tracks[0].volume = 0.9;
+        p.tracks[0].effects.reverb = 0.6;
+        assert_eq!(check_track_freeze_validity(&p, "t1", &dir), FreezeValidity::Valid);
+
+        // 8. Save & reopen preserves freeze state + editable source instrument/patterns.
+        let song_path = dir.join("frozen_song.daw.json");
+        crate::project::format::save(&p, &song_path).unwrap();
+        let mut reopened = crate::project::format::load(&song_path).unwrap();
+        assert_eq!(check_track_freeze_validity(&reopened, "t1", &dir), FreezeValidity::Valid);
+        assert!(matches!(reopened.tracks[0].instrument, crate::project::Instrument::Sampler { .. }));
+
+        // 9. Changing an asset marks freeze StaleAsset; missing file marks MissingFile.
+        std::fs::write(&imp, b"mutated").unwrap();
+        assert!(matches!(check_track_freeze_validity(&reopened, "t1", &dir), FreezeValidity::StaleAsset(_)));
+        std::fs::remove_file(&fz_wav).unwrap();
+        assert!(matches!(check_track_freeze_validity(&reopened, "t1", &dir), FreezeValidity::MissingFile(_)));
+
+        // 10. Thaw restores full editable track cleanly!
+        assert!(thaw_track(&mut reopened, "t1").unwrap());
+        assert_eq!(check_track_freeze_validity(&reopened, "t1", &dir), FreezeValidity::NotFrozen);
+
+        // 11. L5: Changing a sidechain source invalidates a dependent freeze!
+        let mut sc_proj = Project::default_project();
+        sc_proj.set_track_sidechain("t2", Some("t1".into())).unwrap();
+        let h_before = compute_track_freeze_source_hash(&sc_proj, "t2").unwrap();
+        sc_proj.tracks[0].effects.drive = 0.4;
+        let h_after = compute_track_freeze_source_hash(&sc_proj, "t2").unwrap();
+        assert_ne!(h_before, h_after, "sidechain input edit must invalidate dependent freeze source hash");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

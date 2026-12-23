@@ -1459,4 +1459,75 @@ mod tests {
         out.try_push(ParamGestureEndEvent::new(0, ClapId::new(1))).unwrap();
         assert_eq!(gesture_depth.load(Ordering::Acquire), 0);
     }
+
+    #[test]
+    fn bounded_clap_teardown_preserves_ownership_and_fifo_order_for_repeated_uids() {
+        use crate::audio::{
+            engine::apply_callback_event,
+            mixer::{AudioEvent, Mixer, StripMeter},
+        };
+        use ringbuf::{traits::Split, HeapRb};
+
+        let Some(p) = testplug("libdaw_clap_testplug_gain.so") else { return };
+        let path = p.to_str().unwrap();
+        let mut i1 = ClapInstance::load(path, "test.gain", 48_000, 256).unwrap();
+        let mut i2 = ClapInstance::load(path, "test.gain", 48_000, 256).unwrap();
+        let mut i3 = ClapInstance::load(path, "test.gain", 48_000, 256).unwrap();
+
+        let mut mixer = Mixer::new(
+            48_000,
+            None,
+            Arc::new(StripMeter::new()),
+            [Arc::new(StripMeter::new()), Arc::new(StripMeter::new())],
+        );
+        let (mut retire_tx, _retire_rx) = HeapRb::new(32).split();
+        // Capacity 1 forces i2 and i3 to defer in mixer.deferred_clap_garbage!
+        let (garbage_tx, garbage_rx) = crossbeam_channel::bounded(1);
+
+        apply_callback_event(
+            AudioEvent::AddClapInstance { uid: "c1".into(), processor: i1.processor.take().unwrap() },
+            &mut mixer,
+            &mut retire_tx,
+            &garbage_tx,
+        );
+        // Replace under the same UID "c1" -> retires i1 into garbage_tx (now full!).
+        apply_callback_event(
+            AudioEvent::AddClapInstance { uid: "c1".into(), processor: i2.processor.take().unwrap() },
+            &mut mixer,
+            &mut retire_tx,
+            &garbage_tx,
+        );
+        // Replace again under the same UID "c1" -> defers i2 without dropping on RT.
+        apply_callback_event(
+            AudioEvent::AddClapInstance { uid: "c1".into(), processor: i3.processor.take().unwrap() },
+            &mut mixer,
+            &mut retire_tx,
+            &garbage_tx,
+        );
+        // Remove "c1" -> defers i3 in strict FIFO order after i2.
+        apply_callback_event(
+            AudioEvent::RemoveClapInstance { uid: "c1".into() },
+            &mut mixer,
+            &mut retire_tx,
+            &garbage_tx,
+        );
+        assert_eq!(mixer.deferred_clap_count(), 2);
+
+        // Drain one by one and deactivate each with its exact matching handle in FIFO order!
+        let (u1, p1) = garbage_rx.try_recv().unwrap();
+        assert_eq!(u1, "c1");
+        i1.handle.deactivate(p1);
+
+        mixer.flush_deferred_clap(&garbage_tx);
+        assert_eq!(mixer.deferred_clap_count(), 1);
+        let (u2, p2) = garbage_rx.try_recv().unwrap();
+        assert_eq!(u2, "c1");
+        i2.handle.deactivate(p2);
+
+        mixer.flush_deferred_clap(&garbage_tx);
+        assert_eq!(mixer.deferred_clap_count(), 0);
+        let (u3, p3) = garbage_rx.try_recv().unwrap();
+        assert_eq!(u3, "c1");
+        i3.handle.deactivate(p3);
+    }
 }

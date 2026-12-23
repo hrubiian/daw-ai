@@ -32,11 +32,11 @@ async fn blocking(f: impl FnOnce() -> Result<String, String> + Send + 'static) -
 }
 
 async fn blocking_result<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    static LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let permit = match LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone().try_acquire_owned() {
-        Ok(p) => p, Err(_) => return Err("analysis busy: retry when a current job completes".into()),
-    };
-    tokio::task::spawn_blocking(move || { let _permit = permit; f() }).await.unwrap_or_else(|e| Err(format!("analysis worker failed: {e}")))
+    let permit = daw_mcp::render_budget::global()
+        .try_acquire_sync(daw_mcp::render_budget::BASELINE_WORKER_BYTES)?;
+    tokio::task::spawn_blocking(move || { let _permit = permit; f() })
+        .await
+        .unwrap_or_else(|e| Err(format!("analysis worker failed: {e}")))
 }
 
 #[derive(Clone)]
@@ -46,9 +46,16 @@ struct DawServer {
     tool_router: ToolRouter<DawServer>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocumentBinding {
+    socket: PathBuf,
+    document_generation: Option<u64>,
+    project_directory: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct AutomaticSession {
-    selected: Mutex<Option<(PathBuf, Arc<DawTools>)>>,
+    selected: Mutex<Option<(DocumentBinding, Arc<DawTools>)>>,
 }
 
 impl AutomaticSession {
@@ -60,19 +67,27 @@ impl AutomaticSession {
             [] => return Err("No live DAW session found. Open daw-ai and try again.".into()),
             _ => return Err("Multiple live DAW sessions found. Leave one open or select a socket with --list-sessions and --session.".into()),
         };
-        let store = ProjectStore::live(socket.clone())?;
+        let state = ProjectStore::inspect_socket(socket)?;
+        let binding = DocumentBinding {
+            socket: socket.clone(),
+            document_generation: state.document_generation,
+            project_directory: state.project_directory.clone(),
+        };
         let mut selected = self.selected.lock().map_err(|_| "Could not lock the live DAW selection")?;
-        if let Some((previous, tools)) = selected.as_ref() {
-            if previous == socket && tools.store.path == store.path {
-                return Ok(tools.clone());
+        if let Some((previous, base_tools)) = selected.as_ref() {
+            if previous == &binding {
+                let request_store = ProjectStore::from_live_inspect(socket.clone(), state, true)?;
+                return Ok(Arc::new(base_tools.with_request_store(request_store)));
             }
             if !inspect {
-                return Err("The live DAW session changed. Call session_state or project_summary to check the open song before editing.".into());
+                return Err("The live DAW session changed (open document changed). Call session_state or project_summary to check the open song before editing.".into());
             }
         }
-        let tools = Arc::new(DawTools::with_store(store));
-        *selected = Some((socket.clone(), tools.clone()));
-        Ok(tools)
+        let base_store = ProjectStore::from_live_inspect(socket.clone(), state.clone(), false)?;
+        let base_tools = Arc::new(DawTools::with_store(base_store));
+        *selected = Some((binding, base_tools.clone()));
+        let request_store = ProjectStore::from_live_inspect(socket.clone(), state, true)?;
+        Ok(Arc::new(base_tools.with_request_store(request_store)))
     }
 }
 
@@ -80,6 +95,13 @@ impl AutomaticSession {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct JobIdArg { id: String }
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct JobStatusArgs {
+    id: String,
+    /// Optional bounded wait in seconds (0–30) for an active listening job to finish
+    /// before returning. Omit or pass 0 to return immediately without waiting.
+    wait_seconds: Option<f64>,
+}
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct RatingArg { id: String, score: u8, comment: String }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -100,8 +122,126 @@ impl DawServer {
             Ok(self.tools.store.path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf())
         }
     }
+
+    fn submit_listening_job(&self, args: ListeningJobArgs) -> Result<(String, PathBuf), String> {
+        let ListeningJobArgs {
+            render: a,
+            dry,
+            expected_revision,
+            expected_document_generation,
+        } = args;
+        let (mut project, revision, document_generation, directory) =
+            if self.tools.store.live_socket.is_some() {
+                let state = self.tools.store.inspect_live()?;
+                if let Some(exp_rev) = expected_revision {
+                    if state.revision != exp_rev {
+                        return Err(format!(
+                            "revision_conflict: expected revision {exp_rev}, live session is at revision {}",
+                            state.revision
+                        ));
+                    }
+                }
+                if let Some(exp_gen) = expected_document_generation {
+                    if state.document_generation != Some(exp_gen) {
+                        return Err(format!(
+                            "document_generation_conflict: expected document_generation {exp_gen}, live session is at {:?}",
+                            state.document_generation
+                        ));
+                    }
+                }
+                (
+                    state.project,
+                    Some(state.revision),
+                    state.document_generation,
+                    state.project_directory.unwrap_or_else(|| PathBuf::from(".")),
+                )
+            } else {
+                if expected_revision.is_some() || expected_document_generation.is_some() {
+                    return Err(
+                        "expected_revision and expected_document_generation require a live session"
+                            .into(),
+                    );
+                }
+                (
+                    self.tools.store.load()?,
+                    None,
+                    None,
+                    self.tools
+                        .store
+                        .path
+                        .parent()
+                        .unwrap_or(std::path::Path::new("."))
+                        .to_path_buf(),
+                )
+            };
+        let source_project_hash =
+            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+        let solo_tracks = a.tracks.clone();
+        if let Some(tracks) = a.tracks {
+            for id in &tracks {
+                if !project.tracks.iter().any(|t| &t.id == id) {
+                    return Err(format!("missing track {id}"));
+                }
+            }
+            for track in &mut project.tracks {
+                track.muted |= !tracks.contains(&track.id);
+            }
+        }
+        let range = if a.start_bar.is_some() || a.end_bar.is_some() {
+            Some((
+                a.start_bar.unwrap_or(0),
+                a.end_bar.unwrap_or_else(|| project.song_bars()),
+            ))
+        } else {
+            None
+        };
+        let id = daw_mcp::jobs::manager().submit_with_provenance(
+            project,
+            source_project_hash,
+            solo_tracks,
+            revision,
+            document_generation,
+            directory.clone(),
+            self.tools.sf2_path.clone(),
+            range,
+            dry.unwrap_or(false),
+        )?;
+        Ok((id, directory))
+    }
 }
 
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct InspectContextArgs {
+    /// Optional list of track IDs to inspect (preserves project order; unknown IDs are reported in `missing_track_ids`).
+    track_ids: Option<Vec<String>>,
+    /// Optional start bar (0-based) for filtering clips, tempo points, and bar-scoped comments.
+    start_bar: Option<u32>,
+    /// Optional end bar (0-based, exclusive).
+    end_bar: Option<u32>,
+    /// Pagination offset into matching tracks (default 0).
+    track_offset: Option<usize>,
+    /// Max tracks returned per page, 1–64 (default 8).
+    track_limit: Option<usize>,
+    /// Pagination offset into matching comments (default 0).
+    comment_offset: Option<usize>,
+    /// Max comments returned per page, 1–64 (default 12).
+    comment_limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct EditBatchArgs {
+    /// Human/undo label describing this musical intention.
+    label: String,
+    /// Observed session revision (from `inspect_context` or `session_state`); stale revisions are rejected without auto-rebase.
+    expected_revision: u64,
+    /// Caller-supplied unique operation ID (idempotency key). Use a fresh ID when committing after a preview.
+    operation_id: String,
+    /// When true, validate and preview warnings without committing. Default false.
+    preview: Option<bool>,
+    /// 1–256 typed edits applied atomically as one undo step (`tempo`, `track`, `add_piano_roll`, `set_notes`, `place_clip`, `remove_clip`). Full project replacement is excluded.
+    edits: Vec<daw_mcp::tools::BatchEditArg>,
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct JsonArg {
@@ -226,11 +366,12 @@ struct PlaceClipArgs {
     bar: u32,
     /// Clip length in bars (pattern loops to fill); omit for natural length.
     len_bars: Option<u32>,
-    /// Sub-bar start offset in ticks (480/bar; 240 = half a bar, 120 = one
-    /// beat). Omit or 0 to start exactly on the bar line.
+    /// Sub-bar start offset in ticks (120 per quarter note; bar length = project `ticks_per_bar`, e.g. 480 in 4/4, 360 in 3/4). Omit or 0 to start on the bar line.
     offset_ticks: Option<u32>,
     /// Per-clip gain multiplier (0.0..=2.0; default 1.0) for section-level dynamics.
     gain: Option<f32>,
+    /// Clip targeting mode: "covering" (legacy default — removes any existing clips covering `bar`, including earlier multi-bar clips) or "exact" (targets exact `(track_id, bar, offset_ticks)` and preserves neighboring clips).
+    targeting: Option<daw_mcp::tools::ClipTargeting>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -242,12 +383,14 @@ struct ClipGainArgs {
     gain: f32,
     /// Sub-bar offset if disambiguating clips within the same bar.
     offset_ticks: Option<u32>,
+    /// Clip targeting mode: "covering" (legacy default) or "exact" (requires an exact `(track_id, bar, offset_ticks)` match).
+    targeting: Option<daw_mcp::tools::ClipTargeting>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct VolumeAutomationArgs {
     track_id: String,
-    /// Ordered breakpoints [{tick, gain}] where tick is arrangement ticks (480/bar) and gain is 0.0..=2.0 (empty clears).
+    /// Ordered breakpoints [{tick, gain}] where tick is arrangement ticks (120 per quarter note; bar length = project `ticks_per_bar`) and gain is 0.0..=2.0 (empty clears).
     points: serde_json::Value,
 }
 
@@ -290,9 +433,9 @@ struct PatternPitchBendsArgs {
 struct AnalyzeMixArgs {
     /// Optional protagonist track id to compute per-bar 500-6000 Hz Lead-to-Accompaniment Ratio (LAR) and foreground burial warnings.
     lead_track_id: Option<String>,
-    /// Optional start bar (0-based) for LAR window.
+    /// Optional start bar (0-based). When start_bar or end_bar is set, profiles only that window (warming up from bar 0); omit both to profile the whole song.
     start_bar: Option<u32>,
-    /// Optional end bar (exclusive) for LAR window.
+    /// Optional end bar (exclusive).
     end_bar: Option<u32>,
 }
 
@@ -309,17 +452,27 @@ struct AnalyzeMelodyArgs {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ClipOffsetArgs {
     track_id: String,
-    /// Bar the clip starts in (0-based).
+    /// Source bar the clip currently starts in (0-based).
     bar: u32,
-    /// Start offset within the bar, in ticks (480/bar; 240 = half a bar,
-    /// 120 = one beat). Whole bars fold into `bar`.
+    /// Destination start offset within the bar, in ticks (120 per quarter note; bar length = project `ticks_per_bar`, e.g. 480 in 4/4). Legacy "covering" mode folds whole bars into `bar`; "exact" mode requires `< ticks_per_bar`.
     offset_ticks: u32,
+    /// Unambiguous source sub-bar offset in ticks when targeting="exact" (default 0).
+    source_offset_ticks: Option<u32>,
+    /// Optional destination bar (0-based) when targeting="exact" (defaults to `bar`).
+    dest_bar: Option<u32>,
+    /// Clip targeting mode: "covering" (legacy default) or "exact" (unambiguous source → destination move without silent overwrites).
+    targeting: Option<daw_mcp::tools::ClipTargeting>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ClipAtArgs {
     track_id: String,
+    /// Bar (0-based). In legacy "covering" mode removes every clip covering this bar; in "exact" mode targets `(track_id, bar, offset_ticks)`.
     bar: u32,
+    /// Sub-bar offset in ticks when targeting="exact" (default 0).
+    offset_ticks: Option<u32>,
+    /// Clip targeting mode: "covering" (legacy default — removes any clip covering `bar`, including earlier multi-bar clips) or "exact" (removes only the exact `(track_id, bar, offset_ticks)` clip).
+    targeting: Option<daw_mcp::tools::ClipTargeting>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -327,6 +480,10 @@ struct ResizeClipArgs {
     track_id: String,
     bar: u32,
     len_bars: u32,
+    /// Sub-bar offset in ticks when targeting="exact" (default 0).
+    offset_ticks: Option<u32>,
+    /// Clip targeting mode: "covering" (legacy default) or "exact" (targets exact `(track_id, bar, offset_ticks)` clip).
+    targeting: Option<daw_mcp::tools::ClipTargeting>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -484,6 +641,18 @@ struct AudioClipArgs {
     move_to_sec: Option<f64>,
     gain: Option<f32>,
     len_sec: Option<f64>,
+    /// Play clip backwards when true.
+    reversed: Option<bool>,
+    /// Squeeze (>1.0, faster) or expand (<1.0, slower), clamped 0.25..=4.0.
+    playback_rate: Option<f32>,
+    /// Preserve pitch when stretched (true) or tape varispeed (false).
+    preserve_pitch: Option<bool>,
+    fade_in_sec: Option<f64>,
+    fade_out_sec: Option<f64>,
+    /// Split clip into two contiguous clips at this timeline second.
+    split_at_sec: Option<f64>,
+    /// Duplicate clip immediately after its end.
+    duplicate: Option<bool>,
     remove: Option<bool>,
 }
 
@@ -520,6 +689,14 @@ struct RenderArgs {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ListenArgs {
+    #[serde(flatten)]
+    render: RenderArgs,
+    /// When true, return technical measurements without creating a `renders/` directory or writing any WAV file. Defaults to false.
+    metrics_only: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct CheckTracksArgs {
     /// Track IDs to check. Omit for every track in project order.
     track_ids: Option<Vec<String>>,
@@ -545,6 +722,33 @@ struct ListeningJobArgs {
     /// Bypass DAW inserts and shared effects in the render snapshot. Instrument
     /// envelopes and plugin-internal effects remain active. Defaults to false.
     dry: Option<bool>,
+    /// Optional live session revision to verify before queuing the render.
+    expected_revision: Option<u64>,
+    /// Optional live document generation to verify before queuing the render.
+    expected_document_generation: Option<u64>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ListenSectionArgs {
+    #[serde(flatten)]
+    job: ListeningJobArgs,
+    /// Bounded wait in seconds (0–30) for the durable listening job to finish before returning. Defaults to 15.
+    wait_seconds: Option<f64>,
+    /// When true (default), attach a short WAV excerpt from the completed render as an MCP audio block (no rerender, no base64 in text). Pass false for text-only clients.
+    include_audio: Option<bool>,
+    /// Excerpt start offset in seconds from the start of the rendered section. Defaults to 0.
+    excerpt_offset_seconds: Option<f64>,
+    /// Excerpt duration in seconds (0.25–6). Defaults to 3 (clamped to the rendered length if shorter).
+    excerpt_duration_seconds: Option<f64>,
+    /// Preserve 2-channel stereo in the returned audio excerpt (true by default) or fold to mono (false).
+    stereo: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
+struct CompositionGuideArgs {
+    /// Optional focused section: `overview`, `listening`, `admin`, `melody`, `groove`, `texture`, `sound_design`, `mix_repair`, `sustained_leads`, `performance`, `research`, or `all` (default: full guide).
+    #[serde(default)]
+    section: Option<String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -555,6 +759,8 @@ struct AuditionExcerptArgs {
     offset_seconds: f64,
     /// Excerpt duration, 0.25–6 seconds.
     duration_seconds: f64,
+    /// Optional: set true to return a 2-channel stereo WAV excerpt instead of the default mono fold.
+    stereo: Option<bool>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -569,6 +775,539 @@ struct PrepareAuditionArgs {
     duration_seconds: f64,
     /// A focused question the listener can answer, without revealing the variants.
     question: String,
+    /// Comparison mode: `controlled` (default, enforces matching provenance unless named in `allowed_variable`) or `free` (surfaces mismatches without blocking).
+    mode: Option<daw_mcp::audition::ComparisonMode>,
+    /// Optional intentional variable allowed to differ in controlled mode (`"dry_wet"`, `"tempo"`, `"selection"`, `"assets"`).
+    allowed_variable: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ClipRefArg {
+    track_id: String,
+    bar: u32,
+    #[serde(default)]
+    offset_ticks: u32,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CreateVariationArgs {
+    /// Optional explicit variation ID (auto-generated if omitted).
+    id: Option<String>,
+    /// Short human label (e.g. "More melodic", "More space").
+    label: String,
+    /// Musical intent or brief for this variation.
+    #[serde(default)]
+    prompt: String,
+    /// Exact target track IDs this draft may edit.
+    track_ids: Vec<String>,
+    /// Optional exact clip references `(track_id, bar, offset_ticks)` bound to this draft.
+    #[serde(default)]
+    clip_refs: Vec<ClipRefArg>,
+    /// Start bar (0-based, inclusive).
+    start_bar: u32,
+    /// End bar (0-based, exclusive).
+    end_bar: u32,
+    /// Tracks guaranteed to remain event-identical to the base project.
+    #[serde(default)]
+    protected_track_ids: Vec<String>,
+    /// Keep target tracks' scheduled events outside `[start_bar, end_bar)` identical (default true).
+    preserve_outside_range: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct VariationIdArg {
+    /// Variation draft ID returned by `create_variation`.
+    id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CcPointArg {
+    tick: u32,
+    cc: u8,
+    value: u8,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct PitchBendPointArg {
+    tick: u32,
+    cents: f32,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PhraseTransformArg {
+    /// Replace all notes inside `[start_bar, end_bar)` (0-based ticks relative to `start_bar`).
+    ReplaceNotes { notes: Vec<NoteArg> },
+    /// Transpose all notes inside the isolated selection by `semitones` (-48..=48).
+    Transpose { semitones: i8 },
+    /// Thin notes inside the selection to add space (keep every `keep_every`-th note).
+    AddSpace {
+        keep_every: usize,
+        keep_downbeats: Option<bool>,
+    },
+    /// Scale velocities inside the isolated selection by `factor` (0.1..=2.0).
+    ScaleVelocity { factor: f32 },
+    /// Replace CC events inside the isolated selection.
+    SetCc { cc_events: Vec<CcPointArg> },
+    /// Replace pitch bends inside the isolated selection.
+    SetPitchBends { pitch_bends: Vec<PitchBendPointArg> },
+    /// K6 · Apply an extracted groove template with independent timing and velocity strengths (0.0..=1.0).
+    ApplyGroove {
+        template: serde_json::Value,
+        timing_strength: f32,
+        velocity_strength: f32,
+    },
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct TransformPhraseArgs {
+    /// Variation draft ID returned by `create_variation`.
+    variation_id: String,
+    /// Target track ID (must be in the variation's `track_ids`).
+    track_id: String,
+    /// Phrase transformation to apply strictly to the isolated `[start_bar, end_bar)` pattern.
+    transform: PhraseTransformArg,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CompareVariationsArgs {
+    /// 1 or 2 variation draft IDs to compare against their shared immutable base.
+    variation_ids: Vec<String>,
+    /// Extra release/reverb tail bars appended after the selection end (default 1, clamped to song end).
+    tail_bars: Option<u32>,
+    /// Render dry (bypassing DAW inserts and returns) for all candidates equally. Defaults to false.
+    dry: Option<bool>,
+    /// Bounded wait per candidate render in seconds (0.5–30, default 15).
+    wait_seconds: Option<f64>,
+    /// Optional blind listening question when preparing loudness-matched FFmpeg pairs.
+    question: Option<String>,
+    /// When true and excerpt >= 5s, also prepare loudness-matched blind A/B WAV pairs via FFmpeg. Defaults to false.
+    prepare_blind_pair: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct DiffVariationArgs {
+    /// Variation draft ID to diff against its immutable base.
+    variation_id: String,
+    /// When true, hides all identifying differences during blind voting until a choice is recorded. Defaults to false.
+    blind: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ApplyRevisionArgs {
+    /// Compared variation draft ID to commit as one checked batch or conditional file save.
+    variation_id: String,
+    /// Required immutable base project hash that was compared.
+    expected_base_hash: String,
+    /// Required draft project hash that was compared.
+    expected_draft_hash: String,
+    /// Optional observed live session revision (defaults to the draft's pinned base_revision).
+    expected_revision: Option<u64>,
+    /// Caller-supplied unique operation ID (idempotency key).
+    operation_id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RebuildTransformStepArg {
+    track_id: String,
+    transform: PhraseTransformArg,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RebuildVariationArgs {
+    /// Existing (e.g. stale) variation draft ID to rebase onto the current song.
+    variation_id: String,
+    /// Optional override transforms to replay on the new base; when omitted, replays the draft's recorded transforms.
+    transforms: Option<Vec<RebuildTransformStepArg>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SaveVersionArgs {
+    /// Optional stable version ID (ASCII letters/digits/`-`/`_`, 1–64 chars). Auto-generated if omitted.
+    id: Option<String>,
+    /// Human-readable version name (e.g. "Chorus bass take A").
+    name: String,
+    /// Optional descriptive notes.
+    notes: Option<String>,
+    /// Optional parent version ID.
+    parent_id: Option<String>,
+    /// Optional zero-based `[start_bar, end_bar]` source range.
+    source_range: Option<[u32; 2]>,
+    /// Optional variation draft ID to snapshot instead of the current open song.
+    variation_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct VersionIdArg {
+    /// Stable durable version ID.
+    id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RestoreVersionArgs {
+    /// Stable durable version ID to restore as one checked undoable edit.
+    id: String,
+    /// Observed current song hash (`project_revision`) before restoring.
+    expected_base_hash: String,
+    /// Optional observed live session revision.
+    expected_revision: Option<u64>,
+    /// Caller-supplied unique operation ID (idempotency key).
+    operation_id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CombineSliceArg {
+    /// Source variation draft ID.
+    variation_id: String,
+    /// Target track ID to extract from this draft.
+    track_id: String,
+    /// Inclusive zero-based start bar (e.g. 8 for bar 9).
+    start_bar: u32,
+    /// Exclusive zero-based end bar (e.g. 12 for bars 9–12).
+    end_bar: u32,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CombineVariationsArgs {
+    /// Optional ID for the combined third variation draft.
+    id: Option<String>,
+    /// Human-readable label for the combined take.
+    label: String,
+    /// Non-overlapping bar slices from compatible source drafts sharing the same base.
+    slices: Vec<CombineSliceArg>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ClaimCueArgs {
+    /// Unique identifier for the opt-in client bridge claiming Studio Room cues.
+    client_id: String,
+    /// Return only the claim and revision metadata, omitting the queue.
+    #[serde(default)]
+    compact: bool,
+    /// Optional specific cue ID to claim; omits to claim the oldest queued cue.
+    cue_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReturnCueDraftArgs {
+    /// Unique reply ID for idempotent duplicate-reply deduplication.
+    reply_id: String,
+    /// Cue ID being answered.
+    cue_id: String,
+    /// Client bridge ID that claimed the cue.
+    client_id: String,
+    /// Actor label recorded in shared history if kept (e.g. "player:bass (ai)").
+    actor: String,
+    /// Human-readable take label shown in the shared A/B overlay.
+    label: String,
+    /// Pinned base revision from the claimed cue.
+    base_revision: u64,
+    /// Pinned base project hash from the claimed cue.
+    base_hash: String,
+    /// Compact alternative to edits. One compose part for this player and occurrence.
+    part: Option<daw_core::composition::Part>,
+    /// 1–256 typed edits validated strictly against the cued player, range, and locks.
+    #[serde(default)]
+    edits: Vec<daw_mcp::tools::BatchEditArg>,
+    /// Optional structured diff summary shown in the A/B overlay.
+    diff_summary: Option<Vec<String>>,
+    /// Optional controlled comparison render ID for this draft.
+    compared_render_id: Option<String>,
+    /// Optional controlled comparison base render ID.
+    compared_base_render_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CancelCueArgs {
+    cue_id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SectionMarkerArg {
+    id: String,
+    name: String,
+    start_tick: u32,
+    end_tick: u32,
+    pulse: Option<String>,
+    #[serde(default)]
+    foreground_track_ids: Vec<String>,
+    intended_energy: Option<f32>,
+    #[serde(default)]
+    transition_notes: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SetSectionsArgs {
+    sections: Vec<SectionMarkerArg>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ChordChangeArg {
+    tick: u32,
+    symbol: String,
+    duration_ticks: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SetChordsArgs {
+    chords: Vec<ChordChangeArg>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CompareReferenceArgs {
+    /// Path to WAV or MP3 reference audio (project-relative or absolute).
+    reference_path: String,
+    /// Start offset in seconds inside the reference audio (default 0.0).
+    reference_offset_sec: Option<f64>,
+    /// Inclusive zero-based start bar in the project.
+    start_bar: u32,
+    /// Exclusive zero-based end bar in the project.
+    end_bar: u32,
+    /// Optional musical brief to focus the audition question.
+    brief: Option<String>,
+    /// When true, writes level-matched preview WAV copies under renders/ without touching originals.
+    write_previews: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReviewSectionArgs {
+    start_bar: u32,
+    end_bar: u32,
+    lead_track_id: Option<String>,
+    brief: Option<String>,
+    /// When false (default), runs fast text-only symbolic/measurement review without rendering audio.
+    include_render: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ProtectedPickupArg {
+    track_id: String,
+    start_tick: u32,
+    end_tick: u32,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CoordinateBandCueArgs {
+    id: Option<String>,
+    label: String,
+    start_bar: u32,
+    end_bar: u32,
+    #[serde(default)]
+    protected_track_ids: Vec<String>,
+    protected_pickup: Option<ProtectedPickupArg>,
+    proposals: Vec<daw_mcp::ensemble::BandPlayerProposal>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ProducerDecisionArgs {
+    id: Option<String>,
+    start_bar: u32,
+    end_bar: u32,
+    #[serde(default)]
+    protected_track_ids: Vec<String>,
+    decision: daw_mcp::ensemble::ProducerMove,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct MixDecisionArgs {
+    id: Option<String>,
+    start_bar: u32,
+    end_bar: u32,
+    proposal: daw_mcp::ensemble::MixDecisionProposal,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RecordPreferenceArgs {
+    choice_id: Option<String>,
+    /// Role scope (SR9): e.g. "player:drums", "producer", "engineer".
+    role: String,
+    passage_bars: [u32; 2],
+    question: String,
+    render_a_id: String,
+    render_b_id: String,
+    outcome: daw_mcp::preferences::ChoiceOutcome,
+    listener_words: String,
+    /// Must be true to persist (defaults to true for this explicit recording tool).
+    opt_in: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct EditPreferenceArgs {
+    choice_id: String,
+    new_summary: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct PromotePreferenceArgs {
+    choice_id: String,
+    target_scope: daw_mcp::preferences::PreferenceScope,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ForgetPreferenceArgs {
+    choice_id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ExtractGrooveArgs {
+    track_id: String,
+    start_bar: u32,
+    end_bar: u32,
+    /// Grid steps per bar (default 16).
+    grid_steps_per_bar: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct TranscribeAudioClipArgs {
+    audio_track_id: String,
+    sample_rate: Option<u32>,
+    /// Optional name for a materialized separate MIDI track variation draft.
+    materialize_name: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct FollowMidiPassArgs {
+    id: Option<String>,
+    #[serde(flatten)]
+    request: daw_mcp::ensemble::FollowMidiRequest,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct FollowAudioTakeArgs {
+    id: Option<String>,
+    #[serde(flatten)]
+    request: daw_mcp::ensemble::FollowAudioRequest,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct FreezeTrackArgs {
+    track_id: String,
+    tail_sec: Option<f64>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ThawTrackArgs {
+    track_id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SetTrackSidechainArgs {
+    track_id: String,
+    /// Source track ID feeding this track's compressor detector, or null to clear.
+    source_track_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ScheduleBandEntryArgs {
+    id: String,
+    client_id: String,
+    label: String,
+    document_id: String,
+    document_generation: u64,
+    base_revision: u64,
+    transport_generation: u64,
+    eligible_boundaries: Vec<u32>,
+    #[serde(default)]
+    requires_pause: bool,
+    payload_hash: String,
+    variation_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct SetHoldBandArgs {
+    hold: bool,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct KeepLastHeardPassArgs {
+    operation_id: Option<String>,
+}
+
+fn convert_phrase_transform(arg: PhraseTransformArg) -> daw_core::project::phrase::PhraseTransform {
+    match arg {
+        PhraseTransformArg::ReplaceNotes { notes } => {
+            daw_core::project::phrase::PhraseTransform::ReplaceNotes {
+                notes: notes
+                    .into_iter()
+                    .map(|n| daw_core::project::Note {
+                        pitch: n.pitch,
+                        tick: n.tick,
+                        duration: n.duration,
+                        vel: n.vel,
+                    })
+                    .collect(),
+            }
+        }
+        PhraseTransformArg::Transpose { semitones } => {
+            daw_core::project::phrase::PhraseTransform::Transpose { semitones }
+        }
+        PhraseTransformArg::AddSpace {
+            keep_every,
+            keep_downbeats,
+        } => daw_core::project::phrase::PhraseTransform::AddSpace {
+            keep_every,
+            keep_downbeats: keep_downbeats.unwrap_or(true),
+        },
+        PhraseTransformArg::ScaleVelocity { factor } => {
+            daw_core::project::phrase::PhraseTransform::ScaleVelocity { factor }
+        }
+        PhraseTransformArg::SetCc { cc_events } => {
+            daw_core::project::phrase::PhraseTransform::SetCc {
+                cc_events: cc_events
+                    .into_iter()
+                    .map(|c| daw_core::project::CcPoint {
+                        tick: c.tick,
+                        cc: c.cc,
+                        value: c.value,
+                    })
+                    .collect(),
+            }
+        }
+        PhraseTransformArg::SetPitchBends { pitch_bends } => {
+            daw_core::project::phrase::PhraseTransform::SetPitchBends {
+                pitch_bends: pitch_bends
+                    .into_iter()
+                    .map(|pb| daw_core::project::PitchBendPoint {
+                        tick: pb.tick,
+                        cents: pb.cents,
+                    })
+                    .collect(),
+            }
+        }
+        PhraseTransformArg::ApplyGroove {
+            template,
+            timing_strength,
+            velocity_strength,
+        } => {
+            let parsed: daw_core::project::phrase::GrooveTemplate =
+                serde_json::from_value(template).unwrap_or(daw_core::project::phrase::GrooveTemplate {
+                    track_id: String::new(),
+                    start_bar: 0,
+                    end_bar: 1,
+                    grid_steps_per_bar: 0,
+                    timing_source: daw_core::project::phrase::GrooveTimingSource::AuthoredTicks,
+                    playback_swing_active: false,
+                    mean_velocity: None,
+                    total_events: 0,
+                    steps: Vec::new(),
+                });
+            daw_core::project::phrase::PhraseTransform::ApplyGroove {
+                template: parsed,
+                timing_strength,
+                velocity_strength,
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ListeningFeedbackArgs {
+    /// Optional render job IDs whose choices/ratings should be included. When omitted, scopes to the current project's hash and title.
+    render_ids: Option<Vec<String>>,
+    /// Pagination offset into sorted matching entries (default 0).
+    offset: Option<usize>,
+    /// Entries per page, 1–100 (default 20).
+    limit: Option<usize>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -603,27 +1342,121 @@ impl DawServer {
         }
     }
 
-    #[tool(description = "Start a bounded background listening job for an immutable project revision. Returns job id; poll job_status or use cancel_job. Artifacts include WAV, project snapshot and provenance report. Does not block live edits.")]
+    #[tool(description = "Start a bounded background listening job for an immutable project revision. Optionally pin expected_revision and expected_document_generation in live mode before queuing work. Returns job id; wait via job_status(wait_seconds=...) or cancel_job. Artifacts include WAV, project snapshot and provenance report. Does not block live edits.")]
     fn start_listen(&self, Parameters(args): Parameters<ListeningJobArgs>) -> Result<CallToolResult, McpError> {
-        let ListeningJobArgs { render: a, dry } = args;
-        let result = (|| -> Result<String, String> {
-            let (mut project, revision, directory) = if self.tools.store.live_socket.is_some() {
-                let state = self.tools.store.inspect_live()?;
-                (state.project, Some(state.revision), state.project_directory.unwrap_or_else(|| std::path::PathBuf::from(".")))
-            } else { (self.tools.store.load()?, None, self.tools.store.path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()) };
-            if let Some(tracks) = a.tracks {
-                for id in &tracks { if !project.tracks.iter().any(|t| &t.id == id) { return Err(format!("missing track {id}")); } }
-                for track in &mut project.tracks { track.muted |= !tracks.contains(&track.id); }
-            }
-            let range = if a.start_bar.is_some() || a.end_bar.is_some() { Some((a.start_bar.unwrap_or(0), a.end_bar.unwrap_or_else(|| project.song_bars()))) } else { None };
-            daw_mcp::jobs::manager().submit_with_dry(
-                project, revision, directory, self.tools.sf2_path.clone(), range, dry.unwrap_or(false),
-            )
-        })(); reply(result)
+        reply(self.submit_listening_job(args).map(|(id, _)| id))
     }
-    #[tool(description = "Get progress, errors, structured listening measurements and revision-linked artifacts for a listening job.")]
-    fn job_status(&self, Parameters(a): Parameters<JobIdArg>) -> Result<CallToolResult, McpError> {
-        reply(self.render_base().and_then(|base| daw_mcp::jobs::manager().status_in(&base, &a.id)).and_then(|s| serde_json::to_string_pretty(&s).map_err(|e| e.to_string())))
+    #[tool(description = "Get progress, errors, structured listening measurements and revision-linked artifacts for a listening job. Pass wait_seconds (0–30) to wait boundedly for completion without polling; returns progress plus retry_after_ms on timeout.")]
+    async fn job_status(&self, Parameters(a): Parameters<JobStatusArgs>) -> Result<CallToolResult, McpError> {
+        let base = self.render_base();
+        let id = a.id;
+        let wait_seconds = a.wait_seconds;
+        let res = tokio::task::spawn_blocking(move || {
+            let report = daw_mcp::jobs::manager().status_in_wait(&base?, &id, wait_seconds)?;
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("job_status worker failed: {e}")));
+        reply(res)
+    }
+
+    #[tool(description = "Start a durable revision-linked listening job (optionally pinned to expected_revision and expected_document_generation), wait up to wait_seconds (default 15, max 30) without blocking live edits, and when complete optionally return a short stereo WAV excerpt from the stored render without rerendering or embedding base64 in text. Pass include_audio=false for text-only clients.")]
+    async fn listen_section(&self, Parameters(a): Parameters<ListenSectionArgs>) -> Result<CallToolResult, McpError> {
+        let wait_seconds = a.wait_seconds.unwrap_or(15.0);
+        if !wait_seconds.is_finite() || !(0.0..=30.0).contains(&wait_seconds) {
+            return reply(Err("wait_seconds must be finite and in 0–30".into()));
+        }
+        let include_audio = a.include_audio.unwrap_or(true);
+        let offset = a.excerpt_offset_seconds.unwrap_or(0.0);
+        if !offset.is_finite() || offset < 0.0 {
+            return reply(Err("excerpt_offset_seconds must be finite and nonnegative".into()));
+        }
+        if let Some(dur) = a.excerpt_duration_seconds {
+            if !dur.is_finite() || !(0.25..=6.0).contains(&dur) {
+                return reply(Err("excerpt_duration_seconds must be finite and in 0.25–6".into()));
+            }
+        }
+        let stereo = a.stereo.unwrap_or(true);
+        let (job_id, base) = match self.submit_listening_job(a.job) {
+            Ok(pair) => pair,
+            Err(err) => return reply(Err(err)),
+        };
+        let requested_duration = a.excerpt_duration_seconds;
+        let res = tokio::task::spawn_blocking(move || -> Result<(serde_json::Value, Option<Vec<u8>>), String> {
+            let report = daw_mcp::jobs::manager().status_in_wait(&base, &job_id, Some(wait_seconds))?;
+            let mut audio_bytes: Option<Vec<u8>> = None;
+            let mut excerpt_meta = serde_json::json!({
+                "included_audio": false,
+                "stereo": stereo,
+            });
+            if report.state == "completed" && include_audio {
+                let wav_duration = report
+                    .artifacts
+                    .iter()
+                    .find(|p| p.file_name().is_some_and(|n| n == "audio.wav"))
+                    .and_then(|p| daw_core::audio::wav_duration_sec(p).ok());
+                let resolved_dur = match requested_duration {
+                    Some(d) => Some(d),
+                    None => wav_duration
+                        .map(|total| (total - offset).min(3.0))
+                        .filter(|&avail| avail >= 0.25),
+                };
+                if let Some(dur) = resolved_dur {
+                    let bytes = daw_mcp::audition::preview_with_channels(&report, offset, dur, stereo)
+                        .map_err(|e| e.to_string())?;
+                    excerpt_meta = serde_json::json!({
+                        "included_audio": true,
+                        "offset_seconds": offset,
+                        "duration_seconds": dur,
+                        "stereo": stereo,
+                    });
+                    audio_bytes = Some(bytes);
+                } else {
+                    excerpt_meta = serde_json::json!({
+                        "included_audio": false,
+                        "stereo": stereo,
+                        "reason": "rendered section is shorter than 0.25s from offset",
+                    });
+                }
+            }
+            let payload = serde_json::json!({
+                "job_id": report.id,
+                "state": report.state,
+                "progress": report.progress,
+                "retry_after_ms": report.retry_after_ms,
+                "project_hash": report.project_hash,
+                "session_revision": report.session_revision,
+                "document_generation": report.document_generation,
+                "range": report.range,
+                "dry": report.dry,
+                "artifacts": report.artifacts,
+                "analysis": report.analysis,
+                "error": report.error,
+                "excerpt": excerpt_meta,
+            });
+            Ok((payload, audio_bytes))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("listen_section worker failed: {e}")));
+
+        match res {
+            Ok((payload, Some(bytes))) => {
+                let text = match serde_json::to_string_pretty(&payload) {
+                    Ok(t) => t,
+                    Err(e) => return reply(Err(e.to_string())),
+                };
+                use base64::Engine;
+                let audio = ContentBlock::audio(
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "audio/wav",
+                );
+                Ok(CallToolResult::success(vec![ContentBlock::text(text), audio]))
+            }
+            Ok((payload, None)) => {
+                reply(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string()))
+            }
+            Err(err) => reply(Err(err)),
+        }
     }
     #[tool(description = "Record the musician's own 1–5 rating and comment for a completed listening job. Do not invent ratings on their behalf.")]
     fn rate_render(&self, Parameters(a): Parameters<RatingArg>) -> Result<CallToolResult, McpError> {
@@ -634,12 +1467,14 @@ impl DawServer {
         reply(self.render_base().and_then(|base| daw_mcp::jobs::manager().compare_in(&base, &a.a, &a.b)).and_then(|v| serde_json::to_string_pretty(&v).map_err(|e| e.to_string())))
     }
 
-    #[tool(description = "Return a short mono WAV from a completed render as MCP audio. Use an audio-capable client/model to judge the sound; text-only clients should offer the WAV to the musician.")]
+    #[tool(description = "Return a short WAV from a completed render as MCP audio (mono fold by default; pass stereo=true to preserve stereo channels and inspect phase cancellation). Use an audio-capable client/model to judge the sound; text-only clients should offer the WAV to the musician.")]
     async fn audition_excerpt(&self, Parameters(a): Parameters<AuditionExcerptArgs>) -> Result<CallToolResult, McpError> {
         let base = self.render_base();
+        let stereo = a.stereo.unwrap_or(false);
         match blocking_result(move || {
             let report = daw_mcp::jobs::manager().status_in(&base?, &a.id)?;
-            let bytes = daw_mcp::audition::preview(&report, a.offset_seconds, a.duration_seconds).map_err(|e| e.to_string())?;
+            let bytes = daw_mcp::audition::preview_with_channels(&report, a.offset_seconds, a.duration_seconds, stereo)
+                .map_err(|e| e.to_string())?;
             Ok((report, bytes))
         }).await {
             Ok((report, bytes)) => {
@@ -649,23 +1484,432 @@ impl DawServer {
                     "audio/wav",
                 );
                 let paths = report.artifacts.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
-                Ok(CallToolResult::success(vec![ContentBlock::text(format!("Mono excerpt from render {}. Full render artifacts: {paths}", report.id)), audio]))
+                let kind = if stereo { "Stereo" } else { "Mono" };
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!("{kind} excerpt from render {}. Full render artifacts: {paths}", report.id)), audio]))
             }
             Err(error) => reply(Err(error)),
         }
     }
 
-    #[tool(description = "Prepare two stereo WAVs for a listener to compare. Uses the same excerpt from two completed renders, matches integrated loudness with gain only and randomizes which revision is called A or B. Requires FFmpeg. Ask the listener the supplied question.")]
+    #[tool(description = "Prepare two stereo WAVs for a listener to compare. Uses the same excerpt from two completed renders, checks provenance (controlled mode by default, or free mode / explicit allowed_variable), matches integrated loudness within 0.5 LU with gain only (<= -2 dBTP) and randomizes A/B without revealing the mapping. Requires FFmpeg.")]
     async fn prepare_audition(&self, Parameters(a): Parameters<PrepareAuditionArgs>) -> Result<CallToolResult, McpError> {
         let base = self.render_base();
+        let mode = a.mode.unwrap_or_default();
+        let allowed_variable = a.allowed_variable;
         blocking(move || {
             let base = base?;
             let jobs = daw_mcp::jobs::manager();
             let first = jobs.status_in(&base, &a.first)?;
             let second = jobs.status_in(&base, &a.second)?;
-            let pair = daw_mcp::audition::prepare(&base, first, second, a.offset_seconds, a.duration_seconds, a.question).map_err(|e| e.to_string())?;
+            let pair = daw_mcp::audition::prepare_with_options(
+                &base,
+                first,
+                second,
+                a.offset_seconds,
+                a.duration_seconds,
+                a.question,
+                mode,
+                allowed_variable,
+            )
+            .map_err(|e| e.to_string())?;
             serde_json::to_string_pretty(&pair).map_err(|e| e.to_string())
         }).await
+    }
+
+    #[tool(description = "Create an immutable-base AI Take / variation draft bound to the current song, revision/hash, track/clip targets, bar range [start_bar, end_bar), and protected constraints — without editing the song, saved file, or undo stack.")]
+    fn create_variation(&self, Parameters(a): Parameters<CreateVariationArgs>) -> Result<CallToolResult, McpError> {
+        let clip_refs = a
+            .clip_refs
+            .into_iter()
+            .map(|c| daw_core::session::ClipRef {
+                track_id: c.track_id,
+                bar: c.bar,
+                offset_ticks: c.offset_ticks,
+            })
+            .collect();
+        reply(self.tools.create_variation(
+            a.id,
+            a.label,
+            a.prompt,
+            a.track_ids,
+            clip_refs,
+            a.start_bar,
+            a.end_bar,
+            a.protected_track_ids,
+            a.preserve_outside_range.unwrap_or(true),
+        ))
+    }
+
+    #[tool(description = "List active variation drafts with their target tracks, bar ranges, hashes, and whether the open song has changed (stale).")]
+    fn list_variations(&self) -> Result<CallToolResult, McpError> {
+        reply(self.tools.list_variations())
+    }
+
+    #[tool(description = "Discard a variation draft without touching the song, saved file bytes, or undo stack.")]
+    fn discard_variation(&self, Parameters(a): Parameters<VariationIdArg>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.discard_variation(a.id))
+    }
+
+    #[tool(description = "Isolate [start_bar, end_bar) on a variation draft (splitting any looping clip while preserving phase on both sides) and apply a phrase transformation strictly inside the selection. Rejects any edit that would alter protected tracks or scheduled events outside the selection.")]
+    fn transform_phrase(&self, Parameters(a): Parameters<TransformPhraseArgs>) -> Result<CallToolResult, McpError> {
+        let transform = convert_phrase_transform(a.transform);
+        reply(self.tools.transform_phrase(a.variation_id, a.track_id, transform))
+    }
+
+    #[tool(description = "Render a controlled comparison of the immutable base plus 1–2 variation drafts with identical warm-up, tail, mix, and asset context, reusing compatible renders within the shared worker budget. Preserves the last valid comparison and flags status='incomplete' if any candidate is missing, cancelled, or fails.")]
+    async fn compare_variations(&self, Parameters(a): Parameters<CompareVariationsArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        let tail_bars = a.tail_bars.unwrap_or(1);
+        let dry = a.dry.unwrap_or(false);
+        let wait_seconds = a.wait_seconds.unwrap_or(15.0);
+        let prepare_blind_pair = a.prepare_blind_pair.unwrap_or(false);
+        let res = tokio::task::spawn_blocking(move || {
+            tools.compare_variations(
+                a.variation_ids,
+                tail_bars,
+                dry,
+                wait_seconds,
+                a.question,
+                prepare_blind_pair,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("compare_variations worker failed: {e}")));
+        reply(res)
+    }
+
+    #[tool(description = "Show structured musical differences (exact bar+tick positions and before/after values for notes, controllers, bends, and automation) between a variation draft and its immutable base. Pass blind=true during blind voting to withhold identifying differences.")]
+    fn diff_variation(&self, Parameters(a): Parameters<DiffVariationArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.diff_variation(a.variation_id, a.blind.unwrap_or(false)))
+    }
+
+    #[tool(description = "Accept one compared variation draft as a single checked batch (live, one shared undo step) or conditional atomic file save (offline). Requires the compared base_hash and draft_hash plus an operation_id. Rejects stale songs even if only another track changed, showing the conflict and keeping the draft available for rebuild_variation + re-compare.")]
+    fn apply_revision(&self, Parameters(a): Parameters<ApplyRevisionArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.apply_revision(
+            a.variation_id,
+            a.expected_base_hash,
+            a.expected_draft_hash,
+            a.expected_revision,
+            a.operation_id,
+        ))
+    }
+
+    #[tool(description = "Rebuild an existing (e.g. stale) variation draft against the current open song, replaying its transforms while preserving intervening edits on other tracks and clearing comparison state so a fresh compare_variations is required before apply_revision.")]
+    fn rebuild_variation(&self, Parameters(a): Parameters<RebuildVariationArgs>) -> Result<CallToolResult, McpError> {
+        let override_steps = a.transforms.map(|steps| {
+            steps
+                .into_iter()
+                .map(|s| (s.track_id, convert_phrase_transform(s.transform)))
+                .collect()
+        });
+        reply(self.tools.rebuild_variation(a.variation_id, override_steps))
+    }
+
+    #[tool(description = "Persist a durable named version (stable ID, parent, source range, recoverable project and relative asset hashes) published atomically under versions/<id> only after fsync. Snapshots the current song or an optional variation_id.")]
+    fn save_version(&self, Parameters(a): Parameters<SaveVersionArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.save_version(
+            a.id,
+            a.name,
+            a.notes.unwrap_or_default(),
+            a.parent_id,
+            a.source_range,
+            a.variation_id,
+        ))
+    }
+
+    #[tool(description = "List published durable named versions in the current project directory, ignoring interrupted staging directories and reporting missing parents or malformed entries without hiding valid versions.")]
+    fn list_versions(&self) -> Result<CallToolResult, McpError> {
+        reply(self.tools.list_versions())
+    }
+
+    #[tool(description = "Open a durable named version read-only for preview (manifest, missing/changed assets, missing-parent warnings, and semantic diff vs the current song) without mutating the open song.")]
+    fn preview_version(&self, Parameters(a): Parameters<VersionIdArg>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.preview_version(a.id))
+    }
+
+    #[tool(description = "Restore a durable named version as ONE checked undoable edit (requiring expected_base_hash and operation_id). Preserves the current song untouched on any load, integrity, or revision error.")]
+    fn restore_version(&self, Parameters(a): Parameters<RestoreVersionArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.restore_version(
+            a.id,
+            a.expected_base_hash,
+            a.expected_revision,
+            a.operation_id,
+        ))
+    }
+
+    #[tool(description = "Combine non-overlapping bar slices from two or more compatible variation drafts (e.g. bars 8..12 from take A and 12..16 from take B) into a third variation draft recording both sources while keeping both source drafts open and preserving sustained notes at joins.")]
+    fn combine_variations(&self, Parameters(a): Parameters<CombineVariationsArgs>) -> Result<CallToolResult, McpError> {
+        let slices = a
+            .slices
+            .into_iter()
+            .map(|s| daw_core::project::phrase::CombineSlice {
+                variation_id: s.variation_id,
+                track_id: s.track_id,
+                start_bar: s.start_bar,
+                end_bar: s.end_bar,
+            })
+            .collect();
+        reply(self.tools.combine_variations(a.id, a.label, slices))
+    }
+
+    #[tool(description = "Opt-in Studio Room client bridge: claim the next queued cue from the connected live DAW session and register client connectivity. Live mode only.")]
+    fn claim_cue(&self, Parameters(a): Parameters<ClaimCueArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.claim_cue_with_options(a.client_id, a.cue_id, a.compact))
+    }
+
+    #[tool(description = "Opt-in Studio Room client bridge: return validated typed edits as an isolated A/B draft for a claimed cue without mutating the live song. Enforces pinned base, target track, range, locks, pattern reuse, and duplicate reply deduplication. Live mode only.")]
+    fn return_cue_draft(&self, Parameters(a): Parameters<ReturnCueDraftArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.return_cue_draft_with_part(
+            a.part,
+            a.reply_id,
+            a.cue_id,
+            a.client_id,
+            a.actor,
+            a.label,
+            a.base_revision,
+            a.base_hash,
+            a.edits,
+            a.diff_summary.unwrap_or_default(),
+            a.compared_render_id,
+            a.compared_base_render_id,
+        ))
+    }
+
+    #[tool(description = "List queued, claimed, auditioning, kept, and applied Studio Room cues plus shared history from the connected live DAW session. Live mode only.")]
+    fn list_cues(&self) -> Result<CallToolResult, McpError> {
+        reply(self.tools.list_cues())
+    }
+
+    #[tool(description = "Cancel a pending Studio Room cue in the connected live DAW session. Live mode only.")]
+    fn cancel_cue(&self, Parameters(a): Parameters<CancelCueArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.cancel_cue(a.cue_id))
+    }
+
+    #[tool(description = "Set named section markers (start_tick, end_tick, pulse, foreground_track_ids, intended_energy, transition_notes) as a checked edit without altering scheduled musical events.")]
+    fn set_sections(&self, Parameters(a): Parameters<SetSectionsArgs>) -> Result<CallToolResult, McpError> {
+        let sections = a
+            .sections
+            .into_iter()
+            .map(|s| daw_core::project::SectionMarker {
+                id: s.id,
+                name: s.name,
+                start_tick: s.start_tick,
+                end_tick: s.end_tick,
+                pulse: s.pulse,
+                foreground_track_ids: s.foreground_track_ids,
+                intended_energy: s.intended_energy,
+                transition_notes: s.transition_notes,
+            })
+            .collect();
+        reply(self.tools.set_sections(sections))
+    }
+
+    #[tool(description = "Set timeline chord changes (tick, symbol, optional duration_ticks) as a checked edit without altering scheduled musical events.")]
+    fn set_chords(&self, Parameters(a): Parameters<SetChordsArgs>) -> Result<CallToolResult, McpError> {
+        let chords = a
+            .chords
+            .into_iter()
+            .map(|c| daw_core::project::ChordChange {
+                tick: c.tick,
+                symbol: c.symbol,
+                duration_ticks: c.duration_ticks,
+            })
+            .collect();
+        reply(self.tools.set_chords(chords))
+    }
+
+    #[tool(description = "Align a WAV/MP3 reference audio excerpt to a project bar range at matched loudness (preview copies only; source and export untouched) and compare dynamics, stereo width, 7-band spectrum, and measured audio onsets separately from written notes with one brief-specific audition question and zero automatic edits.")]
+    async fn compare_to_reference(&self, Parameters(a): Parameters<CompareReferenceArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || {
+            tools.compare_to_reference(
+                a.reference_path,
+                a.reference_offset_sec.unwrap_or(0.0),
+                a.start_bar,
+                a.end_bar,
+                a.brief,
+                a.write_previews.unwrap_or(false),
+            )
+        })
+        .await
+    }
+
+    #[tool(description = "Review a musical section using scoped evidence (sections, active chord, comments, melody evidence, and optional rendered mix evidence). Defaults to text-only measurements (include_render=false), leaves listener_judgment null, asks one brief-specific audition question, and makes zero automatic edits.")]
+    async fn review_section(&self, Parameters(a): Parameters<ReviewSectionArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || {
+            tools.review_section(
+                a.start_bar,
+                a.end_bar,
+                a.lead_track_id,
+                a.brief,
+                a.include_render.unwrap_or(false),
+            )
+        })
+        .await
+    }
+
+    #[tool(description = "Coordinate a multi-player band cue from one inspect_context snapshot, resolving player dependencies (e.g. bass following proposed drums), rejecting cycles, conflicts, and protected-pickup changes, and combining answers into one isolated variation draft.")]
+    fn coordinate_band_cue(&self, Parameters(a): Parameters<CoordinateBandCueArgs>) -> Result<CallToolResult, McpError> {
+        let pickup = a.protected_pickup.map(|p| (p.track_id, p.start_tick, p.end_tick));
+        reply(self.tools.coordinate_band_cue(
+            a.id,
+            a.label,
+            a.start_bar,
+            a.end_bar,
+            a.protected_track_ids,
+            pickup,
+            a.proposals,
+        ))
+    }
+
+    #[tool(description = "Propose ONE reversible producer decision (entrance, rest, accent, handoff, or leave_alone) on an isolated variation draft alongside the unchanged alternative, preserving automation and protected recordings, with one neutral listening question.")]
+    fn propose_producer_decision(&self, Parameters(a): Parameters<ProducerDecisionArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.propose_producer_decision(
+            a.id,
+            a.start_bar,
+            a.end_bar,
+            a.protected_track_ids,
+            a.decision,
+        ))
+    }
+
+    #[tool(description = "Propose ONE engineering mix adjustment (gain, pan, room/delay send) on the kept arrangement, rejecting superseded arrangement hashes, guaranteeing identical notes, comparing rendered levels/peaks/width/mono cancellation, and returning a neutral listening question.")]
+    async fn propose_mix_decision(&self, Parameters(a): Parameters<MixDecisionArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || tools.propose_mix_decision(a.id, a.start_bar, a.end_bar, a.proposal)).await
+    }
+
+    #[tool(description = "Record one explicit opt-in listener preference choice (A, B, tie, neither, or no_response) tied to song, role, passage, question, both render IDs, and the listener's exact words. Resolves blind labels only after the response and never infers a preference from tie/neither/no_response.")]
+    fn record_preference_choice(&self, Parameters(a): Parameters<RecordPreferenceArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.record_preference_choice(
+            a.choice_id,
+            a.role,
+            a.passage_bars,
+            a.question,
+            a.render_a_id,
+            a.render_b_id,
+            a.outcome,
+            a.listener_words,
+            a.opt_in.unwrap_or(true),
+        ))
+    }
+
+    #[tool(description = "Inspect stored project-local and private preferences with visible source evidence and missing-render warnings.")]
+    fn inspect_preferences(&self) -> Result<CallToolResult, McpError> {
+        reply(self.tools.inspect_preferences())
+    }
+
+    #[tool(description = "Edit a stored preference summary text (persisted across restarts).")]
+    fn edit_preference(&self, Parameters(a): Parameters<EditPreferenceArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.edit_preference(a.choice_id, a.new_summary))
+    }
+
+    #[tool(description = "Explicitly promote a project-only preference to a private Style or Personal profile (kept outside shared song files).")]
+    fn promote_preference(&self, Parameters(a): Parameters<PromotePreferenceArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.promote_preference(a.choice_id, a.target_scope))
+    }
+
+    #[tool(description = "Permanently forget a stored preference across project and private profiles, invalidating derived entries so reopening can never relearn it.")]
+    fn forget_preference(&self, Parameters(a): Parameters<ForgetPreferenceArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.forget_preference(a.choice_id))
+    }
+
+    #[tool(description = "Retrieve bounded, relevant explicit musical preferences filtered by project, style, role, and musical question. Resolves conflicts strictly in order: current_brief > project > style > personal, honors opt_out, and isolates roles.")]
+    fn get_preferences(&self, Parameters(a): Parameters<daw_mcp::preferences::PreferenceQuery>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.get_preferences(a))
+    }
+
+    #[tool(description = "Extract per-step signed timing offsets (ticks & ms), relative velocity accents, observation support counts, and timing source from a MIDI track range. Returns null for unobserved steps.")]
+    fn extract_groove(&self, Parameters(a): Parameters<ExtractGrooveArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.extract_groove(a.track_id, a.start_bar, a.end_bar, a.grid_steps_per_bar.unwrap_or(16)))
+    }
+
+    #[tool(description = "Transcribe an isolated monophonic audio clip offline into editable MIDI notes with per-note confidence and uncertain regions, optionally materializing a separate MIDI variation draft while preserving the source audio recording.")]
+    async fn transcribe_audio_clip(&self, Parameters(a): Parameters<TranscribeAudioClipArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || tools.transcribe_audio_clip(a.audio_track_id, a.sample_rate, a.materialize_name)).await
+    }
+
+    #[tool(description = "Follow a recorded MIDI performance as a protected guide (kick accents, bass following kick, groove transfer, or melodic answer) with independent timing and velocity strengths without altering the guide.")]
+    fn follow_midi_pass(&self, Parameters(a): Parameters<FollowMidiPassArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.follow_midi_pass(a.id, a.request))
+    }
+
+    #[tool(description = "Follow a finalized recorded guitar or acoustic piano audio take with attack + optional monophonic pitch analysis, downbeat/pickup/pulse/octave controls, automatic rhythm-only fallback when pitch is unreliable, and preserved tempo & source recording hash.")]
+    async fn follow_audio_take(&self, Parameters(a): Parameters<FollowAudioTakeArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || tools.follow_audio_take(a.id, a.request)).await
+    }
+
+    #[tool(description = "Checked track freeze (L2/L3): renders the track pre-fader / post-insert with tails and fingerprints, publishes atomically, retains all editable source state, and bypasses inserts once while keeping fader, pan, and sends live.")]
+    async fn freeze_track(&self, Parameters(a): Parameters<FreezeTrackArgs>) -> Result<CallToolResult, McpError> {
+        let tools = self.tools.clone();
+        blocking(move || tools.freeze_track(a.track_id, a.tail_sec)).await
+    }
+
+    #[tool(description = "Thaw a frozen track (L3), restoring live editable instrument and insert processing cleanly.")]
+    fn thaw_track(&self, Parameters(a): Parameters<ThawTrackArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.thaw_track(a.track_id))
+    }
+
+    #[tool(description = "Route or clear a track's sidechain compressor key source (L5), validating source existence and rejecting cycles.")]
+    fn set_track_sidechain(&self, Parameters(a): Parameters<SetTrackSidechainArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.set_track_sidechain(a.track_id, a.source_track_id))
+    }
+
+    #[tool(description = "Schedule a prepared band response for future eligible phrase boundaries (L1/SR12), bound to document generation, base revision, and transport generation. Never falls back to a file write on disconnect.")]
+    fn schedule_band_entry(&self, Parameters(a): Parameters<ScheduleBandEntryArgs>) -> Result<CallToolResult, McpError> {
+        let prop = daw_core::sequencer::engine::ScheduledProposal {
+            id: a.id,
+            client_id: a.client_id,
+            label: a.label,
+            document_id: a.document_id,
+            document_generation: a.document_generation,
+            base_revision: a.base_revision,
+            transport_generation: a.transport_generation,
+            eligible_boundaries: a.eligible_boundaries,
+            requires_pause: a.requires_pause,
+            payload_hash: a.payload_hash,
+            variation_id: a.variation_id,
+        };
+        reply(self.tools.schedule_band_entry(prop))
+    }
+
+    #[tool(description = "Toggle Studio Room Hold Band mode (SR12) to suspend future scheduled band entries without stopping playback.")]
+    fn set_hold_band(&self, Parameters(a): Parameters<SetHoldBandArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.set_hold_band(a.hold))
+    }
+
+    #[tool(description = "Commit the exact scheduled band pass last heard by the musician (SR12 Keep last pass) as one checked undoable edit.")]
+    fn keep_last_heard_pass(&self, Parameters(a): Parameters<KeepLastHeardPassArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.keep_last_heard_pass(a.operation_id))
+    }
+
+    #[tool(description = "List paginated musician choices (choice-*.json) and ratings (rating-*.json) scoped strictly to the current project or explicit render_ids, isolating multiple songs that share a directory and reporting malformed files without hiding valid entries.")]
+    fn listening_feedback(&self, Parameters(a): Parameters<ListeningFeedbackArgs>) -> Result<CallToolResult, McpError> {
+        let res = (|| -> Result<String, String> {
+            let base = self.render_base()?;
+            let project = self.tools.store.load()?;
+            let proj_hash = daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+            let render_ids = a.render_ids.unwrap_or_default();
+            let (hash_scope, name_scope) = if render_ids.is_empty() {
+                (Some(proj_hash.as_str()), Some(project.project.name.as_str()))
+            } else {
+                (Some(proj_hash.as_str()), None)
+            };
+            let val = daw_mcp::audition::list_feedback(
+                &base,
+                hash_scope,
+                name_scope,
+                &render_ids,
+                a.offset.unwrap_or(0),
+                a.limit.unwrap_or(20),
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+        })();
+        reply(res)
     }
 
     #[tool(description = "Record the musician's explicit A/B choice and words, and reveal which render was assigned to A and B. Call only after the listener responds. Keep the feedback tied to that listening question.")]
@@ -676,9 +1920,9 @@ impl DawServer {
         }))
     }
 
-    #[tool(description = "Read the daw-ai composition playbook for developing an editable musical idea, rendering alternatives, and iterating from listening feedback.")]
-    fn composition_guide(&self) -> Result<CallToolResult, McpError> {
-        reply(Ok(include_str!("../../../docs/music-collaboration.md").into()))
+    #[tool(description = "Read the daw-ai composition and collaboration playbook, or pass `section` (`melody`, `groove`, `texture`, `sound_design`, `mix_repair`, `admin`, `listening`, `overview`, `sustained_leads`, `performance`, `research`) to retrieve one short task recipe.")]
+    fn composition_guide(&self, Parameters(a): Parameters<CompositionGuideArgs>) -> Result<CallToolResult, McpError> {
+        reply(daw_mcp::tools::composition_guide_section(a.section.as_deref()))
     }
     #[tool(description = "List durable listening reports in the current project directory, including earlier MCP runs. Paginated by lexicographically sorted render ID; returns malformed-entry errors without hiding valid reports. A saved running job owned by another process is unavailable, not claimed failed.")]
     fn render_history(&self, Parameters(a): Parameters<HistoryArgs>) -> Result<CallToolResult, McpError> {
@@ -692,18 +1936,86 @@ impl DawServer {
 
     #[tool(description = "Inspect the connected live session, including revision, transport, engine application state and errors. Offline mode returns an error.")]
     fn session_state(&self) -> Result<CallToolResult, McpError> {
-        reply(self.tools.store.inspect_live().and_then(|s| serde_json::to_string_pretty(&s).map_err(|e| e.to_string())))
+        reply(self.tools.store.inspect_live_and_bind().and_then(|s| serde_json::to_string_pretty(&s).map_err(|e| e.to_string())))
     }
 
-    #[tool(description = "Apply a version 1 session request encoded as JSON: operation_id, expected_revision, and command. Commands: inspect, preview (label + edits; validates without committing), batch (label + edits; one undo), undo, redo, play, pause, stop, seek (tick). Edits: add_piano_roll (track_id, pattern_id, name, bars, notes), set_notes (pattern_id, notes), place_clip (track_id, pattern_id, bar, optional offset_ticks/len_bars), remove_clip (track_id, bar, optional offset_ticks), tempo, track, remove_track, replace. Notes use pitch, tick, duration, vel. Bars are zero-based. Pause before edits that load audio resources. Refresh session_state after revision_conflict. Live mode only.")]
+    #[tool(description = "LIVE MODE: inspect live transport, current bar, safe future horizon bars, armed recording phase, live guitar BPM clock lock, tracks, and recorded audio clips in one call. Live mode only.")]
+    fn jam_status(&self) -> Result<CallToolResult, McpError> {
+        reply(self.tools.jam_status())
+    }
+
+    #[tool(description = "LIVE MODE: apply drum/bass/keys/mix/tempo edits silently onto future bars while playback keeps rolling without glitching. Pass `prompt` (what the musician asked in chat) so it displays in `daw-ai`'s Live Log bar. Omit `bars` to target the safe future horizon automatically. Live mode only.")]
+    fn jam_horizon_edit(&self, Parameters(a): Parameters<daw_mcp::jam::JamHorizonEditArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.jam_horizon_edit(a))
+    }
+
+    #[tool(description = "LIVE MODE: save a checkpoint and start live recording on an audio track with optional backing band parts dropped in simultaneously on beat 1 (auto-locks to the armed guitar's live downbeat clock when locked). Live mode only.")]
+    fn jam_record_start(&self, Parameters(a): Parameters<daw_mcp::jam::JamRecordStartArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.jam_record_start(a))
+    }
+
+    #[tool(description = "LIVE MODE: stop active recording, commit the recorded WAV clip to `audio_clips`, save a checkpoint, flush `.daw.json`, and return the new clip metadata ready for `follow_audio_take`, `extract_groove`, or MP3 export. Live mode only.")]
+    fn jam_record_stop(&self, Parameters(a): Parameters<daw_mcp::jam::JamRecordStopArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.jam_record_stop(a))
+    }
+
+    #[tool(description = "LIVE MODE: display a short chat prompt or status note directly in `daw-ai`'s Live Log bar. Live mode only.")]
+    fn jam_log(&self, Parameters(a): Parameters<daw_mcp::jam::JamLogArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.jam_log(a))
+    }
+
+    #[tool(description = "Compose editable piano rolls in one call. Use display bars [1,8], parts with track IDs and rhythm or mini, | separates repeating bars. Empty space by default, replace:true per occupied part. Live needs expected_revision and operation_id. Preview with a separate ID.")]
+    fn compose(&self, Parameters(a): Parameters<daw_mcp::compose::ComposeArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.compose(a))
+    }
+
+    #[tool(description = "Apply 1–256 typed live edits (`tempo`, `track`, `add_piano_roll`, `set_notes`, `place_clip`, `remove_clip`) atomically as one shared undo step without escaped JSON. Requires observed `expected_revision` and `operation_id`. Supports `preview: true` before committing with a separate `operation_id`. Returns changed IDs, pattern-reuse/overlap warnings, engine status, and next action. Rejects stale revisions without auto-rebase. Live mode only.")]
+    fn edit_batch(&self, Parameters(a): Parameters<EditBatchArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.edit_batch(
+            a.label,
+            a.expected_revision,
+            a.operation_id,
+            a.preview.unwrap_or(false),
+            a.edits,
+        ))
+    }
+
+    #[tool(description = "Apply a version 1 session request encoded as JSON: operation_id, expected_revision, and command. Commands: inspect, preview (label + edits; validates without committing), batch (label + edits; one undo), undo, redo, play, pause, stop, seek (tick). Edits: add_piano_roll (track_id, pattern_id, name, bars, notes), set_notes (pattern_id, notes), place_clip (exact: track_id, pattern_id, bar, optional offset_ticks/len_bars/gain), remove_clip (exact: track_id, bar, optional offset_ticks), resize_clip (exact: track_id, bar, optional offset_ticks, len_bars), set_clip_gain (exact: track_id, bar, optional offset_ticks, gain), move_clip_offset (exact: track_id, source_bar, optional source_offset_ticks, dest_bar, optional dest_offset_ticks), tempo, track, remove_track, replace. Notes use pitch, tick, duration, vel. Bars are zero-based. Pause before edits that load audio resources. Refresh session_state after revision_conflict. Live mode only.")]
     fn session_command(&self, Parameters(a): Parameters<JsonArg>) -> Result<CallToolResult, McpError> {
-        let result = serde_json::from_str(&a.json).map_err(|e| format!("invalid session request: {e}"))
-            .and_then(|req| self.tools.store.live_request(req))
+        let result = serde_json::from_str::<daw_core::session::Request>(&a.json)
+            .map_err(|e| format!("invalid session request: {e}"))
+            .and_then(|mut req| {
+                let is_inspect = matches!(
+                    req.command,
+                    daw_core::session::Command::Inspect | daw_core::session::Command::InspectScope
+                );
+                if !is_inspect && req.expected_document_generation.is_none() {
+                    req.expected_document_generation = self.tools.store.bound_document_generation();
+                }
+                let r = self.tools.store.live_request(req)?;
+                if is_inspect && r.error.is_none() {
+                    self.tools.store.bind_document_generation(r.document_generation);
+                }
+                Ok(r)
+            })
             .and_then(|r| {
                 let text = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
                 if r.error.is_some() { Err(text) } else { Ok(text) }
             });
         reply(result)
+    }
+
+    #[tool(description = "Compact structured orientation in one call: mode, document, revision/hash, applied revision, loading/errors, playhead, meter, ticks per bar, tempo points in range, loop, scoped tracks/clips, pattern reuse, musical comments, and pagination cursors without raw plugin blobs. Supports track/range filtering and paging.")]
+    fn inspect_context(&self, Parameters(a): Parameters<InspectContextArgs>) -> Result<CallToolResult, McpError> {
+        reply(self.tools.inspect_context(daw_mcp::context::ContextFilter {
+            track_ids: a.track_ids,
+            start_bar: a.start_bar,
+            end_bar: a.end_bar,
+            track_offset: a.track_offset.unwrap_or(0),
+            track_limit: a.track_limit.unwrap_or(0),
+            comment_offset: a.comment_offset.unwrap_or(0),
+            comment_limit: a.comment_limit.unwrap_or(0),
+        }))
     }
 
     #[tool(description = "Compact project overview: tracks, track comments, patterns, arrangement, clips, loop region, returns. Call this first.")]
@@ -816,29 +2128,29 @@ impl DawServer {
         reply(self.tools.apply_mini_notation(a.track_id, a.source))
     }
 
-    #[tool(description = "Place a pattern clip on the arrangement timeline at a bar (optionally stretched to len_bars, sub-bar offset_ticks, and clip gain 0.0..=2.0).")]
+    #[tool(description = "Place a pattern clip on the arrangement timeline at a bar (optionally stretched to len_bars, sub-bar offset_ticks, and clip gain 0.0..=2.0). WARNING: default targeting=\"covering\" (legacy) clears any existing clips covering `bar`, including earlier multi-bar clips. Prefer targeting=\"exact\" to preserve neighboring clips and receive overlap/shadow warnings.")]
     fn place_clip(&self, Parameters(a): Parameters<PlaceClipArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.place_clip(a.track_id, a.pattern_id, a.bar, a.len_bars, a.offset_ticks, a.gain))
+        reply(self.tools.place_clip(a.track_id, a.pattern_id, a.bar, a.len_bars, a.offset_ticks, a.gain, a.targeting))
     }
 
-    #[tool(description = "Set per-clip gain multiplier (0.0..=2.0) on a placed clip for section-level dynamics and foreground spotlighting.")]
+    #[tool(description = "Set per-clip gain multiplier (0.0..=2.0) on a placed clip for section-level dynamics and foreground spotlighting. Pass targeting=\"exact\" with offset_ticks to target an exact clip key.")]
     fn set_clip_gain(&self, Parameters(a): Parameters<ClipGainArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.set_clip_gain(a.track_id, a.bar, a.gain, a.offset_ticks))
+        reply(self.tools.set_clip_gain(a.track_id, a.bar, a.gain, a.offset_ticks, a.targeting))
     }
 
-    #[tool(description = "Nudge a clip off the bar line: set its sub-bar start offset in ticks (120 = one quarter note; must stay below the project's ticks_per_bar, 480 in 4/4).")]
+    #[tool(description = "Nudge or move a clip's sub-bar start offset in ticks (120 = one quarter note; must stay below the project's ticks_per_bar, 480 in 4/4). Pass targeting=\"exact\" with source_offset_ticks and optional dest_bar for an unambiguous move without silent overwrites.")]
     fn set_clip_offset(&self, Parameters(a): Parameters<ClipOffsetArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.set_clip_offset(a.track_id, a.bar, a.offset_ticks))
+        reply(self.tools.set_clip_offset(a.track_id, a.bar, a.offset_ticks, a.source_offset_ticks, a.dest_bar, a.targeting))
     }
 
-    #[tool(description = "Remove the clip at a bar on a track.")]
+    #[tool(description = "Remove a clip on a track. WARNING: default targeting=\"covering\" (legacy) removes every clip covering `bar`, including earlier multi-bar clips. Prefer targeting=\"exact\" with optional offset_ticks to remove only the clip at `(track_id, bar, offset_ticks)`.")]
     fn remove_clip(&self, Parameters(a): Parameters<ClipAtArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.remove_clip(a.track_id, a.bar))
+        reply(self.tools.remove_clip(a.track_id, a.bar, a.offset_ticks, a.targeting))
     }
 
-    #[tool(description = "Resize the clip at a bar to len_bars (the pattern loops to fill).")]
+    #[tool(description = "Resize a clip at a bar to len_bars (the pattern loops to fill). Pass targeting=\"exact\" with optional offset_ticks to target an exact clip key and receive overlap/shadow warnings.")]
     fn resize_clip(&self, Parameters(a): Parameters<ResizeClipArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.resize_clip(a.track_id, a.bar, a.len_bars))
+        reply(self.tools.resize_clip(a.track_id, a.bar, a.len_bars, a.offset_ticks, a.targeting))
     }
 
     #[tool(description = "Set sampler velocity layers and round-robin alternate takes for an existing pad. Variants: [{path,min_velocity,max_velocity,gain?}]. Distinct ranges choose soft/hard sounds; identical ranges rotate deterministically. Uncovered velocities use the base sample. [] clears takes. Changes are validated and use shared live undo.")]
@@ -887,9 +2199,22 @@ impl DawServer {
         blocking(move || tools.reamp_nam(a.input_path, a.output_path, a.capture_path, a.cabinet_ir)).await
     }
 
-    #[tool(description = "Move/crop/gain/remove an audio clip by index (see project_summary).")]
+    #[tool(description = "Move, crop, gain, reverse, squeeze/expand (playback_rate + preserve_pitch), fade, split, duplicate, or remove an audio clip by index (see project_summary).")]
     fn audio_clip(&self, Parameters(a): Parameters<AudioClipArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.audio_clip(a.index, a.move_to_sec, a.gain, a.len_sec, a.remove))
+        reply(self.tools.audio_clip(
+            a.index,
+            a.move_to_sec,
+            a.gain,
+            a.len_sec,
+            a.reversed,
+            a.playback_rate,
+            a.preserve_pitch,
+            a.fade_in_sec,
+            a.fade_out_sec,
+            a.split_at_sec,
+            a.duplicate,
+            a.remove,
+        ))
     }
 
     #[tool(description = "List installed CLAP and imported Flow Music plugins, including whether each is an instrument or effect.")]
@@ -1046,10 +2371,19 @@ impl DawServer {
         }
     }
 
-    #[tool(description = "Render a bar range and return a numerical report: peak/RMS dBFS, clipping, per-bar loudness, stereo width, and spectral balance. tracks=[…] solos a subset. For audio use a completed start_listen job and audition_excerpt.")]
-    async fn listen(&self, Parameters(a): Parameters<RenderArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(description = "Render a bar range and return numerical technical measurements: peak/RMS dBFS, clipping, per-bar loudness, stereo width/correlation, and mono-fold + stereo spectral balance. tracks=[…] solos a subset. Pass metrics_only=true to compute cached measurements without writing a WAV file. Treat as measurements (not musical preference); for audio use a completed start_listen job and audition_excerpt (stereo=true for stereo).")]
+    async fn listen(&self, Parameters(a): Parameters<ListenArgs>) -> Result<CallToolResult, McpError> {
         let tools = self.tools.clone();
-        blocking(move || tools.listen(a.start_bar, a.end_bar, a.tracks)).await
+        let metrics_only = a.metrics_only.unwrap_or(false);
+        blocking(move || {
+            tools.listen_with_options(
+                a.render.start_bar,
+                a.render.end_bar,
+                a.render.tracks,
+                metrics_only,
+            )
+        })
+        .await
     }
 
     #[tool(description = "Render a bar range to a WAV for the human to audition. Returns the path.")]
@@ -1077,7 +2411,7 @@ impl ServerHandler for DawServer {
             let automatic = automatic.clone();
             let inspect = matches!(
                 request.name.as_ref(),
-                "session_state" | "project_summary" | "get_project"
+                "session_state" | "project_summary" | "get_project" | "inspect_context" | "jam_status"
             );
             let resolved = tokio::task::spawn_blocking(move || automatic.tools(inspect))
                 .await
@@ -1104,14 +2438,12 @@ impl ServerHandler for DawServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
             .with_instructions(
-                "daw-ai project server. Start with project_summary; in live mode also inspect session_state. \
-                 Read track comments as musical context for the requested work. Comments can be scoped to the whole track or to a specific bar. \
-                 Follow the Two-Stave Melody Gate before orchestrating: write a lead melody + chord reduction first with rests, varied durations, motif development, and expressive CC/legato (set_pattern_cc, set_legato), then verify it with analyze_melody and listen. \
-                 Keep one foreground protagonist clear per section using set_volume_automation, set_clip_gain, and analyze_mix(lead_track_id=...) rather than static track volumes alone. \
-                 Use set_notes for detailed performances, set_sampler_pad to build sampler kits (gate=true for sounds that should follow note length), set_sampler_variants for velocity-layered or alternate takes, and set_modulators for filter/volume/pan movement. \
-                 Use check_tracks to find quiet bars, level transitions and render errors per track, then listen_track for an isolated stereo excerpt. Use composition_guide for the composition loop. Write the motif and its answer first, then render comparable revisions with start_listen. Use audition_excerpt for actual audio if the client supports it, and prepare_audition to ask the musician one focused question with loudness-matched A/B clips. Treat numeric diagnostics as technical measurements and record only real listener feedback. \
-                 Live mode shares revision-checked edits and undo with the musician; inspect engine application status. Offline mode edits files only. \
-                 Designing sounds from words (Surge XT): find_patches → load_patch → describe_sound → shape_sound → audition_sound, then let the musician steer; the musician judges by ear."
+                "daw-ai project server. Read the current song, comments and revision (`inspect_context` or `project_summary`; in live mode `inspect_context` or `session_state`). \
+                 Preserve what the musician asked to keep. For administrative edits (tempo, rename, mute, clip trim), edit directly without composition exercises. \
+                 Prefer `compose` for related musical parts. For Studio Room use `claim_cue` with compact:true and `return_cue_draft` with part. Wait for the musician to Keep. Write native edits directly, avoid intermediate composition scripts. For creative work, choose one musical question and read a focused section of `composition_guide` (`melody`, `groove`, `texture`, `sound_design`, `mix_repair`, `listening`). \
+                 Use `edit_batch` (a checked batch) for related live edits; reinspect a conflict. Check engine status (`applied_revision`) before claiming playback. \
+                 Use scheduled notes for timing, rendered stereo for sound, `listen` for technical measurements, and listener feedback for preference. \
+                 If audio did not reach you, say what the measurements show and offer the clip. Record only the listener's actual response."
                     .to_string(),
             )
     }

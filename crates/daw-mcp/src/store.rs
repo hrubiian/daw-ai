@@ -5,27 +5,116 @@
 use daw_core::project::{format, Project};
 use std::path::PathBuf;
 
+/// Result of one committed project mutation (offline or live), carrying
+/// the authoritative post-commit state so callers never need a second read.
+#[derive(Debug, Clone)]
+pub struct CommitResult<T = String> {
+    pub value: T,
+    pub project: Project,
+    pub revision: Option<u64>,
+    pub project_hash: String,
+    pub engine_status: Option<String>,
+}
+
 pub struct ProjectStore {
     pub path: PathBuf,
     pub live_socket: Option<PathBuf>,
     revision: std::sync::Mutex<Option<format::Revision>>,
+    /// Bound document generation from the last explicit inspection or connection.
+    bound_document_generation: std::sync::Mutex<Option<u64>>,
+    /// Single-request discovery inspection from `AutomaticSession`; consumed at most once.
+    request_inspect: std::sync::Mutex<Option<daw_core::session::Response>>,
 }
+
+const DOCUMENT_CHANGED_MSG: &str = "The live DAW session changed (open document changed). Call session_state or project_summary to check the open song before editing.";
 
 impl ProjectStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, live_socket: None, revision: std::sync::Mutex::new(None) }
+        Self {
+            path,
+            live_socket: None,
+            revision: std::sync::Mutex::new(None),
+            bound_document_generation: std::sync::Mutex::new(None),
+            request_inspect: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn inspect_socket(socket: &std::path::Path) -> Result<daw_core::session::Response, String> {
+        let req = daw_core::session::Request {
+            version: daw_core::session::PROTOCOL_VERSION,
+            operation_id: daw_io::session::operation_id(),
+            expected_revision: None,
+            expected_document_generation: None,
+            command: daw_core::session::Command::Inspect,
+        };
+        daw_io::session::call(socket, &req)
+            .map_err(|e| format!("live session unavailable (no file fallback): {e}"))
+    }
+
+    pub fn from_live_inspect(
+        socket: PathBuf,
+        state: daw_core::session::Response,
+        cache_for_request: bool,
+    ) -> Result<Self, String> {
+        let path = match &state.project_directory {
+            Some(base) => base.join("live.daw.json"),
+            None => std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join("live.daw.json"),
+        };
+        let mut store = Self::new(path);
+        store.live_socket = Some(socket);
+        *store.bound_document_generation.lock().map_err(|e| e.to_string())? = state.document_generation;
+        if cache_for_request {
+            *store.request_inspect.lock().map_err(|e| e.to_string())? = Some(state);
+        }
+        Ok(store)
     }
 
     pub fn live(socket: PathBuf) -> Result<Self, String> {
-        let mut store = Self::new(std::env::current_dir().map_err(|e| e.to_string())?.join("live.daw.json"));
-        store.live_socket = Some(socket);
-        let state = store.inspect_live()?;
-        if let Some(base) = state.project_directory { store.path = base.join("live.daw.json"); }
-        Ok(store)
+        let state = Self::inspect_socket(&socket)?;
+        Self::from_live_inspect(socket, state, false)
     }
+
+    pub fn bound_document_generation(&self) -> Option<u64> {
+        self.bound_document_generation.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn bind_document_generation(&self, generation: Option<u64>) {
+        if let Ok(mut guard) = self.bound_document_generation.lock() {
+            *guard = generation;
+        }
+    }
+
     pub fn inspect_live(&self) -> Result<daw_core::session::Response, String> {
-        self.live_request(daw_core::session::Request { version: 1, operation_id: daw_io::session::operation_id(), expected_revision: None, command: daw_core::session::Command::Inspect })
+        if let Some(cached) = self.request_inspect.lock().map_err(|e| e.to_string())?.take() {
+            return Ok(cached);
+        }
+        let socket = self.live_socket.as_ref().ok_or("not connected to a live session")?;
+        Self::inspect_socket(socket)
     }
+
+    /// Explicit inspection (e.g. `session_state`, `project_summary`, `get_project`):
+    /// refreshes the bound document generation to the observed open document.
+    pub fn inspect_live_and_bind(&self) -> Result<daw_core::session::Response, String> {
+        let state = self.inspect_live()?;
+        self.bind_document_generation(state.document_generation);
+        Ok(state)
+    }
+
+    /// Inspection immediately before a write: rejects an uninspected document switch
+    /// without overwriting the bound generation.
+    pub(crate) fn inspect_live_for_write(&self) -> Result<daw_core::session::Response, String> {
+        let bound = self.bound_document_generation();
+        let state = self.inspect_live()?;
+        if let (Some(expected), Some(actual)) = (bound, state.document_generation) {
+            if expected != actual {
+                return Err(DOCUMENT_CHANGED_MSG.into());
+            }
+        }
+        Ok(state)
+    }
+
     pub fn live_request(&self, request: daw_core::session::Request) -> Result<daw_core::session::Response, String> {
         let socket = self.live_socket.as_ref().ok_or("not connected to a live session")?;
         daw_io::session::call(socket, &request).map_err(|e| format!("live session unavailable (no file fallback): {e}"))
@@ -47,29 +136,111 @@ impl ProjectStore {
         Ok(())
     }
 
+    /// Load → apply `op` → commit, returning the operation value together with
+    /// the committed project, revision/hash, and engine status without re-reading.
+    pub fn commit_with_label<T>(
+        &self,
+        op: impl FnOnce(&mut Project) -> Result<(T, String), String>,
+    ) -> Result<CommitResult<T>, String> {
+        if self.live_socket.is_some() {
+            let snapshot = self.inspect_live_for_write()?;
+            let mut p = snapshot.project;
+            let (value, label) = op(&mut p)?;
+            let action: String = label.lines().next().unwrap_or("edit").chars().take(100).collect();
+            let response = self.live_request(daw_core::session::Request {
+                version: daw_core::session::PROTOCOL_VERSION,
+                operation_id: daw_io::session::operation_id(),
+                expected_revision: Some(snapshot.revision),
+                expected_document_generation: snapshot.document_generation,
+                command: daw_core::session::Command::Batch {
+                    label: format!("Agent: {action}"),
+                    edits: vec![daw_core::session::Edit::Replace { project: p }],
+                },
+            })?;
+            if let Some(e) = response.error {
+                return Err(format!("{}: {}", e.code, e.message));
+            }
+            return Ok(CommitResult {
+                value,
+                project: response.project,
+                revision: Some(response.revision),
+                project_hash: response.project_hash,
+                engine_status: Some(response.engine_status),
+            });
+        }
+        let (mut p, expected) = if self.path.exists() {
+            let (p, r) = format::load_versioned(&self.path).map_err(|e| e.to_string())?;
+            (p, Some(r))
+        } else {
+            (Project::default_project(), None)
+        };
+        let (value, _label) = op(&mut p)?;
+        let next = format::save_if_unchanged(&p, &self.path, expected.as_deref())
+            .map_err(|e| e.to_string())?;
+        *self.revision.lock().map_err(|e| e.to_string())? = Some(next.clone());
+        Ok(CommitResult {
+            value,
+            project: p,
+            revision: None,
+            project_hash: next,
+            engine_status: None,
+        })
+    }
+
+    pub fn commit<T>(
+        &self,
+        label: impl Into<String>,
+        op: impl FnOnce(&mut Project) -> Result<T, String>,
+    ) -> Result<CommitResult<T>, String> {
+        let label = label.into();
+        self.commit_with_label(|p| Ok((op(p)?, label)))
+    }
+
+    /// Send typed `Edit`s to a live session in one revision- and document-checked
+    /// `Command::Batch` without constructing or sending `Edit::Replace`.
+    pub fn commit_live_edits<T>(
+        &self,
+        label: impl Into<String>,
+        edits: Vec<daw_core::session::Edit>,
+        extract: impl FnOnce(&Project) -> T,
+    ) -> Result<CommitResult<T>, String> {
+        let snapshot = self.inspect_live_for_write()?;
+        let label = label.into();
+        let action: String = label.lines().next().unwrap_or("edit").chars().take(100).collect();
+        let response = self.live_request(daw_core::session::Request {
+            version: daw_core::session::PROTOCOL_VERSION,
+            operation_id: daw_io::session::operation_id(),
+            expected_revision: Some(snapshot.revision),
+            expected_document_generation: snapshot.document_generation,
+            command: daw_core::session::Command::Batch {
+                label: format!("Agent: {action}"),
+                edits,
+            },
+        })?;
+        if let Some(e) = response.error {
+            return Err(format!("{}: {}", e.code, e.message));
+        }
+        let value = extract(&response.project);
+        Ok(CommitResult {
+            value,
+            project: response.project,
+            revision: Some(response.revision),
+            project_hash: response.project_hash,
+            engine_status: Some(response.engine_status),
+        })
+    }
+
     /// Load → apply `op` → save. The op's Ok(String) is the tool reply body;
     /// on Err nothing reaches disk.
     pub fn mutate(
         &self,
         op: impl FnOnce(&mut Project) -> Result<String, String>,
     ) -> Result<String, String> {
-        if self.live_socket.is_some() {
-            let snapshot = self.inspect_live()?;
-            let mut p = snapshot.project;
-            let msg = op(&mut p)?;
-            let action: String = msg.lines().next().unwrap_or("edit").chars().take(100).collect();
-            let response = self.live_request(daw_core::session::Request { version: 1, operation_id: daw_io::session::operation_id(), expected_revision: Some(snapshot.revision), command: daw_core::session::Command::Batch { label: format!("Agent: {action}"), edits: vec![daw_core::session::Edit::Replace { project: p }] } })?;
-            if let Some(e) = response.error { return Err(format!("{}: {}", e.code, e.message)); }
-            return Ok(format!("{msg} · revision {} · engine {}", response.revision, response.engine_status));
-        }
-        let (mut p, expected) = if self.path.exists() {
-            let (p, r) = format::load_versioned(&self.path).map_err(|e| e.to_string())?;
-            (p, Some(r))
-        } else { (Project::default_project(), None) };
-        let msg = op(&mut p)?;
-        let next = format::save_if_unchanged(&p, &self.path, expected.as_deref()).map_err(|e| e.to_string())?;
-        *self.revision.lock().map_err(|e| e.to_string())? = Some(next);
-        Ok(msg)
+        let committed = self.commit_with_label(|p| {
+            let msg = op(p)?;
+            Ok((msg.clone(), msg))
+        })?;
+        Ok(committed.value)
     }
 }
 

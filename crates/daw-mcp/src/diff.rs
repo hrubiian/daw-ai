@@ -82,6 +82,21 @@ fn diff_track_fields(o: &Track, n: &Track, out: &mut Vec<String>) {
             o.volume_automation.len(),
             n.volume_automation.len()
         ));
+        for p in &o.volume_automation {
+            match n.volume_automation.iter().find(|q| q.tick == p.tick) {
+                None => out.push(format!("{who}: automation @tick {} removed (was {:.2})", p.tick, p.gain)),
+                Some(q) if changed(p.gain, q.gain) => out.push(format!(
+                    "{who}: automation @tick {} {:.2} -> {:.2}",
+                    p.tick, p.gain, q.gain
+                )),
+                _ => {}
+            }
+        }
+        for q in &n.volume_automation {
+            if !o.volume_automation.iter().any(|p| p.tick == q.tick) {
+                out.push(format!("{who}: automation @tick {} added ({:.2})", q.tick, q.gain));
+            }
+        }
     }
     for (name, a, b) in [
         ("reverb", o.effects.reverb, n.effects.reverb),
@@ -118,6 +133,143 @@ fn active_steps(p: &Pattern) -> usize {
     }
 }
 
+fn fmt_bar_tick(tick: u32, tpb: u32) -> String {
+    let tpb = tpb.max(1);
+    format!("bar {}+{}t", tick / tpb + 1, tick % tpb)
+}
+
+fn diff_piano_roll_contents(
+    name: &str,
+    a: &daw_core::project::PianoRollPattern,
+    b: &daw_core::project::PianoRollPattern,
+    out: &mut Vec<String>,
+) {
+    let tpb = b.ticks_per_bar.max(1);
+    if a.notes.len() != b.notes.len() {
+        out.push(format!(
+            "pattern \"{name}\": {} -> {} notes",
+            a.notes.len(),
+            b.notes.len()
+        ));
+    }
+    // Position-aware note diff (catches equal note counts with different pitches/vel/dur!).
+    let mut a_sorted = a.notes.clone();
+    let mut b_sorted = b.notes.clone();
+    a_sorted.sort_by_key(|n| (n.tick, n.pitch, n.duration, n.vel));
+    b_sorted.sort_by_key(|n| (n.tick, n.pitch, n.duration, n.vel));
+    if a_sorted != b_sorted {
+        if a_sorted.len() == b_sorted.len() {
+            for (na, nb) in a_sorted.iter().zip(&b_sorted) {
+                if na != nb {
+                    out.push(format!(
+                        "pattern \"{name}\": note @{} pitch {} -> {}, vel {} -> {}, dur {} -> {}",
+                        fmt_bar_tick(nb.tick, tpb),
+                        na.pitch,
+                        nb.pitch,
+                        na.vel,
+                        nb.vel,
+                        na.duration,
+                        nb.duration
+                    ));
+                }
+            }
+        } else {
+            for na in &a_sorted {
+                if !b_sorted.contains(na) {
+                    out.push(format!(
+                        "pattern \"{name}\": removed note @{} pitch {} vel {} dur {}",
+                        fmt_bar_tick(na.tick, tpb),
+                        na.pitch,
+                        na.vel,
+                        na.duration
+                    ));
+                }
+            }
+            for nb in &b_sorted {
+                if !a_sorted.contains(nb) {
+                    out.push(format!(
+                        "pattern \"{name}\": added note @{} pitch {} vel {} dur {}",
+                        fmt_bar_tick(nb.tick, tpb),
+                        nb.pitch,
+                        nb.vel,
+                        nb.duration
+                    ));
+                }
+            }
+        }
+    }
+    if a.legato != b.legato {
+        out.push(format!(
+            "pattern \"{name}\": legato {}",
+            if b.legato { "on" } else { "off" }
+        ));
+    }
+    if a.cc_events != b.cc_events {
+        if a.cc_events.len() != b.cc_events.len() {
+            out.push(format!(
+                "pattern \"{name}\": {} -> {} CC events",
+                a.cc_events.len(),
+                b.cc_events.len()
+            ));
+        }
+        for ca in &a.cc_events {
+            match b.cc_events.iter().find(|cb| cb.tick == ca.tick && cb.cc == ca.cc) {
+                None => out.push(format!(
+                    "pattern \"{name}\": removed CC{} @{} (was {})",
+                    ca.cc,
+                    fmt_bar_tick(ca.tick, tpb),
+                    ca.value
+                )),
+                Some(cb) if cb.value != ca.value => out.push(format!(
+                    "pattern \"{name}\": CC{} @{} {} -> {}",
+                    ca.cc,
+                    fmt_bar_tick(ca.tick, tpb),
+                    ca.value,
+                    cb.value
+                )),
+                _ => {}
+            }
+        }
+        for cb in &b.cc_events {
+            if !a.cc_events.iter().any(|ca| ca.tick == cb.tick && ca.cc == cb.cc) {
+                out.push(format!(
+                    "pattern \"{name}\": added CC{} @{} = {}",
+                    cb.cc,
+                    fmt_bar_tick(cb.tick, tpb),
+                    cb.value
+                ));
+            }
+        }
+    }
+    if a.pitch_bends != b.pitch_bends {
+        for pa in &a.pitch_bends {
+            match b.pitch_bends.iter().find(|pb| pb.tick == pa.tick) {
+                None => out.push(format!(
+                    "pattern \"{name}\": removed pitch_bend @{} (was {:+.0}c)",
+                    fmt_bar_tick(pa.tick, tpb),
+                    pa.cents
+                )),
+                Some(pb) if changed(pa.cents, pb.cents) => out.push(format!(
+                    "pattern \"{name}\": pitch_bend @{} {:+.0}c -> {:+.0}c",
+                    fmt_bar_tick(pa.tick, tpb),
+                    pa.cents,
+                    pb.cents
+                )),
+                _ => {}
+            }
+        }
+        for pb in &b.pitch_bends {
+            if !a.pitch_bends.iter().any(|pa| pa.tick == pb.tick) {
+                out.push(format!(
+                    "pattern \"{name}\": added pitch_bend @{} {:+.0}c",
+                    fmt_bar_tick(pb.tick, tpb),
+                    pb.cents
+                ));
+            }
+        }
+    }
+}
+
 fn diff_patterns(old: &Project, new: &Project, out: &mut Vec<String>) {
     for n in &new.patterns {
         if !old.patterns.iter().any(|o| o.id() == n.id()) {
@@ -131,25 +283,7 @@ fn diff_patterns(old: &Project, new: &Project, out: &mut Vec<String>) {
         };
         match (o, n) {
             (Pattern::PianoRoll(a), Pattern::PianoRoll(b)) => {
-                if a.notes.len() != b.notes.len() {
-                    out.push(format!(
-                        "pattern \"{}\": {} -> {} notes",
-                        n.name(),
-                        a.notes.len(),
-                        b.notes.len()
-                    ));
-                }
-                if a.legato != b.legato {
-                    out.push(format!("pattern \"{}\": legato {}", n.name(), if b.legato { "on" } else { "off" }));
-                }
-                if a.cc_events.len() != b.cc_events.len() {
-                    out.push(format!(
-                        "pattern \"{}\": {} -> {} CC events",
-                        n.name(),
-                        a.cc_events.len(),
-                        b.cc_events.len()
-                    ));
-                }
+                diff_piano_roll_contents(n.name(), a, b, out);
             }
             (Pattern::Step(_), Pattern::Step(_)) => {
                 let (a, b) = (active_steps(o), active_steps(n));
@@ -199,6 +333,28 @@ pub fn diff_projects(old: &Project, new: &Project) -> Vec<String> {
         out.push("no musical changes".into());
     }
     out
+}
+
+/// Structured diff report supporting blind-voting redaction (H4). When
+/// `blind` is true, identifying differences (pattern names, pitch directions,
+/// labels, before/after values) are withheld until a listener choice is recorded.
+pub fn diff_projects_structured(old: &Project, new: &Project, blind: bool) -> serde_json::Value {
+    if blind {
+        return serde_json::json!({
+            "blind": true,
+            "differences_hidden": true,
+            "changes": [],
+            "message": "Identifying musical differences are hidden during blind voting; record the listener's choice before revealing details.",
+        });
+    }
+    let changes = diff_projects(old, new);
+    let identical = changes.len() == 1 && changes[0] == "no musical changes";
+    serde_json::json!({
+        "blind": false,
+        "differences_hidden": false,
+        "identical": identical,
+        "changes": changes,
+    })
 }
 
 #[cfg(test)]
@@ -257,5 +413,39 @@ mod tests {
             }
         }
         assert!(contains(&diff_projects(&old, &new), "notes"), "{:?}", diff_projects(&old, &new));
+    }
+
+    #[test]
+    fn equal_note_count_pitch_change_cc_bend_automation_and_blind_redaction() {
+        use daw_core::project::{CcPoint, PitchBendPoint, VolumePoint};
+        let mut old = base();
+        if let Pattern::PianoRoll(pr) = &mut old.patterns[1] {
+            pr.cc_events.push(CcPoint { tick: 0, cc: 64, value: 0 });
+            pr.pitch_bends.push(PitchBendPoint { tick: 120, cents: 0.0 });
+        }
+        old.tracks[1].volume_automation.push(VolumePoint { tick: 0, gain: 0.8 });
+
+        let mut new = old.clone();
+        // Keep exact same note count, CC count, bend count, and automation count — change values!
+        if let Pattern::PianoRoll(pr) = &mut new.patterns[1] {
+            pr.notes[0].pitch += 5;
+            pr.cc_events[0].value = 127;
+            pr.pitch_bends[0].cents = 150.0;
+        }
+        new.tracks[1].volume_automation[0].gain = 1.1;
+
+        let d = diff_projects(&old, &new);
+        assert!(contains(&d, "pitch "), "must detect equal-count pitch change: {d:?}");
+        assert!(contains(&d, "CC64") && contains(&d, "0 -> 127"), "must detect CC value change: {d:?}");
+        assert!(contains(&d, "pitch_bend") && contains(&d, "+150c"), "must detect bend change: {d:?}");
+        assert!(contains(&d, "automation @tick 0 0.80 -> 1.10"), "must detect automation value change: {d:?}");
+
+        // Blind mode hides all identifying differences.
+        let blind = diff_projects_structured(&old, &new, true);
+        assert_eq!(blind["blind"], true);
+        assert_eq!(blind["differences_hidden"], true);
+        assert!(blind["changes"].as_array().unwrap().is_empty());
+        let blind_str = serde_json::to_string(&blind).unwrap();
+        assert!(!blind_str.contains("CC64") && !blind_str.contains("+150c"));
     }
 }

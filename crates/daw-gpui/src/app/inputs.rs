@@ -29,16 +29,14 @@ impl DawView {
     }
 
     pub(super) fn recording_route_locked(&self) -> bool {
-        self.audio_take_active
-            || self.audio_take_finishing
-            || matches!(
-                self.audio_rec.phase,
-                RecordPhase::AwaitingRoll | RecordPhase::Recording
-            )
+        let rec = self.host.recording.status();
+        rec.take_active
+            || rec.take_finishing
+            || matches!(rec.phase, RecordPhase::AwaitingRoll | RecordPhase::Recording)
     }
 
     pub(super) fn refresh_auto_capture(&mut self) {
-        if !self.recording_route_locked() && self.host.capture.is_some() {
+        if !self.recording_route_locked() && self.host.recording.is_armed() {
             if let Some(input) = self
                 .armed_track
                 .as_deref()
@@ -57,15 +55,13 @@ impl DawView {
     /// stream's native rate. Existing takes already contain their printed tone.
     pub(super) fn sync_capture_tone(&mut self) -> anyhow::Result<()> {
         if self.capture_guitar && self.config.guitar.ampforge_enabled {
-            if self.audio_take_active || self.audio_take_finishing { return Ok(()); }
+            let rec = self.host.recording.status();
+            if rec.take_active || rec.take_finishing { return Ok(()); }
             self.save_ampforge_state()?;
         }
         let bpm = self.st.bpm();
-        if let Some(capture) = &mut self.host.capture {
-            let guitar = self.capture_guitar.then_some(&self.config.guitar);
-            daw_io::host::set_capture_rig(capture, guitar)?;
-            capture.pump_plugin(bpm);
-        }
+        let guitar = self.capture_guitar.then_some(&self.config.guitar);
+        self.host.sync_capture_rig(guitar, bpm)?;
         Ok(())
     }
 
@@ -120,8 +116,7 @@ impl DawView {
     }
 
     pub(super) fn track_monitoring(&self, track_id: &str) -> bool {
-        self.armed_track.as_deref() == Some(track_id)
-            && self.host.capture.as_ref().is_some_and(|capture| capture.is_monitoring())
+        self.armed_track.as_deref() == Some(track_id) && self.host.recording.is_monitoring()
     }
 
     pub(super) fn validate_track_monitor(&self) {
@@ -154,19 +149,18 @@ impl DawView {
         }
         let use_armed_input = self.armed_track.as_deref() == Some(track_id)
             && self.armed_input == self.effective_track_input(track_id)
-            && self.host.capture.is_some();
+            && self.host.recording.is_armed();
         if !use_armed_input {
             if self.recording_route_locked() {
                 self.st.set_status("Finish the current take before monitoring another input");
                 return;
             }
             self.host.disarm_input();
-            self.audio_rec.disarm();
             self.armed_track = None;
             self.armed_input = None;
             self.arm_audio_track(track_id);
         }
-        if self.host.capture.is_some() {
+        if self.host.recording.is_armed() {
             self.st.select_track(track_id);
             self.sync_midi_strip();
             self.enable_track_monitor(track_id);
@@ -485,7 +479,7 @@ mod tests {
                 v.st.selected_track, selected,
                 "input picker must not trigger track selection beneath it"
             );
-            assert!(v.host.capture.is_none());
+            assert!(!v.host.recording.is_armed());
         });
         for button in [
             "track-input-device-1",
@@ -510,21 +504,22 @@ mod tests {
             let loaded: Project = serde_json::from_value(json).unwrap();
             assert_eq!(loaded.tracks[1].input, Some(route.clone()));
             assert!(loaded.tracks[0].input.is_none());
-            v.audio_take_active = true;
-            v.audio_rec.phase = RecordPhase::Armed; // A completed loop pass can leave this phase armed.
+            v.host.recording.set_take_active_for_test(true);
+            v.host.recording.set_phase_for_test(RecordPhase::Armed); // A completed loop pass can leave this phase armed.
             v.set_track_input("t2", None);
             assert_eq!(v.st.project.tracks[1].input, Some(route));
-            v.audio_take_active = false;
-            v.audio_take_finishing = true;
+            v.host.recording.set_take_active_for_test(false);
+            v.host.recording.set_take_finishing_for_test(true);
             v.set_track_input("t2", None);
             assert!(
                 v.st.project.tracks[1].input.is_some(),
                 "pending WAVs must be collected before rearming"
             );
-            v.audio_rec.phase = RecordPhase::AwaitingRoll;
+            v.host.recording.set_phase_for_test(RecordPhase::AwaitingRoll);
             v.poll_recording(); // Canceled count-in: no capture and no TakeResult.
-            assert!(!v.audio_take_finishing);
-            assert_eq!(v.audio_rec.phase, RecordPhase::Armed);
+            let rec = v.host.recording.status();
+            assert!(!rec.take_finishing);
+            assert_eq!(rec.phase, RecordPhase::Armed);
         });
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |v, _| assert!(v.input_track.is_none()));

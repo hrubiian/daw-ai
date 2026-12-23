@@ -15,9 +15,7 @@ impl DawView {
 
     pub(in crate::app) fn pump_ampforge(&mut self) -> bool {
         let bpm = self.st.bpm();
-        if let Some(capture) = &mut self.host.capture {
-            capture.pump_plugin(bpm);
-        }
+        self.host.pump_capture_plugin(bpm);
         let active =
             if let Some(plugin) = self.host.monitor.as_mut().and_then(|m| m.plugin.as_mut()) {
                 plugin.set_tempo(bpm);
@@ -284,13 +282,13 @@ mod tests {
                 v.host.monitor.is_none(),
                 "choosing a backend must not open an input"
             );
-            v.audio_take_active = true;
+            v.host.recording.set_take_active_for_test(true);
             v.select_guitar_backend(false);
             assert!(
                 v.config.guitar.ampforge_enabled,
                 "active take keeps its backend"
             );
-            v.audio_take_active = false;
+            v.host.recording.set_take_active_for_test(false);
             v.select_guitar_backend(false);
             assert!(!v.config.guitar.ampforge_enabled);
             assert!(v.config.guitar.ampforge.is_some());

@@ -30,6 +30,18 @@ On GNOME/Wayland a native `--gui` window is borderless and non-resizable (gpui 0
 server-decoration limitation); `./run-gui.sh` runs it under XWayland for a normal
 resizable window. It passes args through (`./run-gui.sh my-song.daw.json`).
 
+### Composing music
+
+Read the current project and use native MCP edits by default. Prefer one
+`compose` call for related drum, bass, chord and melody parts. It takes
+one-based inclusive display bars, unlike the zero-based clip tools. Supply
+guide tracks first. Use `replace: true` only where the musician intends to
+replace material. In live mode use the observed revision and a unique operation
+ID. For precise changes use the granular tools or `edit_batch`. Keep the
+`.daw.json` project directly editable. Avoid intermediate generator scripts
+such as `compose.py` unless requested or needed for work the tools cannot
+express. See [the composition API](docs/compose.md).
+
 ### MCP server
 
 `cargo run -p daw-mcp -- my-song.daw.json` starts a stdio MCP server over one
@@ -53,6 +65,10 @@ session with `--session <socket>`. Read the current revision before edits;
 validated batches are one shared undo step. A failed live connection must not
 silently fall back to file editing. File-based MCP remains available offline.
 See [Live collaboration](docs/live-collaboration.md) for the protocol and limits.
+For Live MCP jamming (Antigravity / Claude / ChatGPT talking directly to your
+open `daw-ai` window via `daw-mcp --live`, in-process guitar clock lock,
+bar-boundary `jam_horizon_edit`, and the passive GPUI Live Log bar), see
+[Live MCP jamming](docs/near-live-jam.md).
 
 Set `DAW_REQUIRE_TEST_ASSETS=1` for soundfont-required checks. FFmpeg with
 libmp3lame is required for MP3 tests/export. Diagnostics do not establish musical

@@ -1,14 +1,15 @@
 use crate::config::UserConfig;
 use crate::midi::{connect_keylab_daw, connect_midi, connect_midi_port, MidiEvent, MidiHandle};
 use crate::midi_map::MidiMap;
+use crate::recording::{CaptureSlot, RecordingController};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use daw_core::audio::input::{CaptureStream, InputChannels};
+use daw_core::audio::input::InputChannels;
 use daw_core::audio::{AudioEvent, StripMeter};
 use daw_core::project::{Project, RecordingSource};
 use daw_core::sequencer::{Sequencer, SequencerCommand};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicU32, AtomicU8, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -41,14 +42,16 @@ pub struct Host {
     keylab_daw: Option<MidiHandle>,
     /// Output sample rate populated by the audio relay thread after engine init.
     pub sample_rate: Arc<AtomicU32>,
-    audio_buffer_frames: Option<u32>,
+    /// Output audio clock shared by the output callback, sequencer, and live session.
+    pub audio_clock: Arc<daw_core::audio::scheduling::AudioClock>,
     /// Sequencer transport state (Stopped / CountIn / Rolling).
     pub transport_state: Arc<AtomicU8>,
     /// Playhead tick at the moment the transport last started rolling.
     pub roll_start_tick: Arc<AtomicU32>,
-    /// Open input capture stream while an audio track is armed.
-    pub capture: Option<CaptureStream>,
-    capture_input: Option<AudioInputRoute>,
+    /// Shared recording owner (session state, remote capture, collector, analysis tap).
+    pub recording: RecordingController,
+    /// Main-thread owner of the `!Send` capture stream (`cpal::Stream` + `LivePlugin`).
+    capture_slot: CaptureSlot,
     /// Live instrument monitor (guitar amp + cabinet), when switched on.
     pub monitor: Option<daw_core::audio::monitor::MonitorStream>,
     guitar_input: Option<AudioInputRoute>,
@@ -66,30 +69,8 @@ pub struct Host {
     pub take_gate: Arc<AtomicU32>,
 }
 
-/// Prepare and install the selected recording processor at the capture rate.
-pub fn set_capture_rig(capture: &mut CaptureStream, guitar: Option<&crate::config::GuitarConfig>) -> anyhow::Result<()> {
-    let Some(guitar) = guitar else {
-        capture.set_guitar(None, &[]);
-        return Ok(());
-    };
-    if let Some(slot) = guitar.active_ampforge()? {
-        return capture.set_plugin(slot);
-    }
-    let ir = if guitar.amp.cabinet == daw_core::audio::amp::Cabinet::Ir {
-        crate::cabinet::build_ir(guitar, capture.sample_rate)?
-    } else {
-        Vec::new()
-    };
-    if let Some(path) = &guitar.nam_path {
-        let bytes = crate::nam::read_capture(path)?;
-        let model = daw_core::audio::nam::NamModel::load(&bytes, capture.sample_rate)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        capture.set_nam(guitar.amp, &ir, model)?;
-    } else {
-        capture.set_guitar(Some(guitar.amp), &ir);
-    }
-    Ok(())
-}
+/// Re-export recording rig setup so existing callers keep working.
+pub use crate::recording::set_capture_rig;
 
 /// Plugin handles whose processors are on their way back from the audio
 /// thread, queued per uid. A slot rebuilt under the same uid (a loaded
@@ -118,6 +99,188 @@ impl<H> Retiring<H> {
             self.by_uid.remove(uid);
         }
         handle
+    }
+}
+
+/// Identifies one immutable audio-clip preparation request so stale results
+/// from superseded edits or previous documents are rejected before adoption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipPrepKey {
+    generation: u64,
+    document_generation: u64,
+    revision: u64,
+}
+
+struct ClipPrepRequest {
+    key: ClipPrepKey,
+    specs: Vec<(u32, String)>,
+    sample_rate: u32,
+}
+
+type ClipBuffers = Vec<(u32, Arc<Vec<f32>>, Arc<Vec<f32>>)>;
+
+struct PreparedClipSet {
+    key: ClipPrepKey,
+    result: Result<ClipBuffers, String>,
+}
+
+/// Asynchronous worker preparing immutable audio-clip buffers off the audio
+/// relay/musical deadline. Carries `(generation, document_generation, revision)`,
+/// rejects stale completions, swaps only complete all-or-nothing clip sets,
+/// and withholds `AudioEvent::Applied` acknowledgements until adoption succeeds.
+struct AsyncClipCoordinator {
+    latest_gen: Arc<AtomicU64>,
+    req_tx: Sender<ClipPrepRequest>,
+    res_rx: Receiver<PreparedClipSet>,
+    sample_rate: u32,
+    pending_gen: Option<u64>,
+    deferred_ack: Option<(u64, Option<(u64, u64)>, AudioEvent)>,
+}
+
+impl AsyncClipCoordinator {
+    fn spawn(sample_rate: u32) -> Self {
+        Self::spawn_with_hook(sample_rate, None)
+    }
+
+    fn spawn_with_hook(
+        sample_rate: u32,
+        before_decode: Option<Arc<dyn Fn(&ClipPrepKey) + Send + Sync>>,
+    ) -> Self {
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let worker_latest = Arc::clone(&latest_gen);
+        let (req_tx, req_rx) = unbounded::<ClipPrepRequest>();
+        let (res_tx, res_rx) = unbounded::<PreparedClipSet>();
+        thread::spawn(move || {
+            while let Ok(req) = req_rx.recv() {
+                if worker_latest.load(Ordering::Acquire) != req.key.generation {
+                    continue;
+                }
+                if let Some(ref hook) = before_decode {
+                    hook(&req.key);
+                }
+                if worker_latest.load(Ordering::Acquire) != req.key.generation {
+                    continue;
+                }
+                let mut clip_cache = daw_core::audio::ClipBufferMap::new();
+                let mut loaded = Vec::with_capacity(req.specs.len());
+                let mut error = None;
+                for (id, path) in &req.specs {
+                    if worker_latest.load(Ordering::Acquire) != req.key.generation {
+                        error = Some(String::new());
+                        break;
+                    }
+                    match clip_cache.load(std::path::Path::new(path), req.sample_rate) {
+                        Ok((l, r)) => loaded.push((*id, l, r)),
+                        Err(e) => {
+                            error = Some(format!("audio clip load error {path}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if worker_latest.load(Ordering::Acquire) != req.key.generation {
+                    continue;
+                }
+                let result = match error {
+                    Some(msg) => Err(msg),
+                    None => Ok(loaded),
+                };
+                if res_tx.send(PreparedClipSet { key: req.key, result }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            latest_gen,
+            req_tx,
+            res_rx,
+            sample_rate,
+            pending_gen: None,
+            deferred_ack: None,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_gen.is_some()
+    }
+
+    /// Submit a new clip set for off-deadline preparation. An empty set swaps
+    /// immediately (superseding any slower in-flight load) with zero disk I/O.
+    fn submit(
+        &mut self,
+        document_generation: u64,
+        revision: u64,
+        specs: Vec<(u32, String)>,
+    ) -> Option<AudioEvent> {
+        let gen = self.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // Any ack deferred for an older superseded load is now obsolete.
+        self.deferred_ack = None;
+        if specs.is_empty() {
+            self.pending_gen = None;
+            return Some(AudioEvent::SetAudioClips { clips: Vec::new() });
+        }
+        self.pending_gen = Some(gen);
+        let _ = self.req_tx.send(ClipPrepRequest {
+            key: ClipPrepKey {
+                generation: gen,
+                document_generation,
+                revision,
+            },
+            specs,
+            sample_rate: self.sample_rate,
+        });
+        None
+    }
+
+    /// Hold `AudioEvent::Applied` while an async clip load is pending so the
+    /// engine only acknowledges revisions whose clip resources were adopted.
+    fn defer_or_forward_ack(
+        &mut self,
+        schedule_at: Option<(u64, u64)>,
+        ack_event: AudioEvent,
+    ) -> Option<AudioEvent> {
+        if let Some(gen) = self.pending_gen {
+            self.deferred_ack = Some((gen, schedule_at, ack_event));
+            None
+        } else {
+            Some(ack_event)
+        }
+    }
+
+    /// Drain completed worker results, rejecting stale generations or switched
+    /// documents, swapping only complete sets, and releasing deferred acks only
+    /// on successful adoption.
+    fn drain_ready(
+        &mut self,
+        current_document_generation: u64,
+        mut on_adopt: impl FnMut(Option<(u64, u64)>, AudioEvent),
+        mut on_error: impl FnMut(String),
+    ) {
+        while let Ok(prepared) = self.res_rx.try_recv() {
+            let latest = self.latest_gen.load(Ordering::Acquire);
+            if prepared.key.generation != latest
+                || self.pending_gen != Some(prepared.key.generation)
+                || prepared.key.document_generation != current_document_generation
+            {
+                // Stale result from a superseded edit or previous document: drop cleanly.
+                continue;
+            }
+            self.pending_gen = None;
+            match prepared.result {
+                Ok(clips) => {
+                    on_adopt(None, AudioEvent::SetAudioClips { clips });
+                    if let Some((ack_gen, sched, ack_ev)) = self.deferred_ack.take() {
+                        if ack_gen == prepared.key.generation {
+                            on_adopt(sched, ack_ev);
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Do not swap partial clips and do not acknowledge unadopted revision.
+                    self.deferred_ack = None;
+                    on_error(err);
+                }
+            }
+        }
     }
 }
 
@@ -159,7 +322,7 @@ impl Host {
         // back from the RT thread for main-thread teardown.
         let (clap_meta_tx, clap_meta_rx) = unbounded();
         let (clap_gui_update_tx, clap_gui_update_rx) = unbounded();
-        let (clap_garbage_tx, clap_garbage_rx) = unbounded();
+        let (clap_garbage_tx, clap_garbage_rx) = bounded(64);
 
         if sf2_path.exists() {
             let sf2_clone = sf2_path.clone();
@@ -182,11 +345,16 @@ impl Host {
                         sample_rate_clone.store(out_sr, Ordering::Relaxed);
                         let _ = audio_ready_tx.send(());
                         let mut relay = ClapRelayState::default();
+                        let mut clip_loader = AsyncClipCoordinator::spawn(out_sr);
+                        let mut doc_gen = 1u64;
+                        let mut clip_rev = 0u64;
                         loop {
-                            let first_ev = if relay.handles.is_empty() {
+                            let first_ev = if relay.handles.is_empty() && !clip_loader.has_pending() {
                                 audio_ev_rx.recv().ok()
                             } else {
-                                let wait = if relay.editor_host.has_open_editors() {
+                                let wait = if relay.editor_host.has_open_editors()
+                                    || clip_loader.has_pending()
+                                {
                                     Duration::from_millis(16)
                                 } else {
                                     Duration::from_millis(100)
@@ -197,9 +365,13 @@ impl Host {
                                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                                 }
                             };
-                            if relay.handles.is_empty() && first_ev.is_none() {
+                            if relay.handles.is_empty()
+                                && !clip_loader.has_pending()
+                                && first_ev.is_none()
+                            {
                                 break;
                             }
+                            let _ = engine.recover_if_stalled(Duration::from_millis(750));
                             let mut batch = Vec::new();
                             if let Some(ev) = first_ev {
                                 batch.push(ev);
@@ -215,6 +387,10 @@ impl Host {
                                         h.deactivate(proc_);
                                     }
                                 }
+                                let sched_at = match &ev {
+                                    AudioEvent::Scheduled(event) => Some((event.frame, event.generation)),
+                                    _ => None,
+                                };
                                 let ev = match ev {
                                     AudioEvent::Scheduled(event) => {
                                         engine.schedule_at = Some((event.frame, event.generation));
@@ -225,6 +401,7 @@ impl Host {
                                 match ev {
                                     AudioEvent::LoadStrips { specs } => {
                                         *errors.lock().unwrap() = None;
+                                        doc_gen = doc_gen.wrapping_add(1);
                                         let (strips, meters, failures) = daw_core::audio::mixer::build_strips_report(
                                             &specs, &sf2_clone, out_sr,
                                         );
@@ -232,20 +409,23 @@ impl Host {
                                         if let Ok(mut m) = strip_meters_relay.lock() {
                                             *m = meters;
                                         }
+                                        engine.set_recovery_specs(specs);
                                         engine.send(AudioEvent::SetStrips { strips });
                                     }
                                     AudioEvent::LoadAudioClips { specs } => {
-                                        let mut loaded = Vec::new();
-                                        for (id, path) in specs {
-                                            match daw_core::audio::load_sample_stereo(
-                                                std::path::Path::new(&path),
-                                                out_sr,
-                                            ) {
-                                                Ok((l, r)) => loaded.push((id, Arc::new(l), Arc::new(r))),
-                                                Err(e) => *errors.lock().unwrap() = Some(format!("audio clip load error {path}: {e}")),
-                                            }
+                                        clip_rev = clip_rev.wrapping_add(1);
+                                        if let Some(immediate) = clip_loader.submit(doc_gen, clip_rev, specs) {
+                                            engine.schedule_at = None;
+                                            engine.send(immediate);
                                         }
-                                        engine.send(AudioEvent::SetAudioClips { clips: loaded });
+                                    }
+                                    AudioEvent::Applied { revision, ack } => {
+                                        if let Some(ready_ack) = clip_loader.defer_or_forward_ack(
+                                            sched_at,
+                                            AudioEvent::Applied { revision, ack },
+                                        ) {
+                                            engine.send(ready_ack);
+                                        }
                                     }
                                     AudioEvent::LoadClapInstances { specs } => {
                                         relay.load_instances(
@@ -273,6 +453,16 @@ impl Host {
                                     other => engine.send(other),
                                 }
                             }
+                            clip_loader.drain_ready(
+                                doc_gen,
+                                |sched, ev| {
+                                    engine.schedule_at = sched;
+                                    engine.send(ev);
+                                },
+                                |err| {
+                                    *errors.lock().unwrap() = Some(err);
+                                },
+                            );
                             for (uid, proc_) in clap_garbage_rx.try_iter() {
                                 if let Some(mut h) = relay.retiring.take(&uid) {
                                     h.deactivate(proc_);
@@ -307,7 +497,7 @@ impl Host {
         // Sequencer.
         let (cmd_tx, cmd_rx) = unbounded::<SequencerCommand>();
         let mut seq = Sequencer::new(cmd_rx, audio_ev_tx.clone());
-        seq.audio_clock = Some(audio_clock);
+        seq.audio_clock = Some(Arc::clone(&audio_clock));
         let playback_tick: Arc<AtomicU32> = Arc::clone(&seq.playback_tick);
         let transport_state = Arc::clone(&seq.transport_state);
         let take_gate = Arc::clone(&seq.take_gate);
@@ -328,6 +518,15 @@ impl Host {
         // Wait for audio init (5s safety timeout) so device-probe noise prints first.
         let _ = audio_ready_rx.recv_timeout(Duration::from_secs(5));
 
+        let recording = RecordingController::new(
+            cmd_tx.clone(),
+            Arc::clone(&take_gate),
+            Arc::clone(&roll_start_tick),
+            Arc::clone(&transport_state),
+            Arc::clone(&sample_rate),
+            audio_buffer_frames,
+        );
+
         Host {
             session: None,
             engine_error,
@@ -345,11 +544,11 @@ impl Host {
             _midi_handle: midi_handle,
             keylab_daw: None,
             sample_rate,
-            audio_buffer_frames,
+            audio_clock,
             transport_state,
             roll_start_tick,
-            capture: None,
-            capture_input: None,
+            recording,
+            capture_slot: CaptureSlot::new(),
             monitor: None,
             guitar_input: None,
             strip_meters,
@@ -390,33 +589,32 @@ impl Host {
     }
 
     /// Open the input capture stream per `cfg` (idempotent while armed).
-    pub fn arm_input(&mut self, cfg: &UserConfig, recording_source: RecordingSource) -> anyhow::Result<&CaptureStream> {
-        if self.capture.is_none() {
-            let source = cfg.input_device.as_deref().and_then(alsa_card_id)
-                .and_then(|card| server_nodes_for_card(card).0);
-            let route = AudioInputRoute::resolve(cfg.input_device.as_deref(), source.as_deref(), cfg.input_channels);
-            let mut cs = CaptureStream::open_routed_with_buffer(
-                cfg.input_device.as_deref(),
-                source.as_deref(),
-                route.server_channels(),
-                cfg.input_channels,
-                Arc::clone(&self.take_gate),
-                Arc::clone(&self.roll_start_tick),
-                self.audio_buffer_frames,
-            )?;
-            if recording_source.uses_guitar(self.guitar_input.as_ref() == Some(&route)) {
-                set_capture_rig(&mut cs, Some(&cfg.guitar))?;
-            }
-            // Show the logical interface, even when the sound server owns it.
-            if let Some(name) = &cfg.input_device { cs.device_name = name.clone(); }
-            self.capture = Some(cs);
-            self.capture_input = Some(route);
-        }
-        Ok(self.capture.as_ref().expect("just set"))
+    /// Returns `(device_name, uses_guitar)`.
+    pub fn arm_input(&mut self, cfg: &UserConfig, recording_source: RecordingSource) -> anyhow::Result<(String, bool)> {
+        self.capture_slot
+            .arm_routed(&self.recording, cfg, recording_source, self.guitar_input.as_ref())
+    }
+
+    pub fn sync_capture_rig(
+        &mut self,
+        guitar: Option<&crate::config::GuitarConfig>,
+        bpm: f64,
+    ) -> anyhow::Result<()> {
+        self.capture_slot.sync_rig(guitar, bpm)
+    }
+
+    pub fn pump_capture_plugin(&mut self, bpm: f64) {
+        self.capture_slot.pump_plugin(bpm);
+    }
+
+    /// Attach a synthetic hardware-free `CaptureStream` for frontend tests.
+    pub fn attach_synthetic_capture(&mut self, stream: daw_core::audio::input::CaptureStream) {
+        self.capture_slot.attach_synthetic(&self.recording, stream);
     }
 
     pub fn capture_uses_guitar(&self, source: RecordingSource) -> bool {
-        source.uses_guitar(self.capture_input.is_some() && self.capture_input == self.guitar_input)
+        self.recording
+            .capture_uses_guitar(source, self.guitar_input.as_ref())
     }
 
     /// Start (or restart with new device settings) the low-latency guitar
@@ -430,9 +628,9 @@ impl Host {
         let card = input.device.as_deref().and_then(alsa_card_id);
         let (source, sink) = card.map(server_nodes_for_card).unwrap_or((None, None));
         let route = AudioInputRoute::resolve(input.device.as_deref(), source.as_deref(), InputChannels::Mono(input.channel));
-        if self.capture.as_ref().is_some_and(CaptureStream::is_monitoring) {
+        if self.recording.is_monitoring() {
             anyhow::ensure!(
-                !self.capture_input.as_ref().is_some_and(|active| active.overlaps(&route)),
+                !self.recording.capture_input_overlaps(&route),
                 "this channel is already playing through an audio track's Monitor. Choose a different guitar input or turn that track monitor off"
             );
         }
@@ -473,35 +671,31 @@ impl Host {
 
     /// Close the capture stream (finalizes any open take via Drop).
     pub fn disarm_input(&mut self) {
-        self.capture = None;
-        self.capture_input = None;
+        self.capture_slot.disarm(&self.recording);
     }
 
     /// Send the armed capture to the audio track's mixer path without changing
     /// which frames or effects the recorder writes to disk.
     pub fn enable_track_monitor(&mut self, track_id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.sample_rate.load(Ordering::Acquire) != 0, "audio output is unavailable");
-        if let (Some(capture), Some(guitar)) = (&self.capture_input, &self.guitar_input) {
+        if let Some(guitar) = &self.guitar_input {
             anyhow::ensure!(
-                !capture.overlaps(guitar),
+                !self.recording.capture_input_overlaps(guitar),
                 "this channel is already playing through the guitar amp. Choose a different input on the track or turn guitar monitoring off"
             );
         }
-        let capture = self.capture.as_mut().ok_or_else(|| anyhow::anyhow!("no audio input is open"))?;
-        if let Some(input) = capture.take_monitor_input() {
+        if let Some(input) = self.capture_slot.take_monitor_input()? {
             self.audio_ev_tx.send(AudioEvent::SetTrackMonitor {
                 track_id: track_id.to_owned(),
                 input: Box::new(input),
             }).map_err(|_| anyhow::anyhow!("audio engine is disconnected"))?;
         }
-        capture.set_monitoring(true);
+        self.recording.set_monitoring(true);
         Ok(())
     }
 
     pub fn disable_track_monitor(&self) {
-        if let Some(capture) = &self.capture {
-            capture.set_monitoring(false);
-        }
+        self.recording.set_monitoring(false);
     }
 
     /// Switch the live MIDI input to port `idx`. Returns `false` if it can't connect.
@@ -537,7 +731,7 @@ impl Host {
 
 /// Recognize the physical input shared by ALSA aliases and the sound server.
 #[derive(Debug, PartialEq, Eq)]
-struct AudioInputRoute {
+pub(crate) struct AudioInputRoute {
     device: AudioInputDevice,
     channels: InputChannels,
 }
@@ -549,7 +743,7 @@ enum AudioInputDevice {
 }
 
 impl AudioInputRoute {
-    fn resolve(device: Option<&str>, server_node: Option<&str>, channels: InputChannels) -> Self {
+    pub(crate) fn resolve(device: Option<&str>, server_node: Option<&str>, channels: InputChannels) -> Self {
         let device = if let Some(node) = server_node {
             AudioInputDevice::Server(node.into())
         } else if matches!(device, None | Some("default" | "pipewire" | "pulse")) {
@@ -563,7 +757,7 @@ impl AudioInputRoute {
         Self { device, channels }
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
         fn selected(channels: InputChannels) -> [u16; 2] {
             match channels {
                 InputChannels::Mono(channel) => [channel, channel],
@@ -574,7 +768,7 @@ impl AudioInputRoute {
             && selected(self.channels).into_iter().any(|channel| selected(other.channels).contains(&channel))
     }
 
-    fn server_channels(&self) -> Option<u16> {
+    pub(crate) fn server_channels(&self) -> Option<u16> {
         let AudioInputDevice::Server(source) = &self.device else { return None };
         source_channels(&pactl(&["list", "short", "sources"])?, source)
     }
@@ -1038,22 +1232,35 @@ impl Host {
         let (midi_tx, midi_ev_rx) = unbounded();
         let (_, clap_meta_rx) = unbounded();
         let (_, clap_gui_update_rx) = unbounded();
+        let playback_tick: Arc<AtomicU32> = Default::default();
+        let transport_state: Arc<AtomicU8> = Default::default();
+        let roll_start_tick: Arc<AtomicU32> = Default::default();
+        let take_gate: Arc<AtomicU32> = Default::default();
+        let sample_rate = Arc::new(AtomicU32::new(44100));
+        let recording = RecordingController::new(
+            cmd_tx.clone(),
+            Arc::clone(&take_gate),
+            Arc::clone(&roll_start_tick),
+            Arc::clone(&transport_state),
+            Arc::clone(&sample_rate),
+            None,
+        );
         (Self {
             session: None,
             engine_error: Default::default(),
             cmd_tx, audio_ev_tx,
-            playback_tick: Default::default(),
+            playback_tick,
             vis_buf: Default::default(),
             vis_tap_target: Arc::new(AtomicU8::new(daw_core::audio::mixer::VIS_TAP_NONE)),
             track_vis_buf: Default::default(),
             midi_ev_rx, midi_channel: Default::default(), midi_device: None,
             midi_map: Arc::new(MidiMap::default()), midi_tx, _midi_handle: None, keylab_daw: None,
-            sample_rate: Arc::new(AtomicU32::new(44100)),
-            audio_buffer_frames: None,
-            transport_state: Default::default(), roll_start_tick: Default::default(),
-            capture: None, capture_input: None, monitor: None, guitar_input: None, strip_meters: Default::default(),
+            sample_rate,
+            audio_clock: Default::default(),
+            transport_state, roll_start_tick,
+            recording, capture_slot: CaptureSlot::new(), monitor: None, guitar_input: None, strip_meters: Default::default(),
             master_meter: Default::default(), return_meters: Default::default(),
-            clap_meta_rx, clap_gui_update_rx, take_gate: Default::default(),
+            clap_meta_rx, clap_gui_update_rx, take_gate,
         }, commands, audio)
     }
 }
@@ -1218,5 +1425,158 @@ mod clap_sync_tests {
         tracker.record_dirty(t0 + Duration::from_millis(700));
         assert!(!tracker.should_sync(t0 + Duration::from_millis(1200), true, true, false));
         assert!(tracker.should_sync(t0 + Duration::from_millis(1700), true, true, false));
+    }
+
+    #[test]
+    fn async_clip_coordinator_rejects_stale_and_partial_loads_and_acks_only_adopted_sets() {
+        let dir = std::env::temp_dir().join(format!(
+            "daw_io_async_clips_{}",
+            crate::session::operation_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_wav = |name: &str, amp: f32| {
+            let p = dir.join(name);
+            let mut w = hound::WavWriter::create(
+                &p,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 44_100,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for _ in 0..256 {
+                w.write_sample(amp).unwrap();
+                w.write_sample(amp).unwrap();
+            }
+            w.finalize().unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let wav_a = write_wav("a.wav", 0.25);
+        let wav_b = write_wav("b.wav", 0.50);
+        let missing_path = dir.join("missing.wav").to_string_lossy().into_owned();
+
+        // Hook stalls generation 1 until we release the barrier, simulating a slow load
+        // while the relay stays free to continue servicing the running loop and edits.
+        let gate_entered = Arc::new(std::sync::Barrier::new(2));
+        let gate_release = Arc::new(std::sync::Barrier::new(2));
+        let hook_entered = Arc::clone(&gate_entered);
+        let hook_release = Arc::clone(&gate_release);
+        let mut coord = AsyncClipCoordinator::spawn_with_hook(
+            44_100,
+            Some(Arc::new(move |key: &ClipPrepKey| {
+                if key.generation == 1 {
+                    hook_entered.wait();
+                    hook_release.wait();
+                }
+            })),
+        );
+
+        let ack = Arc::new(AtomicU64::new(0));
+        // 1. Submit slow load #1 (doc 1, rev 1) + defer its Applied ack.
+        assert!(coord.submit(1, 1, vec![(0, wav_a.clone())]).is_none());
+        assert!(coord.has_pending());
+        assert!(
+            coord
+                .defer_or_forward_ack(None, AudioEvent::Applied { revision: 1, ack: Arc::clone(&ack) })
+                .is_none(),
+            "ack must wait until clip set is adopted"
+        );
+        // Wait for worker to start slow load #1.
+        gate_entered.wait();
+
+        // 2. While #1 is stalled, a newer edit (#2, doc 1, rev 2) arrives!
+        assert!(coord.submit(1, 2, vec![(0, wav_b.clone())]).is_none());
+        assert!(coord
+            .defer_or_forward_ack(None, AudioEvent::Applied { revision: 2, ack: Arc::clone(&ack) })
+            .is_none());
+        // Release stalled #1: worker must discard stale #1 and adopt only #2!
+        gate_release.wait();
+
+        let mut adopted_events = Vec::new();
+        let mut errs = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while coord.has_pending() {
+            assert!(std::time::Instant::now() < deadline);
+            coord.drain_ready(
+                1,
+                |_, ev| adopted_events.push(ev),
+                |err| errs.push(err),
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(errs.is_empty(), "{errs:?}");
+        // Only rev 2's clip set (amp 0.50) and rev 2's Applied ack must be adopted.
+        let sets: Vec<_> = adopted_events
+            .iter()
+            .filter_map(|e| match e {
+                AudioEvent::SetAudioClips { clips } => Some(clips),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 1, "stale load #1 must never be adopted");
+        assert!((sets[0][0].1[0] - 0.50).abs() < 1e-6);
+        let acks: Vec<u64> = adopted_events
+            .iter()
+            .filter_map(|e| match e {
+                AudioEvent::Applied { revision, .. } => Some(*revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, vec![2], "only adopted revision 2 may be acknowledged");
+
+        // 3. Missing asset in a 2-clip set fails atomically: NO partial swap, NO ack!
+        adopted_events.clear();
+        errs.clear();
+        assert!(coord
+            .submit(1, 3, vec![(0, wav_a.clone()), (1, missing_path.clone())])
+            .is_none());
+        assert!(coord
+            .defer_or_forward_ack(None, AudioEvent::Applied { revision: 3, ack: Arc::clone(&ack) })
+            .is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while coord.has_pending() {
+            assert!(std::time::Instant::now() < deadline);
+            coord.drain_ready(1, |_, ev| adopted_events.push(ev), |err| errs.push(err));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(errs.len(), 1, "missing asset must report error");
+        assert!(adopted_events.is_empty(), "failed load must neither partially swap nor ack");
+
+        // 4. Retry after creating the missing asset adopts the complete 2-clip set and acks rev 4!
+        let _ = write_wav("missing.wav", 0.75);
+        errs.clear();
+        assert!(coord
+            .submit(1, 4, vec![(0, wav_a.clone()), (1, missing_path)])
+            .is_none());
+        assert!(coord
+            .defer_or_forward_ack(None, AudioEvent::Applied { revision: 4, ack: Arc::clone(&ack) })
+            .is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while coord.has_pending() {
+            assert!(std::time::Instant::now() < deadline);
+            coord.drain_ready(1, |_, ev| adopted_events.push(ev), |err| errs.push(err));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(adopted_events.len(), 2); // SetAudioClips(2 clips) + Applied(4)
+        match &adopted_events[0] {
+            AudioEvent::SetAudioClips { clips } => assert_eq!(clips.len(), 2),
+            other => panic!("expected SetAudioClips, got {other:?}"),
+        }
+        assert!(matches!(adopted_events[1], AudioEvent::Applied { revision: 4, .. }));
+
+        // 5. Document switch (doc 1 -> doc 2) rejects a completed result from doc 1.
+        adopted_events.clear();
+        assert!(coord.submit(1, 5, vec![(0, wav_a)]).is_none());
+        assert!(coord
+            .defer_or_forward_ack(None, AudioEvent::Applied { revision: 5, ack })
+            .is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        coord.drain_ready(2, |_, ev| adopted_events.push(ev), |err| errs.push(err));
+        assert!(adopted_events.is_empty(), "doc 1 result must be rejected after doc switch to 2");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -58,10 +58,12 @@ One session with an AI agent, from an empty idea to an exported file.
    cargo run --release --locked -- --gui examples/quickstart.daw.json
    ```
 
-2. **Connect your agent.** Build the MCP server, then choose
-   **Agent Session → Copy MCP configuration** and add it to your MCP client.
-   In this repository, `.mcp.json` already registers it for Claude Code. See
-   [live collaboration](docs/live-collaboration.md) for details.
+2. **Connect your agent.** Build the MCP server, then open
+   **Settings (`Ctrl+,`) → MCP Configuration → Copy MCP Configuration** and add
+   it to your MCP client (Antigravity, Claude Desktop, Claude Code / Codex, or
+   ChatGPT). In this repository, `.mcp.json` already registers it for Claude
+   Code. See [live collaboration](docs/live-collaboration.md) and
+   [near-live jamming](docs/near-live-jam.md) for details.
 
    ```bash
    cargo build -p daw-mcp
@@ -96,21 +98,34 @@ Without the desktop app, point the server at a file instead
 (`cargo run -p daw-mcp -- my-song.daw.json`); the agent then edits and renders
 that file directly.
 
+For a multi-part loop, the [`compose` MCP tool](docs/compose.md) turns a
+compact rhythm or note sequence into editable piano rolls in one operation.
+It supports both project files and live sessions.
+
 ## Desktop workspace
 
-Click the bar or beat ruler to place the playhead exactly where playback should
-start. Use the **Timeline** controls to scroll to the start or end of the song,
-or move the view four bars at a time. Hold **Ctrl** while scrolling to zoom around
-the pointer.
+The transport bar centers **Play**, **Stop**, **Rec**, and the live **time / bar**
+readout, with click-to-edit **BPM** + **Tap Tempo**, key/scale, and loop/punch
+controls on the left, and **Arrange / Room**, **No FX**, **Live Log**, **Mixer**,
+and **Expand ⛶** on the right.
 
-Open **Mixer** to show channel strips below the arrangement. Edit notes in the
-**Piano Roll** or **Sequencer**, and adjust **Swing**, **Humanize**, and **Timing**
-in **FX**. Drag the panel dividers to resize them, or choose **Arrange ⛶** for more
-timeline space.
+Click the bar or beat ruler to place the playhead. Use the toolbar **Undo / Redo**,
+**Grid Snap** (`Off`, `1/16`, `1/8`, `1/4`, `Bar`; hold **Alt** to bypass), and
+timeline scroll buttons to navigate. Hold **Ctrl** while scrolling to zoom
+horizontally, **Ctrl+Shift+Wheel** (or the track-header **− / +** buttons) to zoom
+track heights, and drag per-track bottom edges or the track-header splitter to
+resize the arrangement freely.
 
-Use the microphone and keyboard icons beside **Amp setup** to configure your
-audio input and MIDI controller. Switch between **Dark** and **White** in
-**Settings → Appearance**.
+Select or double-click an audio clip to edit it directly in the timeline or in the
+**Clip** dock: crop left/right edges, **Reverse**, **Squeeze / Expand** time-stretch
+(toggle between pitch-preserving and tape/varispeed modes), micro-fades, gain,
+split at playhead (**Ctrl+E**), and **Cut / Copy / Paste / Duplicate**
+(**Ctrl+X / C / V / D**).
+
+Open **Mixer** to show channel strips below the arrangement, **Room** for the
+ensemble rehearsal stage view, or **Live Log** to watch live MCP chat commands and
+edits stream in real time. Open **Settings** (**Ctrl+,**) for Appearance, Audio,
+MCP Configuration, MIDI, Plugin folders, and Asset paths.
 
 Hover over **Browse instruments…** or press **Ctrl+K** to search SoundFont and
 CLAP instruments for the selected track.
@@ -151,11 +166,12 @@ Native VST2/VST3 binaries require separate host support.
 
 | Area | Today |
 |---|---|
-| **Sequencing** | Time signatures from 1/2 to 16/16 (3/4, 5/4, 7/4, 6/8 …), stepped or ramped tempo changes, 16th-note step grid with per-step velocity, piano roll with drag-stretch legato, pitch bends and CC curves, per-pattern swing, Strudel-style mini-notation REPL, arrangement timeline with clip previews and per-clip gain, loop region |
+| **Sequencing** | Time signatures from 1/2 to 16/16 (3/4, 5/4, 7/4, 6/8 …), stepped or ramped tempo changes, 16th-note step grid with per-step velocity, piano roll with drag-stretch legato and laptop-key entry, pitch bends and CC curves, per-pattern swing, arrangement timeline with clip previews, grid snap, resizable tracks and per-clip gain, loop region |
+| **Audio Clips** | Crop start/end, reverse, squeeze/expand time-stretch (toggle between pitch-preserving SOLA and tape/varispeed), micro-fades, clip gain, split at playhead (`Ctrl+E`), cut/copy/paste/duplicate, right-click context menu, and dedicated Clip View dock |
 | **Mixing** | Docked mixer with channel strips, EQ/comp/delay/drive/filter, shaped reverb, synced stereo echoes, sends, editable volume-automation lanes, live meters, master limiter and auto-balance |
 | **Recording** | Transport-synced takes with count-in, punch-in/out, loop-cycle takes (one WAV per pass), MIDI recording into patterns, input metering with clip latch |
-| **Plugins** | CLAP hosting: instruments and insert effects, plugin discovery, generic param editing, state saved in the project |
-| **AI** | MCP server (about 75 tools), JSON project format, live shared sessions, JAM hot-reload, listening and analysis tools (mix, melody, groove, arrangement), auditions, auto-balance, track comments the agent can read |
+| **Plugins** | CLAP hosting: instruments and insert effects, custom plugin folder scanning, native/browser plugin editors, generic param editing, Flow Music `.fmx` import, state saved in the project |
+| **AI & Live Jam** | Live MCP server (`daw-mcp --live`) with `compose`, bar-boundary horizon edits (`jam_horizon_edit`), in-process guitar clock lock, passive GPUI Live Log bar, Studio Room rehearsal view, listening & analysis tools (mix, melody, groove, arrangement), auditions, auto-balance, and track comments |
 | **Guitar** | Low-latency live amp rig (gate, boost, amp, modeled cabinets with A/B blend, pedals), custom cabinet IRs, presets, recording dry or through the rig, optional native NAM and AmpForge CLAP backends ([guide](docs/guitar-amp.md)) |
 | **I/O** | GM soundfonts (per-track `.sf2`), SFZ multi-sampled instruments, velocity-layered samplers with alternate takes, audio clips, MIDI input, WAV and MP3 export |
 
@@ -177,7 +193,10 @@ and verified one slice at a time.
 - [Terminal UI guide & keybindings](docs/tui.md)
 - [The `.daw.json` project format](docs/project-format.md)
 - [Desktop UI and Mixing](docs/desktop-ui.md)
+- [Studio Room rehearsal view](docs/studio-room.md)
 - [Live collaboration, safe saves and background rendering](docs/live-collaboration.md)
+- [Live MCP jamming and guitar clock lock](docs/near-live-jam.md)
+- [Structured multi-part `compose` API](docs/compose.md)
 - [Creative effects and CLAP controls](docs/creative-effects.md)
 - [MP3 export](docs/mp3-export.md)
 - [Listening and analysis tools](docs/analysis-and-ci.md)

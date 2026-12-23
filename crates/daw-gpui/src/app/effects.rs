@@ -169,8 +169,25 @@ impl DawView {
         self.st.set_status("Scanning installed plugins…");
         let result = self.clap_scan.clone();
         let scanning = self.clap_scanning.clone();
+        let extra_dirs: Vec<std::path::PathBuf> = self
+            .config
+            .plugin_dirs
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
         std::thread::spawn(move || {
-            let found = daw_core::audio::clap::discover();
+            let mut found = daw_core::audio::clap::discover();
+            if !extra_dirs.is_empty() {
+                for desc in daw_core::audio::clap::discover_in(&extra_dirs) {
+                    if !found
+                        .iter()
+                        .any(|existing| existing.path == desc.path && existing.id == desc.id)
+                    {
+                        found.push(desc);
+                    }
+                }
+                found.sort_by_key(|a| a.name.to_lowercase());
+            }
             if let Ok(mut slot) = result.lock() {
                 *slot = Some(found);
             }

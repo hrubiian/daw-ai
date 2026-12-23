@@ -2,7 +2,26 @@ pub static LATE_AUDIO_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub static CALLBACK_OVERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CALLBACK_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static AUDIO_STREAM_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub static AUDIO_STREAM_STALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AUDIO_STREAM_RECOVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SUPPRESSED_PARTIAL_ACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const RING_CRITICAL_RESERVE: usize = 256;
+
+/// Best-effort one-shot elevation of the RT audio callback thread priority on
+/// Linux (zero allocations, never panics): tries `SCHED_FIFO` priority 20 first,
+/// falling back to `setpriority(PRIO_PROCESS, 0, -10)` when unprivileged.
+fn boost_audio_thread_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let param = libc::sched_param { sched_priority: 20 };
+        let rc = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param);
+        if rc != 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioDiagnostics {
     pub dropped_events: u64,
     #[serde(default)]
@@ -13,19 +32,271 @@ pub struct AudioDiagnostics {
     pub plugin_process_errors: u64,
     #[serde(default)]
     pub sampler_voice_steals: u64,
+    #[serde(default)]
+    pub clip_voice_overloads: u64,
+    #[serde(default)]
+    pub deferred_clap_teardowns: u64,
+    #[serde(default)]
+    pub suppressed_partial_acks: u64,
     pub callback_overruns: u64,
     pub callback_max_ns: u64,
     pub stream_errors: u64,
+    #[serde(default)]
+    pub stream_stalls: u64,
+    #[serde(default)]
+    pub stream_recoveries: u64,
 }
-fn enqueue(producer: &mut ringbuf::HeapProd<AudioEvent>, event: AudioEvent) -> bool {
+
+impl AudioDiagnostics {
+    /// Compute recent per-interval deltas from an earlier snapshot, keeping
+    /// recent activity separate from lifetime totals.
+    pub fn delta_since(&self, previous: &Self) -> Self {
+        Self {
+            dropped_events: self.dropped_events.saturating_sub(previous.dropped_events),
+            late_events: self.late_events.saturating_sub(previous.late_events),
+            dropped_plugin_events: self
+                .dropped_plugin_events
+                .saturating_sub(previous.dropped_plugin_events),
+            plugin_process_errors: self
+                .plugin_process_errors
+                .saturating_sub(previous.plugin_process_errors),
+            sampler_voice_steals: self
+                .sampler_voice_steals
+                .saturating_sub(previous.sampler_voice_steals),
+            clip_voice_overloads: self
+                .clip_voice_overloads
+                .saturating_sub(previous.clip_voice_overloads),
+            deferred_clap_teardowns: self
+                .deferred_clap_teardowns
+                .saturating_sub(previous.deferred_clap_teardowns),
+            suppressed_partial_acks: self
+                .suppressed_partial_acks
+                .saturating_sub(previous.suppressed_partial_acks),
+            callback_overruns: self
+                .callback_overruns
+                .saturating_sub(previous.callback_overruns),
+            callback_max_ns: self.callback_max_ns,
+            stream_errors: self.stream_errors.saturating_sub(previous.stream_errors),
+            stream_stalls: self.stream_stalls.saturating_sub(previous.stream_stalls),
+            stream_recoveries: self
+                .stream_recoveries
+                .saturating_sub(previous.stream_recoveries),
+        }
+    }
+}
+
+/// Lock-free bounded microsecond latency histogram (64 log-linear buckets from
+/// 0 µs up to >65 ms) updated inside the RT audio callback with zero allocations.
+pub const CALLBACK_HIST_BUCKETS: usize = 64;
+
+/// Upper bound in microseconds for histogram bucket `idx` (`0..64`).
+pub fn callback_hist_bucket_upper_us(idx: usize) -> u64 {
+    if idx < 16 {
+        // 0..160 µs in 10 µs steps
+        ((idx + 1) * 10) as u64
+    } else if idx < 32 {
+        // 160..960 µs in 50 µs steps
+        160 + ((idx - 15) * 50) as u64
+    } else if idx < 48 {
+        // 960..4160 µs in 200 µs steps
+        960 + ((idx - 31) * 200) as u64
+    } else {
+        // 4160..68160 µs in 4000 µs steps
+        4160 + ((idx - 47) * 4000) as u64
+    }
+}
+
+fn callback_hist_bucket_index(elapsed_ns: u64) -> usize {
+    let us = elapsed_ns / 1000;
+    if us < 160 {
+        (us / 10) as usize
+    } else if us < 960 {
+        16 + ((us - 160) / 50) as usize
+    } else if us < 4160 {
+        32 + ((us - 960) / 200) as usize
+    } else {
+        (48 + ((us - 4160) / 4000) as usize).min(CALLBACK_HIST_BUCKETS - 1)
+    }
+}
+
+/// Summary of callback execution latency percentiles derived off-thread from the
+/// lock-free histogram.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallbackLatencyReport {
+    pub count: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// Per-stream counters so each opened output stream tracks its own lifetime
+/// totals and recent deltas independently of process-wide globals.
+pub struct StreamDiagnostics {
+    pub dropped_events: std::sync::atomic::AtomicU64,
+    pub late_events: std::sync::atomic::AtomicU64,
+    pub callback_overruns: std::sync::atomic::AtomicU64,
+    pub callback_max_ns: std::sync::atomic::AtomicU64,
+    pub stream_errors: std::sync::atomic::AtomicU64,
+    pub stream_stalls: std::sync::atomic::AtomicU64,
+    pub stream_recoveries: std::sync::atomic::AtomicU64,
+    pub suppressed_partial_acks: std::sync::atomic::AtomicU64,
+    pub callback_count: std::sync::atomic::AtomicU64,
+    /// Microseconds since stream epoch when the most recent audio callback ran.
+    pub last_callback_us: std::sync::atomic::AtomicU64,
+    callback_hist: [std::sync::atomic::AtomicU64; CALLBACK_HIST_BUCKETS],
+}
+
+impl Default for StreamDiagnostics {
+    fn default() -> Self {
+        Self {
+            dropped_events: Default::default(),
+            late_events: Default::default(),
+            callback_overruns: Default::default(),
+            callback_max_ns: Default::default(),
+            stream_errors: Default::default(),
+            stream_stalls: Default::default(),
+            stream_recoveries: Default::default(),
+            suppressed_partial_acks: Default::default(),
+            callback_count: Default::default(),
+            last_callback_us: Default::default(),
+            callback_hist: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+impl StreamDiagnostics {
+    pub fn record_callback_ns(&self, elapsed_ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.callback_count.fetch_add(1, Relaxed);
+        self.callback_max_ns.fetch_max(elapsed_ns, Relaxed);
+        let idx = callback_hist_bucket_index(elapsed_ns);
+        self.callback_hist[idx].fetch_add(1, Relaxed);
+    }
+
+    pub fn record_heartbeat_us(&self, since_epoch_us: u64) {
+        self.last_callback_us
+            .store(since_epoch_us, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// True once callbacks have begun AND no callback has executed for more
+    /// than `threshold_us` microseconds (detects silent ALSA/PipeWire stalls).
+    pub fn is_stalled(&self, now_since_epoch_us: u64, threshold_us: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.callback_count.load(Relaxed) == 0 {
+            return false;
+        }
+        let last = self.last_callback_us.load(Relaxed);
+        now_since_epoch_us.saturating_sub(last) > threshold_us
+    }
+
+    pub fn latency_report(&self) -> CallbackLatencyReport {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counts: [u64; CALLBACK_HIST_BUCKETS] =
+            std::array::from_fn(|i| self.callback_hist[i].load(Relaxed));
+        let total: u64 = counts.iter().sum();
+        let max_us = self.callback_max_ns.load(Relaxed) / 1000;
+        if total == 0 {
+            return CallbackLatencyReport {
+                count: 0,
+                p50_us: 0,
+                p95_us: 0,
+                p99_us: 0,
+                max_us,
+            };
+        }
+        let pct = |p: f64| -> u64 {
+            let target = ((total as f64) * p).ceil().max(1.0) as u64;
+            let mut acc = 0u64;
+            for (i, &c) in counts.iter().enumerate() {
+                acc = acc.saturating_add(c);
+                if acc >= target {
+                    return callback_hist_bucket_upper_us(i).min(max_us.max(10));
+                }
+            }
+            max_us
+        };
+        CallbackLatencyReport {
+            count: total,
+            p50_us: pct(0.50),
+            p95_us: pct(0.95),
+            p99_us: pct(0.99),
+            max_us,
+        }
+    }
+
+    pub fn snapshot(&self) -> AudioDiagnostics {
+        use std::sync::atomic::Ordering::Relaxed;
+        AudioDiagnostics {
+            dropped_events: self.dropped_events.load(Relaxed),
+            late_events: self.late_events.load(Relaxed),
+            dropped_plugin_events: super::clap::DROPPED_CLAP_EVENTS.load(Relaxed),
+            plugin_process_errors: super::clap::CLAP_PROCESS_ERRORS.load(Relaxed),
+            sampler_voice_steals: super::mixer::SAMPLER_VOICE_STEALS.load(Relaxed),
+            clip_voice_overloads: super::mixer::CLIP_VOICE_OVERLOADS.load(Relaxed),
+            deferred_clap_teardowns: super::mixer::DEFERRED_CLAP_TEARDOWNS.load(Relaxed),
+            suppressed_partial_acks: self.suppressed_partial_acks.load(Relaxed),
+            callback_overruns: self.callback_overruns.load(Relaxed),
+            callback_max_ns: self.callback_max_ns.load(Relaxed),
+            stream_errors: self.stream_errors.load(Relaxed),
+            stream_stalls: self.stream_stalls.load(Relaxed),
+            stream_recoveries: self.stream_recoveries.load(Relaxed),
+        }
+    }
+}
+
+fn enqueue_with_reserve(
+    producer: &mut ringbuf::HeapProd<AudioEvent>,
+    event: AudioEvent,
+    reserve: usize,
+    stream_dropped: Option<&std::sync::atomic::AtomicU64>,
+) -> bool {
+    let critical = super::scheduling::is_critical_audio_event(&event);
+    if !critical && producer.vacant_len() <= reserve {
+        DROPPED_AUDIO_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = stream_dropped {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return false;
+    }
     if producer.try_push(event).is_err() {
         DROPPED_AUDIO_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = stream_dropped {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         false
-    } else { true }
+    } else {
+        true
+    }
 }
+
+#[cfg(test)]
+fn enqueue(producer: &mut ringbuf::HeapProd<AudioEvent>, event: AudioEvent) -> bool {
+    let reserve = if producer.capacity().get() > RING_CRITICAL_RESERVE * 2 {
+        RING_CRITICAL_RESERVE
+    } else {
+        0
+    };
+    enqueue_with_reserve(producer, event, reserve, None)
+}
+
 pub fn diagnostics() -> AudioDiagnostics {
     use std::sync::atomic::Ordering::Relaxed;
-    AudioDiagnostics { sampler_voice_steals: super::mixer::SAMPLER_VOICE_STEALS.load(Relaxed), dropped_plugin_events: super::clap::DROPPED_CLAP_EVENTS.load(Relaxed), plugin_process_errors: super::clap::CLAP_PROCESS_ERRORS.load(Relaxed), late_events: LATE_AUDIO_EVENTS.load(Relaxed), dropped_events: DROPPED_AUDIO_EVENTS.load(Relaxed), callback_overruns: CALLBACK_OVERRUNS.load(Relaxed), callback_max_ns: CALLBACK_MAX_NS.load(Relaxed), stream_errors: AUDIO_STREAM_ERRORS.load(Relaxed) }
+    AudioDiagnostics {
+        sampler_voice_steals: super::mixer::SAMPLER_VOICE_STEALS.load(Relaxed),
+        clip_voice_overloads: super::mixer::CLIP_VOICE_OVERLOADS.load(Relaxed),
+        deferred_clap_teardowns: super::mixer::DEFERRED_CLAP_TEARDOWNS.load(Relaxed),
+        suppressed_partial_acks: SUPPRESSED_PARTIAL_ACKS.load(Relaxed),
+        dropped_plugin_events: super::clap::DROPPED_CLAP_EVENTS.load(Relaxed),
+        plugin_process_errors: super::clap::CLAP_PROCESS_ERRORS.load(Relaxed),
+        late_events: LATE_AUDIO_EVENTS.load(Relaxed),
+        dropped_events: DROPPED_AUDIO_EVENTS.load(Relaxed),
+        callback_overruns: CALLBACK_OVERRUNS.load(Relaxed),
+        callback_max_ns: CALLBACK_MAX_NS.load(Relaxed),
+        stream_errors: AUDIO_STREAM_ERRORS.load(Relaxed),
+        stream_stalls: AUDIO_STREAM_STALLS.load(Relaxed),
+        stream_recoveries: AUDIO_STREAM_RECOVERIES.load(Relaxed),
+    }
 }
 pub static DROPPED_AUDIO_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use super::mixer::{AudioEvent, Mixer, StripMeter};
@@ -159,11 +430,38 @@ pub(super) fn peak_buckets(frames: usize, buckets: usize, mono: impl Fn(usize) -
 
 // ── Audio engine ──────────────────────────────────────────────────────────────
 
+/// Saved configuration needed to reopen the output stream automatically if the
+/// host audio server (e.g. PipeWire/ALSA) silently stalls without firing cpal's
+/// error callback.
+#[derive(Clone)]
+struct StreamOpenParams {
+    sf2_path: std::path::PathBuf,
+    sound_font: Arc<SoundFont>,
+    vis_buf: Option<Arc<Mutex<crate::dsp::output::OutputHistory>>>,
+    track_vis: Option<(Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
+    master_meter: Arc<StripMeter>,
+    return_meters: [Arc<StripMeter>; 2],
+    clap_garbage: crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
+    clock: Arc<super::scheduling::AudioClock>,
+    requested_sample_rate: Option<u32>,
+    buffer_frames: Option<u32>,
+}
+
 pub struct AudioEngine {
     _output_stream: cpal::Stream,
     producer:       ringbuf::HeapProd<AudioEvent>,
     pub schedule_at: Option<(u64, u64)>,
     pub sample_rate: u32,
+    pub device_name: String,
+    stream_diag: Arc<StreamDiagnostics>,
+    stream_epoch: std::time::Instant,
+    last_diag_poll: AudioDiagnostics,
+    revision_drop_tainted: bool,
+    open_params: StreamOpenParams,
+    strip_meters: Vec<Arc<StripMeter>>,
+    recovery_specs: Option<Vec<super::mixer::StripSpec>>,
+    last_tempo: f64,
+    last_returns: Option<crate::project::Returns>,
     // Declared last: stream teardown stops the producer before worker shutdown.
     _retirement_lifetime: Arc<()>,
 }
@@ -198,12 +496,8 @@ pub fn probe_output_device() -> Result<(String, u32, u16)> {
     Ok((name, config.sample_rate().0, config.channels()))
 }
 
-fn load_soundfont(path: &Path) -> Result<SoundFont> {
-    use anyhow::Context;
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("cannot open SF2 at {}", path.display()))?;
-    SoundFont::new(&mut file)
-        .with_context(|| format!("cannot read SF2 at {}", path.display()))
+fn load_soundfont(path: &Path) -> Result<Arc<SoundFont>> {
+    super::mixer::load_cached_soundfont(path)
 }
 
 /// Parse a SoundFont using the same loader as live playback.
@@ -238,31 +532,74 @@ impl AudioEngine {
         clock: Arc<super::scheduling::AudioClock>,
         buffer_frames: Option<u32>,
     ) -> Result<Self> {
-        let host = cpal::default_host();
-        let (device, config) = find_output_device(&host)?;
-        let sound_font = Arc::new(load_soundfont(sf2_path)?);
-        let config: cpal::StreamConfig = config.into();
-        super::monitor::open_with_audio_buffer("playback", buffer_frames, |size| {
-            let mut stream_config = config.clone();
-            stream_config.buffer_size = size;
-            Self::start_stream(
-                &device, &stream_config, &sound_font, vis_buf.clone(), track_vis.clone(),
-                master_meter.clone(), return_meters.clone(), clap_garbage.clone(), clock.clone(),
-            )
-        })
+        Self::new_with_config(
+            sf2_path, vis_buf, track_vis, master_meter, return_meters,
+            clap_garbage, clock, None, buffer_frames,
+        )
     }
 
-    fn start_stream(
-        device: &cpal::Device,
-        stream_config: &cpal::StreamConfig,
-        sound_font: &Arc<SoundFont>,
+    /// Open the output stream requesting an explicit `sample_rate` (e.g. 44100 or 48000 Hz)
+    /// and/or target callback period `buffer_frames` (scaled for ALSA's multi-period
+    /// ring on Linux via `open_with_playback_period`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_config(
+        sf2_path: &Path,
         vis_buf: Option<Arc<Mutex<crate::dsp::output::OutputHistory>>>,
         track_vis: Option<(Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<crate::dsp::output::OutputHistory>>)>,
         master_meter: Arc<StripMeter>,
         return_meters: [Arc<StripMeter>; 2],
         clap_garbage: crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
         clock: Arc<super::scheduling::AudioClock>,
+        requested_sample_rate: Option<u32>,
+        buffer_frames: Option<u32>,
     ) -> Result<Self> {
+        let sound_font = load_soundfont(sf2_path)?;
+        let open_params = StreamOpenParams {
+            sf2_path: sf2_path.to_path_buf(),
+            sound_font,
+            vis_buf,
+            track_vis,
+            master_meter,
+            return_meters,
+            clap_garbage,
+            clock,
+            requested_sample_rate,
+            buffer_frames,
+        };
+        let stream_diag = Arc::new(StreamDiagnostics::default());
+        Self::open_from_params(open_params, stream_diag)
+    }
+
+    fn open_from_params(
+        open_params: StreamOpenParams,
+        stream_diag: Arc<StreamDiagnostics>,
+    ) -> Result<Self> {
+        let host = cpal::default_host();
+        let (device, config) = find_output_device(&host)?;
+        let mut config: cpal::StreamConfig = config.into();
+        if let Some(sr) = open_params.requested_sample_rate {
+            config.sample_rate = cpal::SampleRate(sr);
+        }
+        super::monitor::open_with_playback_period("playback", open_params.buffer_frames, |size| {
+            let mut stream_config = config.clone();
+            stream_config.buffer_size = size;
+            Self::start_stream(&device, &stream_config, &open_params, Arc::clone(&stream_diag))
+        })
+    }
+
+    fn start_stream(
+        device: &cpal::Device,
+        stream_config: &cpal::StreamConfig,
+        open_params: &StreamOpenParams,
+        stream_diag: Arc<StreamDiagnostics>,
+    ) -> Result<Self> {
+        let sound_font = &open_params.sound_font;
+        let vis_buf = open_params.vis_buf.clone();
+        let track_vis = open_params.track_vis.clone();
+        let master_meter = Arc::clone(&open_params.master_meter);
+        let return_meters = open_params.return_meters.clone();
+        let clap_garbage = open_params.clap_garbage.clone();
+        let clock = Arc::clone(&open_params.clock);
         let sample_rate = stream_config.sample_rate.0;
 
         // ── Utility synth (metronome/previews) on the main soundfont ─────
@@ -296,16 +633,31 @@ impl AudioEngine {
 
         let mut scheduled = super::scheduling::EventQueue::new(4096);
         let mut device_frame = 0u64;
+        let stream_epoch = std::time::Instant::now();
+        let cb_diag = Arc::clone(&stream_diag);
+        let err_diag = Arc::clone(&stream_diag);
+        let mut priority_boosted = false;
         let output_stream = device.build_output_stream(
             stream_config,
             move |data: &mut [f32], _| {
+                if !priority_boosted {
+                    priority_boosted = true;
+                    boost_audio_thread_priority();
+                }
                 let started = std::time::Instant::now();
+                cb_diag.record_heartbeat_us(stream_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                mixer.flush_deferred_clap(&clap_garbage);
                 for _ in 0..1024 {
-                    if retire_tx.vacant_len() < 2 { break; }
+                    if retire_tx.vacant_len() < 2 || !mixer.has_clap_retire_capacity() { break; }
                     let Some(ev) = consumer.try_pop() else { break; };
                     if let AudioEvent::Scheduled(event) = ev {
-                        if let Err(event) = scheduled.push(event) {
+                        if let Err(mut event) = scheduled.push(event) {
                             DROPPED_AUDIO_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            cb_diag.dropped_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if super::scheduling::is_release_audio_event(&event.event) {
+                                let payload = std::mem::replace(&mut event.event, AudioEvent::Panic);
+                                apply_callback_event(payload, &mut mixer, &mut retire_tx, &clap_garbage);
+                            }
                             let _ = retire_tx.try_push(AudioEvent::Scheduled(event));
                         }
                     } else {
@@ -319,6 +671,7 @@ impl AudioEngine {
                 // Render oversized device buffers in `max_frames` chunks so the
                 // mixer stays in step with the device clock (no silent tail).
                 let mut done = 0;
+                let late_before = LATE_AUDIO_EVENTS.load(std::sync::atomic::Ordering::Relaxed);
                 while done < total {
                     let frames = (total - done).min(max_frames);
                     render_scheduled_block(&mut mixer, &mut scheduled, device_frame + done as u64, generation,
@@ -335,17 +688,27 @@ impl AudioEngine {
                     }
                     done += frames;
                 }
+                let late_delta = LATE_AUDIO_EVENTS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_sub(late_before);
+                if late_delta > 0 {
+                    cb_diag.late_events.fetch_add(late_delta, std::sync::atomic::Ordering::Relaxed);
+                }
+                mixer.flush_deferred_clap(&clap_garbage);
                 device_frame += total as u64;
                 callback_clock.frame.store(device_frame, std::sync::atomic::Ordering::Release);
 
                 let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 CALLBACK_MAX_NS.fetch_max(elapsed, std::sync::atomic::Ordering::Relaxed);
+                cb_diag.record_callback_ns(elapsed);
                 if elapsed > total as u64 * 1_000_000_000 / sample_rate as u64 {
                     CALLBACK_OVERRUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cb_diag.callback_overruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             },
-            |err| {
+            move |err| {
                 AUDIO_STREAM_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                err_diag.stream_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("audio stream error: {err}");
             },
             None,
@@ -359,16 +722,161 @@ impl AudioEngine {
         });
         clock.sample_rate.store(sample_rate, std::sync::atomic::Ordering::Release);
 
+        let device_name = device.name().unwrap_or_else(|_| "unnamed output".into());
         Ok(AudioEngine {
             _output_stream: output_stream,
             _retirement_lifetime: retirement_lifetime,
             producer,
             schedule_at: None,
             sample_rate,
+            device_name,
+            stream_diag,
+            stream_epoch,
+            last_diag_poll: AudioDiagnostics::default(),
+            revision_drop_tainted: false,
+            open_params: open_params.clone(),
+            strip_meters: Vec::new(),
+            recovery_specs: None,
+            last_tempo: 120.0,
+            last_returns: None,
         })
     }
 
+    /// Store strip specs so automatic silent-stall recovery can rebuild strips
+    /// seamlessly onto the reopened stream while reusing the same meter handles.
+    pub fn set_recovery_specs(&mut self, specs: Vec<super::mixer::StripSpec>) {
+        self.recovery_specs = Some(specs);
+    }
+
+    /// Returns `true` when the output stream has previously run callbacks and
+    /// has gone silent for longer than `threshold` (silent ALSA/PipeWire stall).
+    pub fn is_stream_stalled(&self, threshold: std::time::Duration) -> bool {
+        let now_us = self.stream_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let thr_us = threshold.as_micros().min(u64::MAX as u128) as u64;
+        self.stream_diag.is_stalled(now_us, thr_us)
+    }
+
+    fn clear_tracked_strip_keys(&self) {
+        for m in &self.strip_meters {
+            m.set_keys([0; 2]);
+        }
+    }
+
+    /// Watchdog recovery: if the output stream silently stalled (no callbacks
+    /// for `> threshold`), clear stuck key latches, reopen the cpal output
+    /// stream with the same diagnostics & config, and restore strips/tempo/returns.
+    /// Returns `Ok(true)` if a recovery occurred, `Ok(false)` if stream was healthy.
+    pub fn recover_if_stalled(&mut self, threshold: std::time::Duration) -> Result<bool> {
+        if !self.is_stream_stalled(threshold) {
+            return Ok(false);
+        }
+        AUDIO_STREAM_STALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stream_diag
+            .stream_stalls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.clear_tracked_strip_keys();
+
+        let reopened = Self::open_from_params(self.open_params.clone(), Arc::clone(&self.stream_diag))?;
+        self._output_stream = reopened._output_stream;
+        self._retirement_lifetime = reopened._retirement_lifetime;
+        self.producer = reopened.producer;
+        self.sample_rate = reopened.sample_rate;
+        self.device_name = reopened.device_name;
+        self.stream_epoch = reopened.stream_epoch;
+        self.revision_drop_tainted = false;
+        self.stream_diag.record_heartbeat_us(0);
+
+        // Rebuild and restore strips, reusing existing StripMeter handles so UI/host stay wired.
+        if let Some(specs) = self.recovery_specs.clone() {
+            let (mut strips, _) = super::mixer::build_strips(
+                &specs,
+                &self.open_params.sf2_path,
+                self.sample_rate,
+            );
+            for (st, prev_meter) in strips.iter_mut().zip(self.strip_meters.iter()) {
+                st.meter = Arc::clone(prev_meter);
+                st.meter.set_keys([0; 2]);
+            }
+            let _ = enqueue_with_reserve(
+                &mut self.producer,
+                AudioEvent::SetStrips { strips },
+                RING_CRITICAL_RESERVE,
+                Some(&self.stream_diag.dropped_events),
+            );
+        }
+        let _ = enqueue_with_reserve(
+            &mut self.producer,
+            AudioEvent::SetTempo { bpm: self.last_tempo },
+            RING_CRITICAL_RESERVE,
+            Some(&self.stream_diag.dropped_events),
+        );
+        if let Some(returns) = self.last_returns.clone() {
+            let _ = enqueue_with_reserve(
+                &mut self.producer,
+                AudioEvent::SetReturns { returns },
+                RING_CRITICAL_RESERVE,
+                Some(&self.stream_diag.dropped_events),
+            );
+        }
+
+        AUDIO_STREAM_RECOVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stream_diag
+            .stream_recoveries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
+    }
+
+    pub fn callback_latency_report(&self) -> CallbackLatencyReport {
+        self.stream_diag.latency_report()
+    }
+
+    pub fn stream_diagnostics(&self) -> AudioDiagnostics {
+        self.stream_diag.snapshot()
+    }
+
+    /// Return `(lifetime, recent_delta)` for this stream independently of global totals.
+    pub fn poll_stream_diagnostics(&mut self) -> (AudioDiagnostics, AudioDiagnostics) {
+        let lifetime = self.stream_diag.snapshot();
+        let recent = lifetime.delta_since(&self.last_diag_poll);
+        self.last_diag_poll = lifetime.clone();
+        (lifetime, recent)
+    }
+
     pub fn send(&mut self, event: AudioEvent) {
+        const AUTO_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
+        if matches!(event, AudioEvent::Applied { .. }) && self.revision_drop_tainted {
+            // Never acknowledge a partially delivered revision.
+            self.revision_drop_tainted = false;
+            SUPPRESSED_PARTIAL_ACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stream_diag
+                .suppressed_partial_acks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let is_panic = matches!(event, AudioEvent::Panic);
+        match &event {
+            AudioEvent::SetStrips { strips } => {
+                self.strip_meters = strips.iter().map(|s| Arc::clone(&s.meter)).collect();
+            }
+            AudioEvent::SetTempo { bpm } => {
+                self.last_tempo = *bpm;
+            }
+            AudioEvent::SetReturns { returns } => {
+                self.last_returns = Some(returns.clone());
+            }
+            _ => {}
+        }
+
+        // Silent-stall protection: if the host audio stream stopped firing callbacks
+        // while the ring is backing up (or on Panic), recover the stream immediately
+        // instead of overflowing the ring or leaving stuck keys behind!
+        if (self.producer.vacant_len() <= RING_CRITICAL_RESERVE * 2 || is_panic)
+            && self.is_stream_stalled(AUTO_STALL_THRESHOLD)
+        {
+            self.clear_tracked_strip_keys();
+            let _ = self.recover_if_stalled(AUTO_STALL_THRESHOLD);
+        }
+
         let event = match event {
             AudioEvent::SetAudioClips { clips } => AudioEvent::PreparedAudioClips { clips: clips.into_iter().map(|(id, l, r)| (id, (l, r))).collect() },
             other => other,
@@ -376,7 +884,17 @@ impl AudioEngine {
         let event = if let Some((frame, generation)) = self.schedule_at {
             AudioEvent::Scheduled(Box::new(super::scheduling::ScheduledEvent { frame, generation, event }))
         } else { event };
-        enqueue(&mut self.producer, event);
+        let ok = enqueue_with_reserve(
+            &mut self.producer,
+            event,
+            RING_CRITICAL_RESERVE,
+            Some(&self.stream_diag.dropped_events),
+        );
+        if !ok {
+            self.revision_drop_tainted = true;
+        } else if is_panic {
+            self.revision_drop_tainted = false;
+        }
     }
 }
 
@@ -388,12 +906,45 @@ mod tests {
     fn queue_saturation_is_measured() {
         use super::*;
         let (mut producer, mut consumer) = HeapRb::new(1).split();
-        let before = diagnostics().dropped_events;
+        // Other overload tests also exercise the global diagnostics counter.
+        let dropped = std::sync::atomic::AtomicU64::new(0);
         assert!(enqueue(&mut producer, AudioEvent::Panic));
-        assert!(!enqueue(&mut producer, AudioEvent::Panic));
-        assert_eq!(diagnostics().dropped_events, before + 1);
+        assert!(!enqueue_with_reserve(&mut producer, AudioEvent::Panic, 0, Some(&dropped)));
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(consumer.try_pop().is_some());
         assert!(enqueue(&mut producer, AudioEvent::Panic));
+    }
+
+    #[test]
+    fn stream_stall_watchdog_and_latency_histogram_behave_deterministically() {
+        use super::*;
+        let diag = StreamDiagnostics::default();
+        // Before any callback fires, stream is NOT considered stalled.
+        assert!(!diag.is_stalled(2_000_000, 500_000));
+
+        // After callbacks run and heartbeat updates, within threshold is healthy; past threshold is stalled.
+        diag.record_callback_ns(55_000);
+        diag.record_callback_ns(85_000);
+        diag.record_callback_ns(195_000);
+        diag.record_heartbeat_us(1_000_000);
+        assert!(!diag.is_stalled(1_300_000, 500_000));
+        assert!(diag.is_stalled(1_600_000, 500_000));
+
+        let rep = diag.latency_report();
+        assert_eq!(rep.count, 3);
+        assert_eq!(rep.max_us, 195);
+        assert!(rep.p50_us >= 60 && rep.p99_us <= 210);
+
+        // Linux ALSA period sizing maps 256f target period to >=1024f device buffer so ALSA's 4-period split yields ~256f callbacks.
+        let buf_256 = super::super::monitor::playback_buffer_for_period(256);
+        let buf_1024 = super::super::monitor::playback_buffer_for_period(1024);
+        assert!(buf_256 >= 256);
+        assert!(buf_1024 >= 1024);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(buf_256, 1024);
+            assert_eq!(buf_1024, 4096);
+        }
     }
 
     use super::*;
@@ -483,6 +1034,10 @@ mod tests {
             clap_fx: Vec::new(),
             tuning_cents: 0.0,
             pitch_bend_range_semitones: 2,
+            clip_voice_capacity: super::super::mixer::DEFAULT_CLIP_VOICE_CAPACITY,
+            is_frozen: false,
+            sidechain_source: None,
+            is_sidechain_source: false,
         };
         let (strips, _meters) = super::super::mixer::build_strips(&[spec], sf2, engine.sample_rate);
         engine.send(AudioEvent::SetStrips { strips });
@@ -494,7 +1049,8 @@ mod tests {
     }
 }
 
-fn apply_callback_event(
+#[doc(hidden)]
+pub fn apply_callback_event(
     ev: AudioEvent, mixer: &mut Mixer, retire_tx: &mut ringbuf::HeapProd<AudioEvent>,
     clap_garbage: &crossbeam_channel::Sender<(String, super::clap::ClapProcessor)>,
 ) {
@@ -512,11 +1068,17 @@ fn apply_callback_event(
                                 let _ = retire_tx.try_push(AudioEvent::SetTrackMonitor { track_id, input });
                             }
                         }
-                        // Retire a CLAP processor: extract it and return it
-                        // to the relay for stop/deactivate off the RT thread.
+                        // Retire a CLAP processor: extract it and return it to the
+                        // relay over the bounded channel (deferring in strict FIFO
+                        // order when full, never dropping ownership on RT).
                         AudioEvent::RemoveClapInstance { uid } => {
                             if let Some(p) = mixer.remove_clap(&uid) {
-                                let _ = clap_garbage.try_send((uid, p));
+                                mixer.retire_clap_processor(uid, p, clap_garbage);
+                            }
+                        }
+                        AudioEvent::AddClapInstance { uid, processor } => {
+                            if let Some(old) = mixer.clap.insert(uid.clone(), processor) {
+                                mixer.retire_clap_processor(uid, old, clap_garbage);
                             }
                         }
                         // Relay-thread events never reach the callback.
@@ -525,10 +1087,12 @@ fn apply_callback_event(
                         // Everything else is mixer routing.
                         other => mixer.handle_event(other),
                     }
+                    mixer.flush_retired_clips(retire_tx);
 }
 
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-fn render_scheduled_block(
+pub fn render_scheduled_block(
     mixer: &mut Mixer, scheduled: &mut super::scheduling::EventQueue,
     device_frame: u64, generation: u64, left_buf: &mut [f32], right_buf: &mut [f32],
     retire_tx: &mut ringbuf::HeapProd<AudioEvent>,
@@ -556,6 +1120,7 @@ fn render_scheduled_block(
                     let a = (cursor - device_frame) as usize;
                     let b = (next - device_frame) as usize;
                     mixer.render_block(&mut left_buf[a..b], &mut right_buf[a..b]);
+                    mixer.flush_retired_clips(retire_tx);
                     cursor = next;
                 }
 
@@ -635,5 +1200,105 @@ mod scheduled_playback_tests {
         let before = LATE_AUDIO_EVENTS.load(Ordering::Relaxed);
         render_scheduled_block(&mut mixer, &mut queue, 64, 0, &mut l, &mut r, &mut retire, &garbage);
         assert!(LATE_AUDIO_EVENTS.load(Ordering::Relaxed) > before); assert_eq!(queue.next_frame(), None);
+    }
+
+    #[test]
+    fn overload_preserves_releases_and_seek_discards_stale_sustain_and_pitch_bend() {
+        // 1. Producer ring critical reserve: saturate normal slots with NoteOn,
+        //    then verify NoteOff, pedal-up (CC64=0), Panic, and Applied still fit.
+        let (mut prod, mut cons) = HeapRb::<AudioEvent>::new(12).split();
+        let reserve = 4usize;
+        for i in 0..8 {
+            assert!(enqueue_with_reserve(
+                &mut prod,
+                AudioEvent::NoteOn { strip: 0, pitch: 60 + i, velocity: 100 },
+                reserve,
+                None,
+            ));
+        }
+        // Non-critical NoteOn is now throttled to protect the 4-slot critical reserve.
+        assert!(!enqueue_with_reserve(
+            &mut prod,
+            AudioEvent::NoteOn { strip: 0, pitch: 70, velocity: 100 },
+            reserve,
+            None,
+        ));
+        // Critical releases/controls still succeed without blocking.
+        assert!(enqueue_with_reserve(&mut prod, AudioEvent::NoteOff { strip: 0, pitch: 60 }, reserve, None));
+        assert!(enqueue_with_reserve(&mut prod, AudioEvent::RawCC { strip: 0, cc: 64, value: 0 }, reserve, None));
+        assert!(enqueue_with_reserve(&mut prod, AudioEvent::Panic, reserve, None));
+        let ack = Arc::new(AtomicU64::new(0));
+        assert!(enqueue_with_reserve(
+            &mut prod,
+            AudioEvent::Applied { revision: 5, ack: Arc::clone(&ack) },
+            reserve,
+            None,
+        ));
+        while cons.try_pop().is_some() {}
+
+        // 2. Scheduling heap critical reserve: fill normal capacity (16), reject 17th
+        //    non-critical NoteOn, accept NoteOff + pedal-up + Panic in reserved slots.
+        let mut queue = EventQueue::new(16);
+        for f in 0..16u64 {
+            queue
+                .push(Box::new(ScheduledEvent {
+                    frame: f,
+                    generation: 1,
+                    event: AudioEvent::NoteOn { strip: 0, pitch: 60, velocity: 100 },
+                }))
+                .unwrap();
+        }
+        assert!(queue
+            .push(Box::new(ScheduledEvent {
+                frame: 16,
+                generation: 1,
+                event: AudioEvent::NoteOn { strip: 0, pitch: 61, velocity: 100 },
+            }))
+            .is_err());
+        assert!(queue
+            .push(Box::new(ScheduledEvent {
+                frame: 16,
+                generation: 1,
+                event: AudioEvent::NoteOff { strip: 0, pitch: 60 },
+            }))
+            .is_ok());
+        assert!(queue
+            .push(Box::new(ScheduledEvent {
+                frame: 17,
+                generation: 1,
+                event: AudioEvent::RawCC { strip: 0, cc: 64, value: 0 },
+            }))
+            .is_ok());
+
+        // 3. Seek right before scheduled sustain-on (CC64=127) and pitch bend:
+        //    stale performance controls are discarded while project controls survive!
+        let stale_sustain = ScheduledEvent {
+            frame: 100,
+            generation: 1,
+            event: AudioEvent::RawCC { strip: 0, cc: 64, value: 127 },
+        };
+        let stale_bend = ScheduledEvent {
+            frame: 101,
+            generation: 1,
+            event: AudioEvent::PitchBend { strip: 0, lsb: 0, msb: 127 },
+        };
+        let project_gain = ScheduledEvent {
+            frame: 102,
+            generation: 1,
+            event: AudioEvent::SetStripGain { strip: 0, gain: 0.42 },
+        };
+        assert!(stale_sustain.cancelled(2), "stale sustain-on must be cancelled on seek");
+        assert!(stale_bend.cancelled(2), "stale pitch bend must be cancelled on seek");
+        assert!(!project_gain.cancelled(2), "project gain control must survive seek");
+
+        // 4. Per-stream diagnostics separate recent deltas from lifetime totals.
+        let sdiag = StreamDiagnostics::default();
+        sdiag.dropped_events.fetch_add(3, Ordering::Relaxed);
+        let first = sdiag.snapshot();
+        sdiag.dropped_events.fetch_add(2, Ordering::Relaxed);
+        let second = sdiag.snapshot();
+        let delta = second.delta_since(&first);
+        assert_eq!(second.dropped_events, 5);
+        assert_eq!(delta.dropped_events, 2);
     }
 }

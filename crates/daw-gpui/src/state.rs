@@ -6,13 +6,29 @@ use daw_core::sequencer::TICKS_PER_BEAT;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// Active top-level workspace view (SR1: Arrange is default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceView {
+    #[default]
+    Arrange,
+    StudioRoom,
+}
+
+/// Dock visibility snapshot saved when collapsing docks for Studio Room rehearsal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedDockLayout {
+    pub mixer_open: bool,
+    pub browser_open: bool,
+    pub arrange_full: bool,
+}
+
 /// Editors in the bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockTab {
     Sequencer,
     PianoRoll,
     Fx,
-    Code,
+    Clip,
 }
 
 impl DockTab {
@@ -21,15 +37,69 @@ impl DockTab {
             DockTab::Sequencer => "Sequencer",
             DockTab::PianoRoll => "Piano Roll",
             DockTab::Fx => "FX",
-            DockTab::Code => "Code",
+            DockTab::Clip => "Clip",
         }
     }
     pub const ALL: [DockTab; 4] = [
         DockTab::Sequencer,
         DockTab::PianoRoll,
         DockTab::Fx,
-        DockTab::Code,
+        DockTab::Clip,
     ];
+}
+
+/// Timeline grid snapping resolution for moving, cropping, splitting, and pasting audio clips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapGrid {
+    Off,
+    Sixteenth,
+    Eighth,
+    #[default]
+    Quarter,
+    Bar,
+}
+
+impl SnapGrid {
+    pub const ALL: [SnapGrid; 5] = [
+        SnapGrid::Off,
+        SnapGrid::Sixteenth,
+        SnapGrid::Eighth,
+        SnapGrid::Quarter,
+        SnapGrid::Bar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapGrid::Off => "Off",
+            SnapGrid::Sixteenth => "1/16",
+            SnapGrid::Eighth => "1/8",
+            SnapGrid::Quarter => "1/4",
+            SnapGrid::Bar => "Bar",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SnapGrid::Off => SnapGrid::Sixteenth,
+            SnapGrid::Sixteenth => SnapGrid::Eighth,
+            SnapGrid::Eighth => SnapGrid::Quarter,
+            SnapGrid::Quarter => SnapGrid::Bar,
+            SnapGrid::Bar => SnapGrid::Off,
+        }
+    }
+
+    /// Quantization step in ticks, or `None` when snapping is Off.
+    pub fn step_ticks(self, ticks_per_bar: u32) -> Option<f64> {
+        let tpb = f64::from(ticks_per_bar.max(1));
+        let beat = f64::from(TICKS_PER_BEAT);
+        match self {
+            SnapGrid::Off => None,
+            SnapGrid::Sixteenth => Some(beat / 4.0),
+            SnapGrid::Eighth => Some(beat / 2.0),
+            SnapGrid::Quarter => Some(beat),
+            SnapGrid::Bar => Some(tpb),
+        }
+    }
 }
 
 /// The GPUI-independent slice of app state, so logic is unit-testable without a
@@ -65,11 +135,9 @@ pub struct HeadlessState {
     pub browser_category: usize,
     /// JAM mode: hot-reload the project file when it changes on disk.
     pub jam_mode: bool,
-    /// Transient status line (save/export/jam/repl feedback).
+    /// Transient status line (save/export/live feedback).
     pub status: String,
-    /// Single-line mini-notation REPL buffer (Code tab).
-    pub repl_buf: String,
-    /// Last-seen project file mtime, for JAM change detection.
+    /// Last-seen project file mtime, for optional file-watch change detection.
     pub project_mtime: Option<std::time::SystemTime>,
     /// Preferred mixer and editor heights in pixels.
     pub mixer_h: f32,
@@ -78,8 +146,18 @@ pub struct HeadlessState {
     pub peaks_cache: std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
     /// Source-duration (seconds) cache, keyed by WAV path.
     pub peaks_dur_cache: std::collections::HashMap<String, f64>,
-    /// Per-track lane heights (px), keyed by track id. Absent = default (TRACK_H).
+    /// Per-track lane heights (px), keyed by track id. Absent = `default_track_h`.
     pub track_heights: std::collections::HashMap<String, f32>,
+    /// Global default track height (px), adjustable via Track Height zoom.
+    pub default_track_h: f32,
+    /// Arrangement track-header column width (px), draggable by the user.
+    pub track_header_w: f32,
+    /// Active timeline snap resolution for audio clip editing.
+    pub snap_grid: SnapGrid,
+    /// Currently selected audio clip index in `project.audio_clips`.
+    pub selected_audio_clip: Option<usize>,
+    /// Audio clip clipboard for Cut / Copy / Paste (`Ctrl+X` / `Ctrl+C` / `Ctrl+V`).
+    pub audio_clipboard: Option<daw_core::project::AudioClip>,
     /// Full-window Arrange mode: arrangement fills the window below the header.
     pub arrange_full: bool,
     /// Arrangement zoom factor; effective bar width = BAR_W * arrange_zoom (clamped in app).
@@ -111,66 +189,152 @@ pub struct HeadlessState {
     /// A CLAP instrument click waiting for its confirming second click:
     /// (track id, plugin path, plugin id, when armed).
     pub pending_instrument: Option<(String, String, String, std::time::Instant)>,
+    /// SR1 · Active workspace view (`Arrange` default; `StudioRoom` stage).
+    pub workspace_view: WorkspaceView,
+    /// SR1 · Saved dock visibility when collapsed for Studio Room rehearsal.
+    pub saved_dock_layout: Option<SavedDockLayout>,
 }
 
 /// How long an armed instrument swap waits for its confirming click.
 const INSTRUMENT_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What an audio-clip drag moves: the whole clip or one of its edges.
+/// What an audio-clip drag moves: the whole clip, a crop edge, or a time-stretch edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioDragKind {
     Move,
     CropStart,
     CropEnd,
+    StretchEnd,
 }
 
 /// Cursor x and clip placement captured on a drag's first move event.
-/// Every later event recomputes the placement from this anchor, so several
-/// mouse moves between repaints (whose element bounds are a frame stale)
-/// can't accumulate, and grabbing mid-clip doesn't snap its edge to the cursor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioDragAnchor {
     idx: usize,
     kind: AudioDragKind,
-    mouse_x: f32,
+    anchor_sec: f64,
     start_sec: f64,
     offset_sec: f64,
     len_sec: f64,
+    playback_rate: f32,
 }
 
 impl HeadlessState {
+    /// Convert an audio time in seconds to a timeline pixel x coordinate
+    /// through the project's meter and tempo map (fractional sub-tick precision).
+    pub fn seconds_to_timeline_x(&self, sec: f64, bar_w: f32) -> f32 {
+        let tpb = f64::from(self.project.ticks_per_bar().max(1));
+        let tick = daw_core::musical_time::seconds_to_tick_f64(
+            self.bpm(),
+            &self.project.tempo_changes,
+            sec.max(0.0),
+        );
+        (tick / tpb * f64::from(bar_w)) as f32
+    }
+
+    /// Convert a timeline pixel x coordinate (scroll-adjusted, relative to bar 0)
+    /// back to seconds through the project's meter and tempo map.
+    pub fn timeline_x_to_seconds(&self, timeline_x: f64, bar_w: f32) -> f64 {
+        let tpb = f64::from(self.project.ticks_per_bar().max(1));
+        let tick = (timeline_x / f64::from(bar_w.max(f32::EPSILON))).max(0.0) * tpb;
+        daw_core::musical_time::tick_f64_to_seconds(self.bpm(), &self.project.tempo_changes, tick)
+    }
+
     /// True while clip `idx` is being dragged as `kind` (anchor captured).
     pub fn is_audio_drag(&self, idx: usize, kind: AudioDragKind) -> bool {
         self.audio_drag.is_some_and(|a| a.idx == idx && a.kind == kind)
     }
 
-    /// Drag clip `idx` (body or edge) to cursor x `mouse_x` at `pps` pixels
-    /// per second. The first call of a drag anchors it; later calls place the
-    /// clip at the anchor plus the cursor's travel. Returns whether the
-    /// clip's placement changed.
-    pub fn drag_audio_clip(&mut self, idx: usize, kind: AudioDragKind, mouse_x: f32, pps: f32) -> bool {
+    /// Snap a timeline time in seconds to the active `snap_grid` (no-op if Off or `bypass`).
+    pub fn snap_time_sec(&self, sec: f64, bypass: bool) -> f64 {
+        if bypass {
+            return sec.max(0.0);
+        }
+        let Some(step) = self.snap_grid.step_ticks(self.project.ticks_per_bar()) else {
+            return sec.max(0.0);
+        };
+        let tick = daw_core::musical_time::seconds_to_tick_f64(
+            self.bpm(),
+            &self.project.tempo_changes,
+            sec.max(0.0),
+        );
+        let snapped = (tick / step).round() * step;
+        daw_core::musical_time::tick_f64_to_seconds(
+            self.bpm(),
+            &self.project.tempo_changes,
+            snapped.max(0.0),
+        )
+    }
+
+    /// Drag clip `idx` (body, crop edge, or stretch edge) using musical-time mapping.
+    pub fn drag_audio_clip_musical(
+        &mut self,
+        idx: usize,
+        kind: AudioDragKind,
+        timeline_x: f64,
+        bar_w: f32,
+    ) -> bool {
+        self.drag_audio_clip_musical_snapped(idx, kind, timeline_x, bar_w, true)
+    }
+
+    /// Drag clip `idx` with optional grid snapping (`bypass_snap = true` disables snap).
+    pub fn drag_audio_clip_musical_snapped(
+        &mut self,
+        idx: usize,
+        kind: AudioDragKind,
+        timeline_x: f64,
+        bar_w: f32,
+        bypass_snap: bool,
+    ) -> bool {
         let Some(c) = self.project.audio_clips.get(idx) else { return false };
-        let before = (c.start_sec, c.offset_sec, c.len_sec);
+        let before = (c.start_sec, c.offset_sec, c.len_sec, c.playback_rate);
+        let pointer_sec = self.timeline_x_to_seconds(timeline_x, bar_w);
         if !self.is_audio_drag(idx, kind) {
             self.audio_drag = Some(AudioDragAnchor {
-                idx, kind, mouse_x, start_sec: before.0, offset_sec: before.1, len_sec: before.2,
+                idx,
+                kind,
+                anchor_sec: pointer_sec,
+                start_sec: before.0,
+                offset_sec: before.1,
+                len_sec: before.2,
+                playback_rate: before.3,
             });
         }
         let Some(a) = self.audio_drag else { return false };
-        let delta = ((mouse_x - a.mouse_x) / pps.max(f32::EPSILON)) as f64;
+        let delta = pointer_sec - a.anchor_sec;
         // Restore the anchored placement, then apply the whole travel once.
         if let Some(c) = self.project.audio_clips.get_mut(idx) {
             c.start_sec = a.start_sec;
             c.offset_sec = a.offset_sec;
             c.len_sec = a.len_sec;
+            c.playback_rate = a.playback_rate;
         }
         match kind {
-            AudioDragKind::Move => self.project.move_audio_clip(idx, a.start_sec + delta),
-            AudioDragKind::CropStart => self.project.crop_audio_clip_start(idx, delta),
-            AudioDragKind::CropEnd => self.project.crop_audio_clip_end(idx, a.len_sec + delta),
+            AudioDragKind::Move => {
+                let target = self.snap_time_sec((a.start_sec + delta).max(0.0), bypass_snap);
+                self.project.move_audio_clip(idx, target);
+            }
+            AudioDragKind::CropStart => {
+                let target_start = self.snap_time_sec((a.start_sec + delta).max(0.0), bypass_snap);
+                self.project.crop_audio_clip_start(idx, target_start - a.start_sec);
+            }
+            AudioDragKind::CropEnd => {
+                let target_end = self.snap_time_sec((a.start_sec + a.len_sec + delta).max(0.0), bypass_snap);
+                self.project.crop_audio_clip_end(idx, target_end - a.start_sec);
+            }
+            AudioDragKind::StretchEnd => {
+                let target_end = self.snap_time_sec((a.start_sec + a.len_sec + delta).max(0.0), bypass_snap);
+                self.project.stretch_audio_clip_end(idx, target_end - a.start_sec);
+            }
         }
         let c = &self.project.audio_clips[idx];
-        (c.start_sec, c.offset_sec, c.len_sec) != before
+        (c.start_sec, c.offset_sec, c.len_sec, c.playback_rate) != before
+    }
+
+    /// Constant-tempo wrapper: drag clip `idx` at `mouse_x` with `pps` pixels/sec.
+    pub fn drag_audio_clip(&mut self, idx: usize, kind: AudioDragKind, mouse_x: f32, pps: f32) -> bool {
+        let bar_w = (f64::from(pps.max(f32::EPSILON)) * self.project.seconds_per_bar()) as f32;
+        self.drag_audio_clip_musical(idx, kind, f64::from(mouse_x), bar_w)
     }
 
     /// The drag was released: the next drag re-anchors at its own grab.
@@ -204,13 +368,17 @@ impl HeadlessState {
             browser_category: 0,
             jam_mode: false,
             status: String::new(),
-            repl_buf: String::new(),
             project_mtime: None,
             mixer_h: 304.0,
             dock_h: 200.0,
             peaks_cache: std::collections::HashMap::new(),
             peaks_dur_cache: std::collections::HashMap::new(),
             track_heights: std::collections::HashMap::new(),
+            default_track_h: 72.0,
+            track_header_w: 460.0,
+            snap_grid: SnapGrid::Quarter,
+            selected_audio_clip: None,
+            audio_clipboard: None,
             arrange_full: false,
             arrange_zoom: 1.0,
             arrange_scroll_x: 0.0,
@@ -226,7 +394,53 @@ impl HeadlessState {
             rename_buf: String::new(),
             audio_drag: None,
             pending_instrument: None,
+            workspace_view: WorkspaceView::Arrange,
+            saved_dock_layout: None,
         }
+    }
+
+    /// SR1 · Switch between Arrange and Studio Room without touching the song,
+    /// selection, pattern, zoom, docks, saved hash, or undo history.
+    pub fn switch_workspace_view(&mut self, view: WorkspaceView) {
+        self.workspace_view = view;
+    }
+
+    /// SR1 · Collapse mixer/browser/editor docks for rehearsal and restore the
+    /// exact previous dock state on return.
+    pub fn toggle_rehearsal_docks(&mut self) {
+        if let Some(saved) = self.saved_dock_layout.take() {
+            self.mixer_open = saved.mixer_open;
+            self.browser_open = saved.browser_open;
+            self.arrange_full = saved.arrange_full;
+        } else {
+            self.saved_dock_layout = Some(SavedDockLayout {
+                mixer_open: self.mixer_open,
+                browser_open: self.browser_open,
+                arrange_full: self.arrange_full,
+            });
+            self.mixer_open = false;
+            self.browser_open = false;
+            self.arrange_full = true;
+        }
+    }
+
+    /// SR2 · Move track selection up/down by `delta` using stable track IDs
+    /// (supports compact 800×480 keyboard navigation).
+    pub fn select_adjacent_track(&mut self, delta: isize) {
+        if self.project.tracks.is_empty() {
+            self.selected_track = None;
+            self.selected_pattern = None;
+            return;
+        }
+        let cur = self
+            .selected_track
+            .as_deref()
+            .and_then(|id| self.project.tracks.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        let len = self.project.tracks.len() as isize;
+        let next = (cur as isize + delta).clamp(0, len - 1) as usize;
+        let next_id = self.project.tracks[next].id.clone();
+        self.select_track(&next_id);
     }
 
     pub fn bpm(&self) -> f64 {
@@ -342,9 +556,6 @@ impl HeadlessState {
         // instantly reload a file edited while JAM was off).
         self.project_mtime = None;
     }
-    pub fn repl_push(&mut self, c: char) { self.repl_buf.push(c); }
-    pub fn repl_backspace(&mut self) { self.repl_buf.pop(); }
-    pub fn repl_clear(&mut self) { self.repl_buf.clear(); }
 
     pub fn toggle_solo(&mut self, id: &str) {
         if !self.soloed.remove(id) {
@@ -395,6 +606,7 @@ mod tests {
         let t = p.add_track(daw_core::project::TrackType::Audio);
         p.audio_clips.push(daw_core::project::AudioClip {
             track: t, path: "take.wav".into(), start_sec, offset_sec: 0.0, len_sec: 4.0, gain: 1.0,
+            ..Default::default()
         });
         HeadlessState::from_project(p, None)
     }
@@ -435,6 +647,68 @@ mod tests {
         let c = clip(&st);
         assert!((c.start_sec - 2.5).abs() < 1e-9 && (c.offset_sec - 0.5).abs() < 1e-9 && (c.len_sec - 4.5).abs() < 1e-9,
             "trimmed once: {c:?}");
+    }
+
+    #[test]
+    fn audio_clip_musical_mapping_and_drag_align_across_tempo_ramp_scroll_and_zoom() {
+        use daw_core::project::TempoPoint;
+        let mut p = Project::default_project();
+        p.project.bpm = 120.0;
+        p.project.time_signature = [4, 4];
+        // Constant-tempo parity check first.
+        let st_const = HeadlessState::from_project(p.clone(), None);
+        let bar_w = 120.0f32;
+        let pps = bar_w / st_const.project.seconds_per_bar() as f32;
+        for sec in [0.0, 0.375, 2.0, 5.12345] {
+            let x = st_const.seconds_to_timeline_x(sec, bar_w);
+            assert!((x - (sec as f32) * pps).abs() < 1e-4, "constant-tempo pixel parity at {sec}s");
+            let back = st_const.timeline_x_to_seconds(f64::from(x), bar_w);
+            assert!((back - sec).abs() < 1e-6, "constant-tempo round trip at {sec}s");
+        }
+
+        // Tempo ramp: 120 BPM from bar 0..2, then ramp 120 -> 60 BPM across bars 2..4 (ticks 960..1920).
+        p.tempo_changes = vec![
+            TempoPoint { tick: 960, bpm: 120.0, ramp: false },
+            TempoPoint { tick: 1920, bpm: 60.0, ramp: true },
+        ];
+        p.audio_clips.push(daw_core::project::AudioClip {
+            track: "t1".into(),
+            path: "take.wav".into(),
+            start_sec: 4.0, // bar 2.0 exactly
+            offset_sec: 0.25,
+            len_sec: 3.0,
+            gain: 1.0,
+            ..Default::default()
+        });
+        let mut st = HeadlessState::from_project(p, None);
+        let zoom_bar_w = 180.0f32;
+        let left_x = st.seconds_to_timeline_x(4.0, zoom_bar_w);
+        let right_x = st.seconds_to_timeline_x(7.0, zoom_bar_w);
+        assert!((left_x - 2.0 * zoom_bar_w).abs() < 1e-4, "bar 2 starts at 2 * bar_w");
+        // In the ramp 120 -> 60 BPM, 3 seconds covers fewer bars than at 120 BPM (1.5 bars = 270 px).
+        assert!(right_x - left_x < 1.5 * zoom_bar_w - 10.0, "width={}", right_x - left_x);
+
+        // Sub-tick fractional round-trip across the ramp.
+        for sec in [4.00137, 5.4321, 7.89012] {
+            let x = st.seconds_to_timeline_x(sec, zoom_bar_w);
+            let back = st.timeline_x_to_seconds(f64::from(x), zoom_bar_w);
+            assert!((back - sec).abs() < 1e-5, "ramp round trip failed for {sec}: back={back}");
+        }
+
+        // Move across the ramp with nonzero scroll accounted for by timeline_x.
+        let anchor_x = f64::from(st.seconds_to_timeline_x(4.5, zoom_bar_w));
+        let dest_x = f64::from(st.seconds_to_timeline_x(6.25, zoom_bar_w));
+        st.drag_audio_clip_musical(0, AudioDragKind::Move, anchor_x, zoom_bar_w);
+        assert!(st.drag_audio_clip_musical(0, AudioDragKind::Move, dest_x, zoom_bar_w));
+        assert!((st.project.audio_clips[0].start_sec - (4.0 + 1.75)).abs() < 1e-5);
+        st.end_audio_drag();
+
+        // Trim end down below MIN_CLIP_SEC: clamps to MIN_CLIP_SEC cleanly.
+        let end_anchor = f64::from(st.seconds_to_timeline_x(8.75, zoom_bar_w));
+        let tiny_target = f64::from(st.seconds_to_timeline_x(4.0, zoom_bar_w));
+        st.drag_audio_clip_musical(0, AudioDragKind::CropEnd, end_anchor, zoom_bar_w);
+        st.drag_audio_clip_musical(0, AudioDragKind::CropEnd, tiny_target, zoom_bar_w);
+        assert!((st.project.audio_clips[0].len_sec - daw_core::project::MIN_CLIP_SEC).abs() < 1e-9);
     }
 
     #[test]
@@ -498,16 +772,13 @@ mod tests {
         let mut st = HeadlessState::from_project(Project::default_project(), None);
         assert!(!st.jam_mode);
         assert_eq!(st.status, "");
-        assert_eq!(st.repl_buf, "");
+        assert_eq!(st.snap_grid, SnapGrid::Quarter);
         st.set_status("saved");
         assert_eq!(st.status, "saved");
         st.toggle_jam();
         assert!(st.jam_mode);
-        st.repl_push('c');
-        st.repl_push('4');
-        assert_eq!(st.repl_buf, "c4");
-        st.repl_backspace();
-        assert_eq!(st.repl_buf, "c");
+        st.snap_grid = st.snap_grid.next();
+        assert_eq!(st.snap_grid, SnapGrid::Bar);
     }
 
     #[test]

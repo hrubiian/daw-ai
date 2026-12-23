@@ -3,23 +3,114 @@ use super::comments::CommentLocation;
 
 struct TimelineScrollDrag;
 
+/// Visible track interval derived once per frame from variable row heights,
+/// vertical scroll offset, and viewport height (shared across headers & lanes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct VisibleTrackWindow {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) top_spacer_h: f32,
+    pub(super) bottom_spacer_h: f32,
+    pub(super) total_h: f32,
+}
+
+pub(super) fn compute_visible_track_window(
+    heights: &[f32],
+    scroll_y: f32,
+    viewport_h: f32,
+) -> VisibleTrackWindow {
+    let total_h: f32 = heights.iter().copied().sum();
+    if heights.is_empty() {
+        return VisibleTrackWindow {
+            start: 0,
+            end: 0,
+            top_spacer_h: 0.0,
+            bottom_spacer_h: 0.0,
+            total_h: 0.0,
+        };
+    }
+    let y0 = scroll_y.max(0.0);
+    let y1 = y0 + viewport_h.max(1.0);
+    let mut cum = 0.0f32;
+    let mut first_vis = heights.len();
+    let mut last_vis = 0usize;
+    for (i, &h) in heights.iter().enumerate() {
+        let row_top = cum;
+        let row_bot = cum + h;
+        cum = row_bot;
+        if row_bot > y0 && row_top < y1 {
+            if first_vis == heights.len() {
+                first_vis = i;
+            }
+            last_vis = i + 1;
+        }
+    }
+    if first_vis == heights.len() {
+        first_vis = heights.len() - 1;
+        last_vis = heights.len();
+    }
+    // One row of overscan above and below so drags across edges & wheel scrolls stay smooth.
+    let start = first_vis.saturating_sub(1);
+    let end = (last_vis + 1).min(heights.len());
+    let top_spacer_h: f32 = heights[..start].iter().copied().sum();
+    let bottom_spacer_h: f32 = heights[end..].iter().copied().sum();
+    VisibleTrackWindow {
+        start,
+        end,
+        top_spacer_h,
+        bottom_spacer_h,
+        total_h,
+    }
+}
+
 impl DawView {
-    /// One drag event on audio clip `idx` at cursor x `mouse_x`: snapshot
-    /// for undo when the drag starts, place the clip from its anchor (see
-    /// `HeadlessState::drag_audio_clip`) and push the edit live.
-    fn drag_audio_clip(&mut self, idx: usize, kind: AudioDragKind, mouse_x: f32, pps: f32, cx: &mut Context<Self>) {
+    pub(super) fn visible_track_window(&self, viewport_h: f32) -> VisibleTrackWindow {
+        let heights: Vec<f32> = self
+            .st
+            .project
+            .tracks
+            .iter()
+            .map(|t| self.track_h(&t.id))
+            .collect();
+        compute_visible_track_window(&heights, self.st.arrange_scroll_y, viewport_h)
+    }
+    /// One drag event on audio clip `idx` at window x `mouse_x`: snapshot for
+    /// undo when the drag starts, map pointer through musical time (scroll and
+    /// zoom aware), place the clip from its anchor, and push the edit live.
+    fn drag_audio_clip(
+        &mut self,
+        idx: usize,
+        kind: AudioDragKind,
+        mouse_x: f32,
+        bypass_snap: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.st.is_audio_drag(idx, kind) {
-            let label = if kind == AudioDragKind::Move { "move audio clip" } else { "crop clip" };
+            let label = match kind {
+                AudioDragKind::Move => "move audio clip",
+                AudioDragKind::CropStart | AudioDragKind::CropEnd => "crop clip",
+                AudioDragKind::StretchEnd => "stretch clip",
+            };
             self.undo.record(label, &self.st.project);
         }
-        if self.st.drag_audio_clip(idx, kind, mouse_x, pps) {
+        let timeline_x =
+            f64::from(mouse_x - self.st.track_header_w) + f64::from(self.st.arrange_scroll_x);
+        let bw = self.bar_w();
+        if self
+            .st
+            .drag_audio_clip_musical_snapped(idx, kind, timeline_x, bw, bypass_snap)
+        {
             self.push_live();
             cx.notify();
         }
     }
 
     pub(super) fn track_h(&self, id: &str) -> f32 {
-        self.st.track_heights.get(id).copied().unwrap_or(TRACK_H)
+        self.st
+            .track_heights
+            .get(id)
+            .copied()
+            .unwrap_or(self.st.default_track_h)
     }
 
     /// Effective per-bar pixel width at the current zoom (clamped).
@@ -28,7 +119,8 @@ impl DawView {
     }
 
     fn timeline_bar_at_x(&self, x: gpui::Pixels) -> f64 {
-        let timeline_x = f64::from(f32::from(x) - TRACK_HEADER_W) + f64::from(self.st.arrange_scroll_x);
+        let timeline_x = f64::from(f32::from(x) - self.st.track_header_w)
+            + f64::from(self.st.arrange_scroll_x);
         timeline_x / f64::from(self.bar_w())
     }
 
@@ -44,9 +136,10 @@ impl DawView {
 
     /// Visible height of the track lanes below the ruler.
     pub(super) fn tracks_vis_h(&self, window_h: f32) -> f32 {
+        let effective_h = (window_h - self.jam_hud.panel_height()).max(0.);
         let banner = if self.sf2_missing { SOUNDFONT_BANNER_H } else { 0. };
-        let layout = layout::PanelLayout::new(window_h, &self.st, self.sf2_missing);
-        (window_h - ARRANGE_CHROME_H - banner - layout.bottom_height()).max(0.)
+        let layout = layout::PanelLayout::new(effective_h, &self.st, self.sf2_missing);
+        (effective_h - ARRANGE_CHROME_H - banner - layout.bottom_height()).max(0.)
     }
 
     /// Largest valid vertical scroll offset: content taller than the viewport,
@@ -89,9 +182,13 @@ impl DawView {
     fn timeline_wheel(&mut self, event: &gpui::ScrollWheelEvent, window: &Window, over_ruler: bool) {
         let delta = event.delta.pixel_delta(px(48.));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-        if event.control {
+        if event.control && event.shift {
+            if dy != 0. {
+                self.adjust_global_track_height(if dy > 0. { 8.0 } else { -8.0 });
+            }
+        } else if event.control {
             if dy == 0. { return; }
-            let mouse_x = (f32::from(event.position.x) - TRACK_HEADER_W)
+            let mouse_x = (f32::from(event.position.x) - self.st.track_header_w)
                 .clamp(0., self.timeline_width(window));
             let bar = (self.st.arrange_scroll_x + mouse_x) / self.bar_w();
             let factor = if dy > 0. { 1.1 } else { 1. / 1.1 };
@@ -144,7 +241,7 @@ impl DawView {
                 .absolute().top(px(3.)).left(px(left)).w(px(thumb)).h(px(9.))
                 .rounded_full().bg(rgb(theme.text_dim)))
             .on_mouse_down(Left, cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                let x = f32::from(event.position.x) - TRACK_HEADER_W;
+                let x = f32::from(event.position.x) - this.st.track_header_w;
                 let within_thumb = x - left;
                 this.timeline_scroll_grab = Some(if (0.0..=thumb).contains(&within_thumb) {
                     within_thumb
@@ -163,13 +260,18 @@ impl DawView {
             .on_mouse_up_out(Left, cx.listener(|this, _, _, _| this.timeline_scroll_grab = None))
     }
 
-    /// The track header column: one row per track with select / mute / solo /
-    /// volume / pan steppers / instrument label.
-    pub(super) fn track_headers(&self, cx: &mut Context<Self>) -> gpui::Div {
+    /// The track header column: one row per visible track (plus one row of overscan)
+    /// with select / mute / solo / volume / pan steppers / instrument label.
+    pub(super) fn track_headers(
+        &self,
+        win: VisibleTrackWindow,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let theme = self.theme();
         let accent = self.accent();
         let selected = self.st.selected_track.clone();
-        let rows: Vec<_> = self.st.project.tracks.iter().enumerate().map(|(ti, t)| {
+        let rows: Vec<_> = (win.start..win.end).map(|ti| {
+            let t = &self.st.project.tracks[ti];
             let id = t.id.clone();
             let is_sel = selected.as_deref() == Some(id.as_str());
             let muted = t.muted;
@@ -318,7 +420,8 @@ impl DawView {
                                 .flex_1().min_w(px(0.)).truncate().text_color(rgb(instr_color)).child(instr))
                         )
                 )
-                // Bottom-edge resize handle: dragging it adjusts this track's height.
+                // Bottom-edge resize handle: dragging adjusts this track's height;
+                // double-click resets it to the default track height.
                 .child(
                     div()
                         .id(SharedString::from(format!("rzh-{id}")))
@@ -326,24 +429,37 @@ impl DawView {
                         .bottom_0()
                         .left_0()
                         .right_0()
-                        .h(px(4.))
-                        .cursor_pointer()
+                        .h(px(6.))
+                        .cursor(gpui::CursorStyle::ResizeUpDown)
                         .bg(rgb(theme.border))
+                        .hover(move |s| s.bg(rgb(accent)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| TextTooltip {
+                                theme,
+                                text: "Drag to resize track height · Double-click to reset".into(),
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, e: &gpui::ClickEvent, _w, cx| {
+                                cx.stop_propagation();
+                                if e.click_count() >= 2 {
+                                    this.st.track_heights.remove(&id);
+                                    cx.notify();
+                                }
+                            }
+                        }))
                         .on_drag(TrackResize { track: id.clone() }, |_, _, _, cx| cx.new(|_| EmptyDrag))
                         .on_drag_move(cx.listener({
                             let id = id.clone();
                             move |this, e: &DragMoveEvent<TrackResize>, _w, cx| {
-                                // Only the track actually being dragged resizes (the move
-                                // event fires for every TrackResize handler).
                                 let dragged = { e.drag(cx).track.clone() };
                                 if dragged != id { return; }
-                                // Make this track's bottom follow the cursor: new_h =
-                                // cur_h + (mouse_y - handle_top_y). The handle re-renders
-                                // at the new bottom each frame, so it converges.
                                 let handle_y = f32::from(e.bounds.origin.y);
                                 let mouse_y = f32::from(e.event.position.y);
                                 let cur = this.track_h(&id);
-                                let new = (cur + (mouse_y - handle_y)).clamp(TRACK_H, 220.0);
+                                let new = (cur + (mouse_y - handle_y)).clamp(44.0, 260.0);
                                 this.st.track_heights.insert(id.clone(), new);
                                 cx.notify();
                             }
@@ -352,18 +468,69 @@ impl DawView {
         }).collect();
 
         let scroll_y = self.st.arrange_scroll_y;
+        let header_w = self.st.track_header_w;
         div()
+            .relative()
             .flex()
             .flex_col()
-            .w(px(TRACK_HEADER_W))
+            .w(px(header_w))
             .flex_shrink_0()
             .overflow_hidden()
             .bg(rgb(theme.panel))
             // Top spacer aligns header rows with the timeline lanes (below the ruler);
-            // it stays pinned while the rows below scroll.
-            .child(div().h(px(RULER_H + LOOP_LANE_H)).flex_shrink_0()
-                .px_2().flex().items_center().text_size(px(12.)).text_color(rgb(theme.text_dim))
-                .border_b_1().border_color(rgb(theme.border)).child("TRACKS  ·  double-click a name to rename"))
+            // includes global Track Height zoom controls (− / +).
+            .child(
+                div()
+                    .h(px(RULER_H + LOOP_LANE_H))
+                    .flex_shrink_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.text_dim))
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child("TRACKS  ·  double-click to rename"),
+                    )
+                    .child(
+                        header_group()
+                            .child(div().text_size(px(10.)).child("Height"))
+                            .child(
+                                theme
+                                    .cell_btn_with_help(
+                                        "trk-h-down",
+                                        "−",
+                                        false,
+                                        theme.panel_alt,
+                                        "Decrease all track heights (Ctrl+Shift+Wheel)".into(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_global_track_height(-12.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                theme
+                                    .cell_btn_with_help(
+                                        "trk-h-up",
+                                        "+",
+                                        false,
+                                        theme.panel_alt,
+                                        "Increase all track heights (Ctrl+Shift+Wheel)".into(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_global_track_height(12.0);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
             // Scrollable rows: a bounded viewport that clips, with the row stack
             // shifted up by `arrange_scroll_y`. Vertical wheel drives the shared
             // offset (the arrange lanes read the same value, staying in sync).
@@ -371,21 +538,77 @@ impl DawView {
                 track_viewport()
                     .id("track-rows")
                     .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, w, cx| {
-                        this.scroll_tracks(f32::from(e.delta.pixel_delta(px(48.)).y), w);
+                        let dy = f32::from(e.delta.pixel_delta(px(48.)).y);
+                        if e.control && e.shift {
+                            if dy != 0. {
+                                this.adjust_global_track_height(if dy > 0. { 8.0 } else { -8.0 });
+                            }
+                        } else {
+                            this.scroll_tracks(dy, w);
+                        }
                         cx.notify();
                     }))
                     .child(
-                        scroll_document(TRACK_HEADER_W, self.tracks_content_h(), 0.0, scroll_y)
-                            .children(rows),
+                        scroll_document(header_w, win.total_h, 0.0, scroll_y)
+                            .children((win.top_spacer_h > 0.0).then(|| div().h(px(win.top_spacer_h)).flex_shrink_0()))
+                            .children(rows)
+                            .children((win.bottom_spacer_h > 0.0).then(|| div().h(px(win.bottom_spacer_h)).flex_shrink_0())),
                     ),
             )
-            .child(div().h(px(ARRANGE_SCROLLBAR_H)).flex_shrink_0()
-                .border_t_1().border_color(rgb(theme.border)))
+            .child(
+                div()
+                    .h(px(ARRANGE_SCROLLBAR_H))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(theme.border)),
+            )
+            // Draggable vertical splitter on the right edge to resize track header column width.
+            .child(
+                div()
+                    .id("rz-track-headers")
+                    .debug_selector(|| "rz-track-headers".into())
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(5.))
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .bg(rgb(theme.border))
+                    .hover(move |s| s.bg(rgb(accent)))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| TextTooltip {
+                            theme,
+                            text: "Drag to resize track header column · Double-click to reset".into(),
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if e.click_count() >= 2 {
+                            this.st.track_header_w = TRACK_HEADER_W;
+                            cx.notify();
+                        }
+                    }))
+                    .on_drag(TrackHeaderResize, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<TrackHeaderResize>, _, cx| {
+                        let next = f32::from(e.event.position.x).clamp(260.0, 540.0);
+                        if (this.st.track_header_w - next).abs() > 0.5 {
+                            this.st.track_header_w = next;
+                            cx.notify();
+                        }
+                    })),
+            )
     }
 
-    /// The arrangement timeline: a clickable bar ruler, one lane per track with
-    /// clip blocks from the project's arrangement, and a continuous green playhead.
-    pub(super) fn timeline(&self, cx: &mut Context<Self>, vis_w: f32) -> gpui::Div {
+    /// The arrangement timeline: a clickable bar ruler, one lane per visible track
+    /// (plus one row of overscan) with clip blocks from the project's arrangement,
+    /// and a continuous green playhead.
+    pub(super) fn timeline(
+        &self,
+        win: VisibleTrackWindow,
+        cx: &mut Context<Self>,
+        vis_w: f32,
+    ) -> gpui::Div {
         let theme = self.theme();
         let accent = self.accent();
         let bars = self.timeline_bars(vis_w);
@@ -394,9 +617,7 @@ impl DawView {
         let bpb = self.st.project.beats_per_bar();
         let meter_beat_ticks = self.st.project.ticks_per_meter_beat();
         let spb_steps = self.st.project.steps_per_bar();
-        let bar_seconds = self.st.project.seconds_per_bar();
         let bw = self.bar_w();
-        let pps = (bw as f64 / bar_seconds) as f32; // pixels per second
         let scroll_x = self.st.arrange_scroll_x;
         let playhead_x = self.st.playhead() as f32
             / tpb_u32 as f32 * bw - scroll_x;
@@ -490,33 +711,66 @@ impl DawView {
             }));
 
         let tpb = tpb_u32 as f32;
-        // One lane per track; clip blocks span their bars (in document flow), empty
-        // bars are grid cells. A clip's sub-bar `offset_ticks` is shown as a small
+        // Index patterns by ID and group placements/audio clips by visible track once
+        // in original arrangement order so lane building is O(visible tracks + clips).
+        let pattern_by_id: std::collections::HashMap<&str, &daw_core::project::Pattern> = self
+            .st
+            .project
+            .patterns
+            .iter()
+            .map(|p| (p.id(), p))
+            .collect();
+        let mut placements_by_track: std::collections::HashMap<
+            &str,
+            Vec<&daw_core::project::ArrangementSlot>,
+        > = std::collections::HashMap::with_capacity(win.end.saturating_sub(win.start));
+        let mut audio_by_track: std::collections::HashMap<
+            &str,
+            Vec<(usize, &daw_core::project::AudioClip)>,
+        > = std::collections::HashMap::with_capacity(win.end.saturating_sub(win.start));
+        for ti in win.start..win.end {
+            let tid = self.st.project.tracks[ti].id.as_str();
+            placements_by_track.insert(tid, Vec::new());
+            audio_by_track.insert(tid, Vec::new());
+        }
+        for slot in &self.st.project.arrangement {
+            if let Some(list) = placements_by_track.get_mut(slot.track.as_str()) {
+                list.push(slot);
+            }
+        }
+        for (idx, clip) in self.st.project.audio_clips.iter().enumerate() {
+            if let Some(list) = audio_by_track.get_mut(clip.track.as_str()) {
+                list.push((idx, clip));
+            }
+        }
+
+        // One lane per visible track; clip blocks span their bars (in document flow),
+        // empty bars are grid cells. A clip's sub-bar `offset_ticks` is shown as a small
         // left margin so off-grid starts are visible; the engine plays the true
         // offset regardless.
-        let lanes = self.st.project.tracks.iter().enumerate().map(|(ti, t)| {
+        let lanes: Vec<_> = (win.start..win.end).map(|ti| {
+            let t = &self.st.project.tracks[ti];
             let color = clip_color(ti);
             let th = self.track_h(&t.id);
-            // (bar, offset_ticks, span_bars, pattern_name, pattern_id)
-            let blocks: Vec<(u32, u32, u32, String, String)> = self
-                .st
-                .project
-                .arrangement
-                .iter()
-                .filter(|s| s.track == t.id)
-                .filter_map(|s| {
-                    let pat = self.st.project.patterns.iter().find(|p| p.id() == s.pattern)?;
-                    let span = s.len_bars.unwrap_or_else(|| pat.bars_in(spb_steps).max(1)).max(1);
-                    Some((s.bar, s.offset_ticks, span, pat.name().to_string(), s.pattern.clone()))
-                })
-                .collect();
+            // (bar, offset_ticks, span_bars, pattern_name, pattern_id, &Pattern)
+            let blocks: Vec<(u32, u32, u32, &str, &str, &daw_core::project::Pattern)> =
+                placements_by_track
+                    .get(t.id.as_str())
+                    .into_iter()
+                    .flat_map(|slots| slots.iter().copied())
+                    .filter_map(|s| {
+                        let pat = *pattern_by_id.get(s.pattern.as_str())?;
+                        let span = s.len_bars.unwrap_or_else(|| pat.bars_in(spb_steps).max(1)).max(1);
+                        Some((s.bar, s.offset_ticks, span, pat.name(), s.pattern.as_str(), pat))
+                    })
+                    .collect();
 
             let tid = t.id.clone();
             // Start at the first visible bar, but back up to the start of any clip
             // that straddles it so a clip extending into view still renders.
             let start_bar = blocks.iter()
-                .find(|(s, _, span, _, _)| *s <= first_bar && first_bar < *s + *span)
-                .map(|(s, _, _, _, _)| *s)
+                .find(|(s, _, span, _, _, _)| *s <= first_bar && first_bar < *s + *span)
+                .map(|(s, _, _, _, _, _)| *s)
                 .unwrap_or(first_bar);
             let mut cells: Vec<gpui::AnyElement> = Vec::new();
             if start_bar > 0 {
@@ -524,7 +778,11 @@ impl DawView {
             }
             let mut bar = start_bar;
             while bar < last_bar {
-                if let Some((_start, coff, span, name, pid)) = blocks.iter().find(|(s, _, _, _, _)| *s == bar).cloned() {
+                if let Some((_start, coff, span, name_str, pid_str, pat)) =
+                    blocks.iter().find(|(s, _, _, _, _, _)| *s == bar).copied()
+                {
+                    let name = name_str.to_string();
+                    let pid = pid_str.to_string();
                     let tid_c = tid.clone();
                     let tid_x = tid.clone();
                     let tid_cyc = tid.clone();
@@ -555,19 +813,15 @@ impl DawView {
                             // Mini content preview (absolute underlay; the
                             // name + buttons row paints on top).
                             .child({
-                                let marks = self
-                                    .st
-                                    .project
-                                    .patterns
-                                    .iter()
-                                    .find(|p| p.id() == pid)
-                                    .map(|p| {
-                                        // Clip-local x of the visible timeline window.
-                                        let clip_x = bar as f32 * bw + off_px;
-                                        clip_preview_marks_in(p, bw * span as f32, th - 8.0, span * tpb_u32,
-                                            scroll_x - clip_x - 16.0, scroll_x - clip_x + vis_w + 16.0)
-                                    })
-                                    .unwrap_or_default();
+                                let clip_x = bar as f32 * bw + off_px;
+                                let marks = clip_preview_marks_in(
+                                    pat,
+                                    bw * span as f32,
+                                    th - 8.0,
+                                    span * tpb_u32,
+                                    scroll_x - clip_x - 16.0,
+                                    scroll_x - clip_x + vis_w + 16.0,
+                                );
                                 div().absolute().inset_0().children(marks.into_iter().map(|(x, y, w, h)| {
                                     div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded_sm().bg(rgb(theme.bg))
                                 }))
@@ -705,29 +959,60 @@ impl DawView {
                 }
             }
 
-            let audio_blocks: Vec<gpui::AnyElement> = self.st.project.audio_clips.iter().enumerate()
-                .filter(|(_, c)| c.track == t.id)
+            let audio_blocks: Vec<gpui::AnyElement> = audio_by_track
+                .get(t.id.as_str())
+                .into_iter()
+                .flat_map(|clips| clips.iter().copied())
                 // skip clips entirely outside the visible scroll window
                 .filter(|(_, c)| {
-                    let left = (c.start_sec as f32) * pps;
-                    let right = left + ((c.len_sec as f32) * pps).max(2.0);
+                    let left = self.st.seconds_to_timeline_x(c.start_sec, bw);
+                    let right = self.st.seconds_to_timeline_x(c.start_sec + c.len_sec, bw).max(left + 2.0);
                     right >= scroll_x && left <= scroll_x + vis_w
                 })
                 .map(|(idx, c)| {
-                    let left  = (c.start_sec as f32) * pps;
-                    let width = ((c.len_sec as f32) * pps).max(2.0);
+                    let left = self.st.seconds_to_timeline_x(c.start_sec, bw);
+                    let right = self.st.seconds_to_timeline_x(c.start_sec + c.len_sec, bw);
+                    let width = (right - left).max(2.0);
                     let h = th - 8.0;
                     let dur = self.st.peaks_dur_cache.get(&c.path).copied()
-                        .unwrap_or(c.offset_sec + c.len_sec);
-                    let start_frac = if dur > 0.0 { c.offset_sec / dur } else { 0.0 };
-                    let end_frac   = if dur > 0.0 { (c.offset_sec + c.len_sec) / dur } else { 1.0 };
+                        .unwrap_or(c.offset_sec + c.len_sec * f64::from(c.effective_rate()));
+                    let rate = c.effective_rate();
+                    let src_span = c.len_sec * f64::from(rate);
                     let cols = ((width / 2.0) as usize).clamp(1, 400);
-                    let mags = match self.st.peaks_cache.get(&c.path) {
-                        Some(pk) => waveform_columns(pk, start_frac, end_frac, cols),
+                    let mut mags = match self.st.peaks_cache.get(&c.path) {
+                        Some(pk) => {
+                            if self.st.project.tempo_changes.is_empty() {
+                                let start_frac = if dur > 0.0 { c.offset_sec / dur } else { 0.0 };
+                                let end_frac = if dur > 0.0 { (c.offset_sec + src_span) / dur } else { 1.0 };
+                                waveform_columns(pk, start_frac, end_frac, cols)
+                            } else {
+                                waveform_columns_mapped(
+                                    pk,
+                                    dur,
+                                    c.offset_sec,
+                                    c.start_sec,
+                                    src_span,
+                                    left,
+                                    width,
+                                    cols,
+                                    |x| self.st.timeline_x_to_seconds(x, bw),
+                                )
+                            }
+                        }
                         None => Vec::new(),
                     };
+                    if c.reversed {
+                        mags.reverse();
+                    }
                     let name = std::path::Path::new(&c.path).file_name()
                         .map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let selected = self.st.selected_audio_clip == Some(idx);
+                    let rate_badge = ((rate - 1.0).abs() > 0.01).then(|| {
+                        format!(
+                            "{rate:.2}× {}",
+                            if c.preserve_pitch { "Pitch" } else { "Tape" }
+                        )
+                    });
                     div()
                         .id(SharedString::from(format!("aclip-{idx}")))
                         .debug_selector(|| format!("aclip-{idx}"))
@@ -738,22 +1023,38 @@ impl DawView {
                         .h(px(h))
                         .rounded_md()
                         .bg(rgb(theme.panel_alt))
-                        .border_1()
-                        .border_color(rgb(theme.border))
+                        .when(selected, |d| d.border_2().border_color(rgb(accent)))
+                        .when(!selected, |d| d.border_1().border_color(rgb(theme.border)))
                         .overflow_hidden()
                         .cursor_pointer()
-                        // Every press starts a fresh drag anchor (the edge
-                        // handles' presses bubble here too).
-                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.st.end_audio_drag()))
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, _| {
+                            this.st.end_audio_drag();
+                        }))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.select_audio_clip(idx);
+                            this.clip_context_menu = Some((idx, ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            this.select_audio_clip(idx);
                             this.seek_at_timeline_x(event.position().x);
+                            if event.click_count() >= 2 {
+                                this.st.active_dock = DockTab::Clip;
+                                this.st.arrange_full = false;
+                            }
                             cx.notify();
                         }))
                         .on_drag(AudioMove { idx }, |_, _, _, cx| cx.new(|_| EmptyDrag))
                         .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<AudioMove>, _w, cx| {
-                            // Only the dragged clip moves (fires for every AudioMove handler).
                             if e.drag(cx).idx != idx { return; }
-                            this.drag_audio_clip(idx, AudioDragKind::Move, f32::from(e.event.position.x), pps, cx);
+                            this.drag_audio_clip(
+                                idx,
+                                AudioDragKind::Move,
+                                f32::from(e.event.position.x),
+                                e.event.modifiers.alt,
+                                cx,
+                            );
                         }))
                         .child(
                             div().absolute().inset_0().flex().items_center()
@@ -761,42 +1062,127 @@ impl DawView {
                                     div().w(px(1.)).h(px((m * h).max(1.0))).mr(px(1.)).bg(rgb(accent))
                                 ))
                         )
-                        .child(div().absolute().top_0().left_0().px_1().text_color(rgb(theme.text)).child(name))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(7.))
+                                .right(px(20.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .text_size(px(10.))
+                                .child(div().truncate().text_color(rgb(theme.text)).child(name))
+                                .children(c.reversed.then(|| {
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .flex_shrink_0()
+                                        .bg(rgb(accent))
+                                        .text_color(rgb(theme::contrast_text(accent)))
+                                        .child("⇄ REV")
+                                }))
+                                .children(rate_badge.map(|badge| {
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .flex_shrink_0()
+                                        .bg(rgb(theme.bg))
+                                        .text_color(rgb(theme.text))
+                                        .child(badge)
+                                })),
+                        )
                         .child(
                             div().id(SharedString::from(format!("aclipx-{idx}")))
-                                .absolute().top_0().right_0().px_1().cursor_pointer()
+                                .absolute().top_0().right(px(6.)).px_1().cursor_pointer()
                                 .text_color(rgb(theme.text)).child("✕")
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
-                                    this.undo.record("remove audio clip", &this.st.project);
-                                    this.st.project.remove_audio_clip(idx);
-                                    this.push_live();
+                                    cx.stop_propagation();
+                                    this.delete_audio_clip(idx);
                                     cx.notify();
                                 }))
                         )
+                        // Left crop handle
                         .child(
                             div()
                                 .id(SharedString::from(format!("acl-{idx}")))
                                 .absolute().top_0().left_0().bottom_0()
                                 .w(px(6.))
-                                .cursor_pointer()
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
                                 .bg(rgb(theme.border))
+                                .hover(move |s| s.bg(rgb(accent)))
+                                .tooltip(move |_, cx| cx.new(|_| TextTooltip {
+                                    theme,
+                                    text: "Drag to crop clip start · Hold Alt to bypass snap".into(),
+                                }).into())
                                 .on_drag(AudioCropL { idx }, |_, _, _, cx| cx.new(|_| EmptyDrag))
                                 .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<AudioCropL>, _w, cx| {
                                     if e.drag(cx).idx != idx { return; }
-                                    this.drag_audio_clip(idx, AudioDragKind::CropStart, f32::from(e.event.position.x), pps, cx);
+                                    this.drag_audio_clip(
+                                        idx,
+                                        AudioDragKind::CropStart,
+                                        f32::from(e.event.position.x),
+                                        e.event.modifiers.alt,
+                                        cx,
+                                    );
                                 }))
                         )
+                        // Right crop handle (Shift+drag stretches instead of cropping)
                         .child(
                             div()
                                 .id(SharedString::from(format!("acr-{idx}")))
-                                .absolute().top_0().right_0().bottom_0()
+                                .absolute().top_0().right_0().bottom(px(14.))
                                 .w(px(6.))
-                                .cursor_pointer()
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
                                 .bg(rgb(theme.border))
+                                .hover(move |s| s.bg(rgb(accent)))
+                                .tooltip(move |_, cx| cx.new(|_| TextTooltip {
+                                    theme,
+                                    text: "Drag to crop end · Shift+drag to squeeze/expand · Alt bypasses snap".into(),
+                                }).into())
                                 .on_drag(AudioCropR { idx }, |_, _, _, cx| cx.new(|_| EmptyDrag))
                                 .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<AudioCropR>, _w, cx| {
                                     if e.drag(cx).idx != idx { return; }
-                                    this.drag_audio_clip(idx, AudioDragKind::CropEnd, f32::from(e.event.position.x), pps, cx);
+                                    let kind = if e.event.modifiers.shift {
+                                        AudioDragKind::StretchEnd
+                                    } else {
+                                        AudioDragKind::CropEnd
+                                    };
+                                    this.drag_audio_clip(
+                                        idx,
+                                        kind,
+                                        f32::from(e.event.position.x),
+                                        e.event.modifiers.alt,
+                                        cx,
+                                    );
+                                }))
+                        )
+                        // Bottom-right dedicated time-stretch (squeeze/expand) handle
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("acs-{idx}")))
+                                .debug_selector(move || format!("acs-{idx}"))
+                                .absolute().bottom_0().right_0()
+                                .w(px(10.)).h(px(14.))
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                .bg(rgb(accent))
+                                .opacity(0.8)
+                                .hover(|s| s.opacity(1.0))
+                                .tooltip(move |_, cx| cx.new(|_| TextTooltip {
+                                    theme,
+                                    text: "Drag to squeeze (shrink) or expand (stretch) clip · Right-click for Pitch/Tape mode".into(),
+                                }).into())
+                                .on_drag(AudioStretchR { idx }, |_, _, _, cx| cx.new(|_| EmptyDrag))
+                                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<AudioStretchR>, _w, cx| {
+                                    if e.drag(cx).idx != idx { return; }
+                                    this.drag_audio_clip(
+                                        idx,
+                                        AudioDragKind::StretchEnd,
+                                        f32::from(e.event.position.x),
+                                        e.event.modifiers.alt,
+                                        cx,
+                                    );
                                 }))
                         )
                         .into_any_element()
@@ -832,7 +1218,7 @@ impl DawView {
                             &comment.text, pin_width, cx,
                         )))
                 }))
-        });
+        }).collect();
 
         // Shift the document within stationary viewports so the ruler, lanes
         // and headers stay aligned during horizontal and vertical scrolling.
@@ -871,8 +1257,12 @@ impl DawView {
                     )
                     .child(
                         track_viewport()
-                            .child(scroll_document(document_w, self.tracks_content_h(), scroll_x, scroll_y)
-                                .children(lanes)),
+                            .child(
+                                scroll_document(document_w, win.total_h, scroll_x, scroll_y)
+                                    .children((win.top_spacer_h > 0.0).then(|| div().h(px(win.top_spacer_h)).flex_shrink_0()))
+                                    .children(lanes)
+                                    .children((win.bottom_spacer_h > 0.0).then(|| div().h(px(win.bottom_spacer_h)).flex_shrink_0())),
+                            ),
                     )
                     // Paint above the clips in viewport coordinates: horizontal
                     // scrolling and zoom affect x, while vertical track scrolling
@@ -888,5 +1278,96 @@ impl DawView {
                     ),
             )
             .child(self.timeline_scrollbar(vis_w, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_track_window_handles_variable_heights_scroll_overscan_and_narrow_viewports() {
+        let heights: Vec<f32> = (0..24).map(|i| if i % 4 == 0 { 120.0 } else { TRACK_H }).collect();
+        let total: f32 = heights.iter().sum();
+
+        // Top of 24-track list with 200 px viewport builds far fewer than 24 rows, preserving total height.
+        let top = compute_visible_track_window(&heights, 0.0, 200.0);
+        assert_eq!(top.start, 0);
+        assert!(top.end < 10, "expected virtualized window at top, got {top:?}");
+        assert_eq!(top.top_spacer_h, 0.0);
+        let vis_h: f32 = heights[top.start..top.end].iter().sum();
+        assert!((top.top_spacer_h + vis_h + top.bottom_spacer_h - total).abs() < 1e-3);
+
+        // Middle scroll includes 1 row of overscan above and below and keeps spacer sum exact.
+        let mid = compute_visible_track_window(&heights, 650.0, 180.0);
+        assert!(mid.start > 0 && mid.end < 24, "{mid:?}");
+        let mid_vis_h: f32 = heights[mid.start..mid.end].iter().sum();
+        assert!((mid.top_spacer_h + mid_vis_h + mid.bottom_spacer_h - total).abs() < 1e-3);
+
+        // Bottom scroll reaches row 23 and has zero bottom spacer.
+        let bot = compute_visible_track_window(&heights, total - 150.0, 150.0);
+        assert_eq!(bot.end, 24);
+        assert_eq!(bot.bottom_spacer_h, 0.0);
+        assert!(bot.start > 15, "{bot:?}");
+
+        // Very narrow/short viewport (10 px) and out-of-range scroll still return valid non-empty window.
+        let tiny = compute_visible_track_window(&heights, 999_999.0, 10.0);
+        assert_eq!(tiny.end, 24);
+        assert!(tiny.start <= 23);
+    }
+
+    #[gpui::test]
+    fn arrangement_virtualizes_24_tracks_and_preserves_clips_across_scroll_and_resize(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, _commands, _audio) = Host::headless();
+        let mut project = Project::default_project();
+        for i in 2..24 {
+            let tid = project.add_track(daw_core::project::TrackType::Melodic);
+            project.arrangement.push(daw_core::project::ArrangementSlot {
+                track: tid.clone(),
+                pattern: "p2".into(),
+                bar: 0,
+                len_bars: Some(8),
+                offset_ticks: if i == 23 { 120 } else { 0 },
+                gain: 1.0,
+            });
+        }
+        let last_tid = project.tracks[23].id.clone();
+        assert_eq!(last_tid, "t24");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, project, None, String::new(), cx);
+            v.sf2_missing = false;
+            v.st.mixer_open = true;
+            v
+        });
+        cx.simulate_resize(size(px(900.), px(620.)));
+        cx.run_until_parked();
+
+        // At scroll_y = 0, top clip is built and bottom track 23 clip is virtualized away.
+        let win_top = view.read_with(cx, |v, _| v.visible_track_window(220.0));
+        assert!(win_top.end - win_top.start < 12, "expected <12 constructed rows, got {win_top:?}");
+        assert!(cx.debug_bounds("clip-t1-0").is_some());
+        assert!(cx.debug_bounds("clip-t24-0").is_none());
+
+        // Scroll horizontally into bar 2 (clip starting left of view at bar 0 still renders)
+        // and vertically to the bottom so the 24th track's clip appears while t1 hides.
+        view.update(cx, |v, cx| {
+            v.st.arrange_scroll_x = v.bar_w() * 2.0;
+            v.st.arrange_scroll_y = 10_000.0;
+            v.st.select_track(&last_tid);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("clip-t24-0").is_some(),
+            "last track's clip starting left of view must render after bottom scroll"
+        );
+        let win_bot = view.read_with(cx, |v, _| v.visible_track_window(220.0));
+        assert!(win_bot.start > 10 && win_bot.end == 24, "top tracks must be outside constructed range: {win_bot:?}");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.st.selected_track.clone()),
+            Some(last_tid)
+        );
     }
 }

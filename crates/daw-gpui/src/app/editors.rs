@@ -68,7 +68,7 @@ impl DawView {
             DockTab::Sequencer => self.sequencer_editor(cx),
             DockTab::PianoRoll => self.piano_roll_editor(cx),
             DockTab::Fx => self.effects_panel(cx, false),
-            DockTab::Code => self.code_editor(cx),
+            DockTab::Clip => self.audio_clip_editor(cx),
         };
 
         div()
@@ -773,89 +773,415 @@ impl DawView {
             }))
     }
 
-    pub(super) fn code_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
+    /// Ableton-style Audio Clip View dock: zoomed waveform, crop/offset/timing readout,
+    /// reverse, squeeze/expand (with Pitch-Preserving vs Tape toggle), fades, gain,
+    /// split at playhead, cut/copy/paste/duplicate/delete.
+    pub(super) fn audio_clip_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = self.theme();
-        let buf = self.st.repl_buf.clone();
-        let status = self.st.status.clone();
+        let accent = self.accent();
+        let idx = self
+            .st
+            .selected_audio_clip
+            .filter(|&i| i < self.st.project.audio_clips.len());
+        let Some(idx) = idx else {
+            let has_clips = !self.st.project.audio_clips.is_empty();
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .text_size(px(12.))
+                .text_color(rgb(theme.text_dim))
+                .child("Select or double-click an audio clip in the arrangement to edit waveform, crop, reverse, squeeze/expand, fades, and gain.")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .child("Shortcuts: Ctrl+E Split · Ctrl+X Cut · Ctrl+C Copy · Ctrl+V Paste · Ctrl+D Duplicate · Del Remove"),
+                )
+                .children(has_clips.then(|| {
+                    theme
+                        .cell_btn("clip-select-first", "Select first audio clip", true, accent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_audio_clip(0);
+                            cx.notify();
+                        }))
+                }));
+        };
 
-        // The inner stateful div carries the id (required for click events),
-        // focus tracking, key_context, and key/click handlers.
-        let inner = div()
-            .id("repl")
-            .key_context("ReplInput")
-            .track_focus(&self.focus)
+        let clip = &self.st.project.audio_clips[idx];
+        let name = std::path::Path::new(&clip.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| clip.path.clone());
+        let track_name = self
+            .st
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == clip.track)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| clip.track.clone());
+        let rate = clip.effective_rate();
+        let reversed = clip.reversed;
+        let preserve_pitch = clip.preserve_pitch;
+        let gain_db = 20.0 * clip.gain.max(1e-4).log10();
+        let fade_in_ms = (clip.fade_in_sec * 1000.0).round() as u32;
+        let fade_out_ms = (clip.fade_out_sec * 1000.0).round() as u32;
+        let has_clipboard = self.st.audio_clipboard.is_some();
+
+        let dur = self
+            .st
+            .peaks_dur_cache
+            .get(&clip.path)
+            .copied()
+            .unwrap_or(clip.offset_sec + clip.len_sec * f64::from(rate));
+        let src_span = clip.len_sec * f64::from(rate);
+        let cols = 200usize;
+        let mut mags = match self.st.peaks_cache.get(&clip.path) {
+            Some(pk) => {
+                let start_frac = if dur > 0.0 { clip.offset_sec / dur } else { 0.0 };
+                let end_frac = if dur > 0.0 {
+                    (clip.offset_sec + src_span) / dur
+                } else {
+                    1.0
+                };
+                waveform_columns(pk, start_frac, end_frac, cols)
+            }
+            None => vec![0.12; cols],
+        };
+        if reversed {
+            mags.reverse();
+        }
+        let ph_sec = self.playhead_sec();
+        let playhead_frac = if ph_sec >= clip.start_sec
+            && ph_sec <= clip.start_sec + clip.len_sec
+            && clip.len_sec > 1e-6
+        {
+            Some(((ph_sec - clip.start_sec) / clip.len_sec).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        };
+        let fade_in_frac = if clip.len_sec > 1e-6 {
+            (clip.fade_in_sec / clip.len_sec).clamp(0.0, 0.5) as f32
+        } else {
+            0.0
+        };
+        let fade_out_frac = if clip.len_sec > 1e-6 {
+            (clip.fade_out_sec / clip.len_sec).clamp(0.0, 0.5) as f32
+        } else {
+            0.0
+        };
+
+        let header = div()
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .gap_2()
-            .p_2()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.focus.focus(window);
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                cx.stop_propagation();
-                if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform || ev.keystroke.modifiers.alt { return; }
-                let key = ev.keystroke.key.as_str();
-                match key {
-                    "enter" => {
-                        if let Some(tid) = this.st.selected_track.clone() {
-                            let src = this.st.repl_buf.clone();
-                            this.undo.record("REPL eval", &this.st.project);
-                            match this.st.project.apply_mini_notation(&tid, &src) {
-                                Ok(n) => {
-                                    this.push_live();
-                                    this.st.set_status(format!("✓ {n} notes → {tid}"));
-                                }
-                                Err(e) => this.st.set_status(format!("✗ {e}")),
-                            }
-                        }
-                    }
-                    "space" => this.st.repl_push(' '),
-                    "backspace" => this.st.repl_backspace(),
-                    "escape" => this.st.repl_clear(),
-                    _ => {
-                        // Prefer key_char: includes shifted characters and punctuation.
-                        if let Some(ch_str) = &ev.keystroke.key_char {
-                            for c in ch_str.chars() {
-                                this.st.repl_push(c);
-                            }
-                        } else if key.chars().count() == 1 {
-                            if let Some(c) = key.chars().next() {
-                                this.st.repl_push(c);
-                            }
-                        }
-                    }
-                }
-                cx.notify();
-            }))
+            .px_3()
+            .py_1()
+            .flex_shrink_0()
+            .bg(rgb(theme.panel))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .text_size(px(11.))
             .child(
                 div()
-                    .text_color(rgb(theme.text_dim))
-                    .child("type mini-notation (e.g. `c4 e4 g4`), Enter to eval"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme.text))
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme.text_dim))
+                            .child(format!(
+                                "{track_name} · Start {:.2}s · Len {:.2}s · Offset {:.2}s · {rate:.2}×",
+                                clip.start_sec, clip.len_sec, clip.offset_sec
+                            )),
+                    ),
             )
             .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(theme.panel))
-                    .text_color(rgb(theme.text))
-                    .min_h(px(24.))
-                    .child(if buf.is_empty() {
-                        SharedString::from("▎")
-                    } else {
-                        SharedString::from(format!("{buf}▎"))
-                    }),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme.text_dim))
-                    .child(SharedString::from(status)),
+                header_group()
+                    .child(
+                        theme
+                            .cell_btn("clip-split", "Split", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.split_audio_clip_at_playhead(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-reverse", if reversed { "⇄ Reversed" } else { "⇄ Reverse" }, reversed, accent)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_reverse_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn(
+                                "clip-stretch-mode",
+                                if preserve_pitch { "Mode: Pitch-Preserve" } else { "Mode: Tape" },
+                                preserve_pitch,
+                                accent,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_preserve_pitch_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(theme.header_divider())
+                    .child(
+                        theme
+                            .cell_btn("clip-cut", "Cut", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cut_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-copy", "Copy", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-paste", "Paste", false, theme.panel_alt)
+                            .when(!has_clipboard, |d| d.opacity(0.45))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste_audio_clip_at_playhead();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-dup", "Dup", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.duplicate_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-del", "Delete", false, RECORD)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_audio_clip(idx);
+                                cx.notify();
+                            })),
+                    ),
             );
 
-        // Outer plain Div (no .id()) — required for the return type to be `gpui::Div`.
-        div().flex_1().child(inner)
+        let controls = div()
+            .id("clip-controls-strip")
+            .px_3()
+            .py_1()
+            .flex_shrink_0()
+            .overflow_x_scroll()
+            .whitespace_nowrap()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(theme.bg))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .text_size(px(11.))
+            .text_color(rgb(theme.text_dim))
+            .child(
+                header_group()
+                    .child("Stretch:")
+                    .child(
+                        theme
+                            .cell_btn("clip-squeeze-2x", "÷2 Squeeze", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.scale_audio_clip_rate(idx, 2.0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-rate-up", "Shrink −10%", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.scale_audio_clip_rate(idx, 1.1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-rate-reset", "1.0×", (rate - 1.0).abs() < 0.01, accent)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_audio_clip_rate(idx, 1.0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-rate-down", "Expand +10%", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.scale_audio_clip_rate(idx, 1.0 / 1.1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-expand-2x", "×2 Expand", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.scale_audio_clip_rate(idx, 0.5);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(theme.header_divider())
+            .child(
+                header_group()
+                    .child("Gain:")
+                    .child(
+                        theme
+                            .cell_btn("clip-gain-down", "−", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_gain(idx, -1.0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(52.))
+                            .font_family("monospace")
+                            .text_center()
+                            .text_color(rgb(theme.text))
+                            .child(format!("{gain_db:+.1} dB")),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-gain-up", "+", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_gain(idx, 1.0);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(theme.header_divider())
+            .child(
+                header_group()
+                    .child("Fade In:")
+                    .child(
+                        theme
+                            .cell_btn("clip-fin-down", "−", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_fade(idx, true, -0.02);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(46.))
+                            .font_family("monospace")
+                            .text_center()
+                            .text_color(rgb(theme.text))
+                            .child(format!("{fade_in_ms} ms")),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-fin-up", "+", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_fade(idx, true, 0.02);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                header_group()
+                    .child("Fade Out:")
+                    .child(
+                        theme
+                            .cell_btn("clip-fout-down", "−", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_fade(idx, false, -0.02);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(46.))
+                            .font_family("monospace")
+                            .text_center()
+                            .text_color(rgb(theme.text))
+                            .child(format!("{fade_out_ms} ms")),
+                    )
+                    .child(
+                        theme
+                            .cell_btn("clip-fout-up", "+", false, theme.panel_alt)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nudge_audio_clip_fade(idx, false, 0.02);
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let wave_h = 84.0_f32;
+        let waveform = div()
+            .id("clip-editor-waveform")
+            .relative()
+            .flex_1()
+            .min_h(px(64.))
+            .m_2()
+            .px_2()
+            .rounded_md()
+            .bg(rgb(theme.panel))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .children(mags.into_iter().enumerate().map(|(i, m)| {
+                let frac = i as f32 / cols.max(1) as f32;
+                let mut env = 1.0_f32;
+                if fade_in_frac > 0.0 && frac < fade_in_frac {
+                    env *= (frac / fade_in_frac).clamp(0.0, 1.0);
+                }
+                if fade_out_frac > 0.0 && frac > 1.0 - fade_out_frac {
+                    env *= ((1.0 - frac) / fade_out_frac).clamp(0.0, 1.0);
+                }
+                let bar_h = (m * env * wave_h).max(2.0);
+                div()
+                    .flex_1()
+                    .h(px(bar_h))
+                    .rounded_sm()
+                    .bg(rgb(accent))
+                    .opacity(0.45 + 0.55 * env)
+            }))
+            .children(playhead_frac.map(|pf| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(pf))
+                    .w(px(2.))
+                    .bg(rgb(theme.playhead))
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(controls)
+            .child(waveform)
     }
 }
 

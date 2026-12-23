@@ -616,14 +616,60 @@ fn inspect_wav_metadata(path: &Path) -> (u32, Option<(usize, usize)>) {
     (sample_rate, smpl_loop)
 }
 
-fn global_sample_cache() -> &'static std::sync::Mutex<
-    HashMap<(PathBuf, u64, Option<std::time::SystemTime>, u32), (Arc<SampleBuf>, u32)>,
-> {
+type SfzSampleKey = (PathBuf, u64, Option<std::time::SystemTime>, u32);
+
+struct SfzCachedSample {
+    buf: Arc<SampleBuf>,
+    src_sr: u32,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct SfzSampleCacheState {
+    entries: HashMap<SfzSampleKey, SfzCachedSample>,
+    clock: u64,
+}
+
+const MAX_GLOBAL_SAMPLES: usize = 2048;
+const MAX_SFZ_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+fn global_sample_cache() -> &'static std::sync::Mutex<SfzSampleCacheState> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<
-        Mutex<HashMap<(PathBuf, u64, Option<std::time::SystemTime>, u32), (Arc<SampleBuf>, u32)>>,
-    > = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    static CACHE: OnceLock<Mutex<SfzSampleCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SfzSampleCacheState {
+            entries: HashMap::new(),
+            clock: 0,
+        })
+    })
+}
+
+fn evict_sfz_cache_lru(state: &mut SfzSampleCacheState, max_bytes: usize, max_entries: usize) {
+    loop {
+        let mut total_bytes = 0usize;
+        let mut oldest_unreferenced: Option<(u64, SfzSampleKey)> = None;
+        let mut oldest_any: Option<(u64, SfzSampleKey)> = None;
+        for (k, v) in &state.entries {
+            total_bytes = total_bytes.saturating_add(v.bytes);
+            if Arc::strong_count(&v.buf) == 1
+                && oldest_unreferenced.as_ref().is_none_or(|(lu, _)| v.last_used < *lu)
+            {
+                oldest_unreferenced = Some((v.last_used, k.clone()));
+            }
+            if oldest_any.as_ref().is_none_or(|(lu, _)| v.last_used < *lu) {
+                oldest_any = Some((v.last_used, k.clone()));
+            }
+        }
+        if state.entries.len() <= 1
+            || (state.entries.len() <= max_entries && total_bytes <= max_bytes)
+        {
+            break;
+        }
+        let Some((_, victim)) = oldest_unreferenced.or(oldest_any) else {
+            break;
+        };
+        state.entries.remove(&victim);
+    }
 }
 
 fn load_sample_cached(
@@ -631,8 +677,6 @@ fn load_sample_cached(
     target_sr: u32,
     cache: &mut HashMap<PathBuf, Arc<SampleBuf>>,
 ) -> Result<(Arc<SampleBuf>, u32)> {
-    const MAX_GLOBAL_SAMPLES: usize = 2048;
-
     let wav_path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
         path.to_path_buf()
     } else {
@@ -645,12 +689,13 @@ fn load_sample_cached(
         .map(|m| (wav_path.clone(), m.len(), m.modified().ok(), target_sr));
 
     if let Some(key) = &global_key {
-        if let Some((buf, src_sr)) = global_sample_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
-        {
+        let mut g = global_sample_cache().lock().unwrap_or_else(|e| e.into_inner());
+        g.clock = g.clock.wrapping_add(1);
+        let now = g.clock;
+        if let Some(entry) = g.entries.get_mut(key) {
+            entry.last_used = now;
+            let buf = Arc::clone(&entry.buf);
+            let src_sr = entry.src_sr;
             cache.entry(wav_path).or_insert_with(|| Arc::clone(&buf));
             return Ok((buf, src_sr));
         }
@@ -669,6 +714,7 @@ fn load_sample_cached(
     let embedded_loop = raw_loop
         .map(|(s, e)| (((s as f64) * scale).round() as usize, ((e as f64) * scale).round() as usize))
         .filter(|(s, e)| *e > *s && *e < left.len());
+    let sample_bytes = (left.len() + right.len()) * std::mem::size_of::<f32>();
     let buf = Arc::new(SampleBuf {
         left: Arc::new(left),
         right: Arc::new(right),
@@ -677,10 +723,18 @@ fn load_sample_cached(
     cache.insert(wav_path, Arc::clone(&buf));
     if let Some(key) = global_key {
         let mut g = global_sample_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= MAX_GLOBAL_SAMPLES {
-            g.clear();
-        }
-        g.insert(key, (Arc::clone(&buf), src_sr));
+        g.clock = g.clock.wrapping_add(1);
+        let now = g.clock;
+        g.entries.insert(
+            key,
+            SfzCachedSample {
+                buf: Arc::clone(&buf),
+                src_sr,
+                bytes: sample_bytes,
+                last_used: now,
+            },
+        );
+        evict_sfz_cache_lru(&mut g, MAX_SFZ_CACHE_BYTES, MAX_GLOBAL_SAMPLES);
     }
     Ok((buf, src_sr))
 }
@@ -1032,9 +1086,13 @@ impl SfzSynth {
         self.rr_counter[pitch_idx] = step_num.wrapping_add(1);
         let rand_val = self.next_rand01();
         let cc = self.cc;
+        let fast_choke = 1.0 / (self.sample_rate as f32 * 0.008).max(1.0);
+        let region_count = self.instrument.regions.len();
 
-        let mut matched: Vec<usize> = Vec::new();
-        for (idx, reg) in self.instrument.regions.iter().enumerate() {
+        // Direct in-order iteration avoids allocating a temporary region index
+        // Vec on the audio callback while preserving exact region ordering.
+        for reg_idx in 0..region_count {
+            let reg = &self.instrument.regions[reg_idx];
             if pitch < reg.lokey || pitch > reg.hikey {
                 continue;
             }
@@ -1055,12 +1113,6 @@ impl SfzSynth {
             if !cc_ok {
                 continue;
             }
-            matched.push(idx);
-        }
-
-        let fast_choke = 1.0 / (self.sample_rate as f32 * 0.008).max(1.0);
-        for reg_idx in matched {
-            let reg = &self.instrument.regions[reg_idx];
             if reg.off_by != 0 {
                 for v in &mut self.voices {
                     let v_group = self.instrument.regions[v.region_idx].group;
@@ -1081,7 +1133,7 @@ impl SfzSynth {
             let vel_gain = (1.0 - track) + track * vel_norm.powf(1.5);
             let mut pan_val = reg.pan;
             for &(c, depth_pct) in &reg.pan_oncc {
-                pan_val += (depth_pct / 100.0) * (f32::from(self.cc[usize::from(c)]) / 127.0);
+                pan_val += (depth_pct / 100.0) * (f32::from(cc[usize::from(c)]) / 127.0);
             }
             let rel_sec = if reg.off_by != 0 && reg.off_mode == OffMode::Fast {
                 reg.ampeg_release.min(0.08)
@@ -1354,6 +1406,126 @@ mod tests {
 
         let inst = SfzInstrument::load(&sfz_path, 44_100).unwrap();
         assert_eq!(inst.regions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfz_byte_lru_evicts_unreferenced_oldest_entry_while_preserving_live_refs() {
+        let mk = |n: usize| {
+            Arc::new(SampleBuf {
+                left: Arc::new(vec![0.0; n]),
+                right: Arc::new(vec![0.0; n]),
+                embedded_loop: None,
+            })
+        };
+        let mut state = SfzSampleCacheState {
+            entries: HashMap::new(),
+            clock: 0,
+        };
+        let live_buf = mk(100); // 800 bytes
+        let live_ext = Arc::clone(&live_buf);
+        let cold_buf = mk(100); // 800 bytes
+        let fresh_buf = mk(100); // 800 bytes
+
+        let k_live = (PathBuf::from("/live.wav"), 100, None, 44_100);
+        let k_cold = (PathBuf::from("/cold.wav"), 100, None, 44_100);
+        let k_fresh = (PathBuf::from("/fresh.wav"), 100, None, 44_100);
+        state.entries.insert(
+            k_live.clone(),
+            SfzCachedSample { buf: live_buf, src_sr: 44_100, bytes: 800, last_used: 1 },
+        );
+        state.entries.insert(
+            k_cold.clone(),
+            SfzCachedSample { buf: cold_buf, src_sr: 44_100, bytes: 800, last_used: 2 },
+        );
+        state.entries.insert(
+            k_fresh.clone(),
+            SfzCachedSample { buf: fresh_buf, src_sr: 44_100, bytes: 800, last_used: 3 },
+        );
+
+        // Budget of 1600 bytes must evict k_cold (unreferenced, strong_count == 1)
+        // rather than k_live (even though k_live is older, it has an external live ref!).
+        evict_sfz_cache_lru(&mut state, 1600, 10);
+        assert!(state.entries.contains_key(&k_live));
+        assert!(!state.entries.contains_key(&k_cold));
+        assert!(state.entries.contains_key(&k_fresh));
+        drop(live_ext);
+    }
+
+    #[test]
+    fn note_on_direct_iteration_handles_chokes_layers_cc_random_rr_and_stealing() {
+        let dir = std::env::temp_dir().join(format!(
+            "daw-sfz-features-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_test_wav(&dir.join("a.wav"), 44_100, 440.0, 8192);
+        write_test_wav(&dir.join("b.wav"), 44_100, 880.0, 8192);
+        let sfz_path = dir.join("kit.sfz");
+        // Pitch 42: open hi-hat (group=1), pitch 44: closed hi-hat (off_by=1, off_mode=fast).
+        // Pitch 60: 2 simultaneous layers when CC1 >= 64, 1 layer when CC1 < 64.
+        // Pitch 62: 2 round-robin steps (seq_length=2).
+        // Pitch 64: 2 complementary random ranges (0.0..0.5 and 0.5..1.0).
+        std::fs::write(
+            &sfz_path,
+            "<region>\nsample=a.wav\nkey=42\ngroup=1\nampeg_release=2.0\n\
+             <region>\nsample=b.wav\nkey=44\noff_by=1\noff_mode=fast\n\
+             <region>\nsample=a.wav\nkey=60\n\
+             <region>\nsample=b.wav\nkey=60\nlocc1=64\nhicc1=127\n\
+             <region>\nsample=a.wav\nkey=62\nseq_length=2\nseq_position=1\n\
+             <region>\nsample=b.wav\nkey=62\nseq_length=2\nseq_position=2\n\
+             <region>\nsample=a.wav\nkey=64\nlorand=0.0\nhirand=0.5\n\
+             <region>\nsample=b.wav\nkey=64\nlorand=0.5\nhirand=1.0\n",
+        )
+        .unwrap();
+        let inst = Arc::new(SfzInstrument::load(&sfz_path, 44_100).unwrap());
+        let mut synth = SfzSynth::new(inst, 44_100);
+
+        // Choke: key 44 releases key 42 in fast mode.
+        synth.note_on(42, 100);
+        assert_eq!(synth.voices.len(), 1);
+        synth.note_on(44, 100);
+        assert_eq!(synth.voices.len(), 2);
+        assert_eq!(synth.voices[0].phase, EnvPhase::Release);
+
+        // Layers + CC gate.
+        synth.control_change(120, 0);
+        synth.control_change(1, 20);
+        synth.note_on(60, 100);
+        assert_eq!(synth.voices.len(), 1);
+        synth.control_change(1, 100);
+        synth.note_on(60, 100);
+        assert_eq!(synth.voices.len(), 3); // +2 layers
+
+        // Round-robin alternates region 4 then region 5.
+        synth.control_change(120, 0);
+        synth.note_on(62, 100);
+        synth.note_on(62, 100);
+        assert_eq!(synth.voices.len(), 2);
+        assert_ne!(synth.voices[0].region_idx, synth.voices[1].region_idx);
+
+        // Random selection picks one of the two complementary regions per hit.
+        synth.control_change(120, 0);
+        let mut seen = [false; 2];
+        for _ in 0..32 {
+            synth.voices.clear();
+            synth.note_on(64, 100);
+            assert_eq!(synth.voices.len(), 1);
+            let idx = synth.voices[0].region_idx;
+            if idx == 6 { seen[0] = true; }
+            if idx == 7 { seen[1] = true; }
+        }
+        assert!(seen[0] && seen[1], "both random regions should trigger: {seen:?}");
+
+        // Voice stealing caps voices at MAX_SFZ_VOICES without reallocating.
+        synth.control_change(120, 0);
+        let cap_before = synth.voices.capacity();
+        for _ in 0..(MAX_SFZ_VOICES + 20) {
+            synth.note_on(42, 100);
+        }
+        assert_eq!(synth.voices.len(), MAX_SFZ_VOICES);
+        assert_eq!(synth.voices.capacity(), cap_before);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

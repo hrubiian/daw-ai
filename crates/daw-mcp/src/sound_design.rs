@@ -24,7 +24,7 @@ pub struct SoundVersion {
     pub params: BTreeMap<String, f64>,
 }
 
-pub type SoundHistory = std::sync::Mutex<HashMap<String, Vec<SoundVersion>>>;
+pub type SoundHistory = std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<SoundVersion>>>>;
 
 /// Where Surge XT patches are read from: the deb's factory and
 /// third-party folders, plus `$SURGE_PATCH_DIRS` (colon-separated).
@@ -435,6 +435,7 @@ impl DawTools {
                 version: daw_core::session::PROTOCOL_VERSION,
                 operation_id: daw_io::session::operation_id(),
                 expected_revision: Some(state.revision),
+                expected_document_generation: state.document_generation,
                 command: daw_core::session::Command::Audition { track_id: tid.clone(), notes: notes.clone() },
             }));
             match played {
@@ -455,7 +456,10 @@ impl DawTools {
 
     pub fn print_sound(&self, uid: String, notes: Option<Vec<AuditionNote>>, kind: Option<PhraseKind>, start_bar: Option<u32>, end_bar: Option<u32>, at_bar: Option<u32>) -> Result<String, String> {
         let stored = self.store.load()?;
+        let analyzed_hash = daw_core::project::format::project_revision(&stored).map_err(|e| e.to_string())?;
         let (tid, name) = Self::slot_track(&stored, &uid)?;
+        let bar = at_bar.or(start_bar).unwrap_or(0);
+        let start_sec = bar_start_seconds(&stored, bar)?;
         let runtime = self.runtime_project(&stored)?;
         let (samples, sr) = if start_bar.is_some() || end_bar.is_some() {
             // The track's own part over a bar range, everything else muted.
@@ -473,17 +477,19 @@ impl DawTools {
         let file = format!("{}-{}.wav", file_safe(&name), daw_io::session::operation_id());
         write_stereo_wav(&self.project_dir().join("prints").join(&file), &samples, sr)?;
         let len_sec = samples.len() as f64 / 2.0 / sr as f64;
-        let bar = at_bar.or(start_bar).unwrap_or(0);
         let print_name = format!("{name} (print)");
         let clip_path = format!("prints/{file}");
         self.store.mutate(|p| {
-            let start_sec = bar as f64 * 240.0 / p.project.bpm;
+            let current_hash = daw_core::project::format::project_revision(p).map_err(|e| e.to_string())?;
+            if current_hash != analyzed_hash {
+                return Err("project changed while printing sound; rerun print_sound on the current revision".into());
+            }
             let audio = p.add_track(TrackType::Audio);
             p.set_track_name(&audio, &print_name);
             p.add_audio_clip(&audio, &clip_path, start_sec, len_sec);
             Ok(String::new())
         })?;
-        self.with_summary(format!("printed {uid} to {clip_path} ({len_sec:.2}s) on new audio track \"{print_name}\" at bar {bar}"))
+        self.with_summary(format!("printed {uid} to {clip_path} ({len_sec:.2}s) on new audio track \"{print_name}\" at bar {bar} ({start_sec:.2}s)"))
     }
 
     pub fn sound_history(&self, uid: String) -> Result<String, String> {
@@ -507,6 +513,17 @@ impl DawTools {
         self.push_version(&uid, format!("revert to {version} ({})", v.label), &ClapSlot { uid: uid.clone(), path: String::new(), id: SURGE_ID.into(), state: v.state, params: v.params });
         self.with_summary(format!("{uid} reverted to version {version}"))
     }
+}
+
+fn bar_start_seconds(project: &Project, bar: u32) -> Result<f64, String> {
+    let tick = bar
+        .checked_mul(project.ticks_per_bar())
+        .ok_or_else(|| format!("bar {bar} overflows ticks"))?;
+    Ok(daw_core::musical_time::tick_to_seconds(
+        project.project.bpm,
+        &project.tempo_changes,
+        tick,
+    ))
 }
 
 #[cfg(test)]
@@ -835,5 +852,22 @@ mod tests {
         assert!(back.params.is_empty());
         assert_eq!(back.state, loaded.state);
         assert!(t.revert_sound(uid, 99).is_err());
+    }
+
+    #[test]
+    fn bar_start_seconds_respects_meter_tempo_map_and_overflow() {
+        let mut p = Project::default_project();
+        p.project.bpm = 120.0;
+        p.project.time_signature = [3, 4];
+        // 3/4 bar index 4 at 120 BPM = 4 * 1.5 s = 6.0 s (not 8.0 s).
+        assert!((bar_start_seconds(&p, 4).unwrap() - 6.0).abs() < 1e-9);
+
+        // 4/4 bar index 6 after 120 -> 60 BPM step at tick 1920 = 8 s + 8 s = 16.0 s.
+        p.project.time_signature = [4, 4];
+        p.tempo_changes = vec![daw_core::project::TempoPoint { tick: 1920, bpm: 60.0, ramp: false }];
+        assert!((bar_start_seconds(&p, 6).unwrap() - 16.0).abs() < 1e-9);
+
+        // Overflow rejected.
+        assert!(bar_start_seconds(&p, u32::MAX).is_err());
     }
 }

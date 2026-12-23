@@ -59,10 +59,18 @@ fn render_transport(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     // Dialog prompt overrides the transport bar
     match &app.dialog_mode {
         DialogMode::SaveAs => {
+            let (prompt, hint) = if app.pending_quit {
+                (
+                    "Save project before quitting: ",
+                    "  [Enter] save & quit  [Esc] cancel  [Ctrl+Shift+Q] discard",
+                )
+            } else {
+                ("Save project as: ", "  [Enter] confirm  [Esc] cancel")
+            };
             let line = Line::from(vec![
-                Span::styled("Save project as: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(prompt, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{}_", app.dialog_buf), Style::default().fg(Color::White)),
-                Span::styled("  [Enter] confirm  [Esc] cancel", Style::default().fg(Color::DarkGray)),
+                Span::styled(hint, Style::default().fg(Color::DarkGray)),
             ]);
             frame.render_widget(Paragraph::new(line), area);
             return;

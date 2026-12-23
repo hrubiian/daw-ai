@@ -1,4 +1,5 @@
 pub mod format;
+pub mod phrase;
 mod validation;
 mod spatial_presets;
 pub use spatial_presets::SpatialPreset;
@@ -162,6 +163,74 @@ pub struct Project {
     /// Optional tempo changes (stepped or ramped) along the arrangement timeline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_changes: Vec<TempoPoint>,
+    /// I1 · Optional named tick-range section markers (annotations only; never change event trace).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<SectionMarker>,
+    /// I1 · Optional chord changes along the timeline (annotations only; never change event trace).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chords: Vec<ChordChange>,
+    /// K4 · Non-destructive recorded pass history (audio takes, MIDI patterns, and automation passes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recorded_passes: Vec<RecordedPass>,
+}
+
+/// K4 · Kind of non-destructive recorded pass retained for comping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedPassKind {
+    Audio,
+    Midi,
+    Automation,
+}
+
+/// K4 · One labeled, successfully finalized recording pass preserved without
+/// overwriting earlier takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordedPass {
+    pub id: String,
+    pub label: String,
+    pub track_id: String,
+    pub pass_number: u32,
+    pub kind: RecordedPassKind,
+    pub start_bar: u32,
+    pub end_bar: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_automation: Vec<VolumePoint>,
+}
+
+pub const MAX_SECTIONS: usize = 128;
+pub const MAX_CHORDS: usize = 512;
+
+/// I1 · Named tick range marking a musical section (Intro, Verse, Chorus…).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionMarker {
+    pub id: String,
+    pub name: String,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreground_track_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intended_energy: Option<f32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transition_notes: String,
+}
+
+/// I1 · Chord symbol change anchored to a musical tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChordChange {
+    pub tick: u32,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ticks: Option<u32>,
 }
 
 // ── Return buses (slice B: two fixed sends — reverb + delay) ─────────────────
@@ -433,6 +502,28 @@ pub struct Track {
     /// Pitch bend sensitivity in semitones (`1..=24`, default `2`), applied via GM RPN 0.
     #[serde(default = "default_pitch_bend_range_semitones", skip_serializing_if = "is_default_pitch_bend_range_semitones")]
     pub pitch_bend_range_semitones: u8,
+    /// L2/L3 · Non-destructive track freeze state (retains all editable source data while
+    /// bypassing instrument + inserts via a pre-fader / post-insert stereo render).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<TrackFreezeState>,
+    /// L5 · Optional sidechain source track ID feeding this track's compressor detector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain_source: Option<String>,
+}
+
+/// L2/L3 · Verified pre-fader / post-insert render metadata attached to a frozen track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackFreezeState {
+    pub audio_path: String,
+    pub audio_sha256: String,
+    pub source_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_fingerprints: Vec<(String, String)>,
+    pub sample_rate: u32,
+    pub warmup_samples: usize,
+    pub tail_samples: usize,
+    pub latency_samples: usize,
+    pub total_frames: usize,
 }
 
 fn default_pitch_bend_range_semitones() -> u8 { 2 }
@@ -637,6 +728,15 @@ impl SamplePad {
 pub const MIN_CLIP_SEC: f64 = 0.01;
 
 fn default_gain() -> f32 { 1.0 }
+fn default_playback_rate() -> f32 { 1.0 }
+fn default_true() -> bool { true }
+fn is_default_rate(r: &f32) -> bool { (*r - 1.0).abs() < 1e-6 }
+fn is_false(b: &bool) -> bool { !*b }
+fn is_true(b: &bool) -> bool { *b }
+fn is_zero_f64(v: &f64) -> bool { v.abs() < 1e-9 }
+
+pub const MIN_PLAYBACK_RATE: f32 = 0.25;
+pub const MAX_PLAYBACK_RATE: f32 = 4.0;
 
 /// A raw WAV placed on an audio track's timeline. Times are in seconds
 /// (sample-rate-agnostic); the engine rounds to samples at playback time.
@@ -650,11 +750,55 @@ pub struct AudioClip {
     pub start_sec: f64,
     /// Crop-in: seconds into the source where playback begins.
     pub offset_sec: f64,
-    /// Cropped duration in seconds.
+    /// Cropped timeline duration in seconds.
     pub len_sec: f64,
     /// Linear gain, default 1.0.
     #[serde(default = "default_gain")]
     pub gain: f32,
+    /// Play the cropped source region backwards.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reversed: bool,
+    /// Source seconds consumed per timeline second (`> 1.0` = squeeze/faster, `< 1.0` = expand/slower).
+    #[serde(default = "default_playback_rate", skip_serializing_if = "is_default_rate")]
+    pub playback_rate: f32,
+    /// When stretched (`playback_rate != 1.0`), preserve pitch (true) or use tape varispeed (false).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub preserve_pitch: bool,
+    /// Fade-in duration in timeline seconds.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fade_in_sec: f64,
+    /// Fade-out duration in timeline seconds.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fade_out_sec: f64,
+}
+
+impl Default for AudioClip {
+    fn default() -> Self {
+        Self {
+            track: String::new(),
+            path: String::new(),
+            start_sec: 0.0,
+            offset_sec: 0.0,
+            len_sec: MIN_CLIP_SEC,
+            gain: 1.0,
+            reversed: false,
+            playback_rate: 1.0,
+            preserve_pitch: true,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+        }
+    }
+}
+
+impl AudioClip {
+    /// Clamped playback rate (`0.25..=4.0`), falling back to `1.0` for non-finite values.
+    pub fn effective_rate(&self) -> f32 {
+        if self.playback_rate.is_finite() {
+            self.playback_rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Resolve the set of soundfonts a project needs.
@@ -854,7 +998,7 @@ pub struct Note {
     pub vel: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArrangementSlot {
     pub track: String,
     pub pattern: String,
@@ -939,6 +1083,8 @@ impl Project {
                     tuning_cents: 0.0,
                     pitch_bend_range_semitones: 2,
                     input: None,
+                    freeze: None,
+                    sidechain_source: None,
                 },
                 Track {
                     id: "t2".into(),
@@ -957,6 +1103,8 @@ impl Project {
                     tuning_cents: 0.0,
                     pitch_bend_range_semitones: 2,
                     input: None,
+                    freeze: None,
+                    sidechain_source: None,
                 },
             ],
             patterns: vec![
@@ -1000,7 +1148,46 @@ impl Project {
             returns: Returns::default(),
             loop_region: LoopRegion::default(),
             tempo_changes: Vec::new(),
+            sections: Vec::new(),
+            chords: Vec::new(),
+            recorded_passes: Vec::new(),
         }
+    }
+
+    /// I1/I2 · Active chord sounding at `tick` (handles chords held across tempo
+    /// changes and explicit `duration_ticks`), used for left-edge passage inspection.
+    pub fn active_chord_at(&self, tick: u32) -> Option<&ChordChange> {
+        let candidate = self.chords.iter().rev().find(|c| c.tick <= tick)?;
+        if let Some(dur) = candidate.duration_ticks {
+            if tick >= candidate.tick.saturating_add(dur) {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
+
+    /// I1/I2 · All sections overlapping `[start_tick, end_tick)` (including
+    /// sections that started offscreen before `start_tick`).
+    pub fn sections_overlapping(&self, start_tick: u32, end_tick: u32) -> Vec<&SectionMarker> {
+        self.sections
+            .iter()
+            .filter(|s| s.start_tick < end_tick && s.end_tick > start_tick)
+            .collect()
+    }
+
+    /// I1/I2 · Active chord at `start_tick` plus all chord changes inside `[start_tick, end_tick)`.
+    pub fn chords_in_range(
+        &self,
+        start_tick: u32,
+        end_tick: u32,
+    ) -> (Option<&ChordChange>, Vec<&ChordChange>) {
+        let left_edge = self.active_chord_at(start_tick);
+        let in_range = self
+            .chords
+            .iter()
+            .filter(|c| c.tick >= start_tick && c.tick < end_tick)
+            .collect();
+        (left_edge, in_range)
     }
 
     pub fn ticks_per_bar(&self) -> u32 {
@@ -1678,6 +1865,7 @@ impl Project {
             offset_sec: 0.0,
             len_sec: src_len_sec.max(MIN_CLIP_SEC),
             gain: 1.0,
+            ..AudioClip::default()
         });
         self.audio_clips.len() - 1
     }
@@ -1694,20 +1882,148 @@ impl Project {
     /// Clamps so offset ≥ 0 and len ≥ MIN_CLIP_SEC.
     pub fn crop_audio_clip_start(&mut self, idx: usize, delta_sec: f64) {
         if let Some(c) = self.audio_clips.get_mut(idx) {
-            let lo = -c.offset_sec;              // most we can move left
-            let hi = c.len_sec - MIN_CLIP_SEC;   // most we can move right
+            let rate = f64::from(c.effective_rate());
+            let lo = if c.reversed {
+                -c.start_sec
+            } else {
+                -(c.offset_sec / rate)
+            };
+            let hi = c.len_sec - MIN_CLIP_SEC;
             let d = delta_sec.clamp(lo, hi);
-            c.offset_sec += d;
-            c.start_sec  = (c.start_sec + d).max(0.0);
-            c.len_sec    = (c.len_sec - d).max(MIN_CLIP_SEC);
+            if !c.reversed {
+                c.offset_sec = (c.offset_sec + d * rate).max(0.0);
+            }
+            c.start_sec = (c.start_sec + d).max(0.0);
+            c.len_sec = (c.len_sec - d).max(MIN_CLIP_SEC);
         }
     }
 
     /// Set the clip's cropped length (clamped ≥ MIN_CLIP_SEC).
     pub fn crop_audio_clip_end(&mut self, idx: usize, new_len_sec: f64) {
         if let Some(c) = self.audio_clips.get_mut(idx) {
-            c.len_sec = new_len_sec.max(MIN_CLIP_SEC);
+            let old_len = c.len_sec;
+            let clamped = new_len_sec.max(MIN_CLIP_SEC);
+            if c.reversed {
+                let rate = f64::from(c.effective_rate());
+                let delta_src = (old_len - clamped) * rate;
+                c.offset_sec = (c.offset_sec + delta_src).max(0.0);
+            }
+            c.len_sec = clamped;
         }
+    }
+
+    /// Squeeze (shrink) or expand (stretch) a clip to `new_len_sec` while keeping
+    /// the exact same source audio slice (`offset_sec .. offset_sec + src_span`).
+    pub fn stretch_audio_clip_end(&mut self, idx: usize, new_len_sec: f64) {
+        if let Some(c) = self.audio_clips.get_mut(idx) {
+            let src_span = c.len_sec * f64::from(c.effective_rate());
+            if src_span <= 0.0 {
+                return;
+            }
+            let min_len = (src_span / f64::from(MAX_PLAYBACK_RATE)).max(MIN_CLIP_SEC);
+            let max_len = (src_span / f64::from(MIN_PLAYBACK_RATE)).max(min_len);
+            let target_len = new_len_sec.clamp(min_len, max_len);
+            c.playback_rate = (src_span / target_len) as f32;
+            c.playback_rate = c.effective_rate();
+            c.len_sec = target_len;
+        }
+    }
+
+    /// Set a clip's playback rate (`0.25..=4.0`), scaling `len_sec` so the same
+    /// source audio region is squeezed or expanded cleanly.
+    pub fn set_audio_clip_rate(&mut self, idx: usize, new_rate: f32) {
+        if let Some(c) = self.audio_clips.get_mut(idx) {
+            let old_rate = f64::from(c.effective_rate());
+            let clamped = if new_rate.is_finite() {
+                new_rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+            } else {
+                1.0
+            };
+            let src_span = c.len_sec * old_rate;
+            c.playback_rate = clamped;
+            c.len_sec = (src_span / f64::from(clamped)).max(MIN_CLIP_SEC);
+        }
+    }
+
+    /// Toggle reverse playback on an audio clip.
+    pub fn reverse_audio_clip(&mut self, idx: usize) {
+        if let Some(c) = self.audio_clips.get_mut(idx) {
+            c.reversed = !c.reversed;
+        }
+    }
+
+    /// Toggle between pitch-preserving stretch (true) and tape/varispeed (false).
+    pub fn set_audio_clip_preserve_pitch(&mut self, idx: usize, preserve_pitch: bool) {
+        if let Some(c) = self.audio_clips.get_mut(idx) {
+            c.preserve_pitch = preserve_pitch;
+        }
+    }
+
+    /// Set fade-in / fade-out durations (clamped to half the clip length each).
+    pub fn set_audio_clip_fades(&mut self, idx: usize, fade_in_sec: f64, fade_out_sec: f64) {
+        if let Some(c) = self.audio_clips.get_mut(idx) {
+            let half = (c.len_sec * 0.5).max(0.0);
+            c.fade_in_sec = fade_in_sec.clamp(0.0, half);
+            c.fade_out_sec = fade_out_sec.clamp(0.0, half);
+        }
+    }
+
+    /// Split an audio clip at timeline position `split_sec` into two contiguous clips.
+    /// Returns the index of the newly inserted right-hand clip, or `None` if `split_sec`
+    /// is outside the splittable interior.
+    pub fn split_audio_clip(&mut self, idx: usize, split_sec: f64) -> Option<usize> {
+        let orig = self.audio_clips.get(idx)?.clone();
+        let left_len = split_sec - orig.start_sec;
+        let right_len = orig.len_sec - left_len;
+        if left_len < MIN_CLIP_SEC || right_len < MIN_CLIP_SEC {
+            return None;
+        }
+        let rate = f64::from(orig.effective_rate());
+        let splice_fade = 0.005f64.min(left_len * 0.25).min(right_len * 0.25);
+
+        let mut left = orig.clone();
+        left.len_sec = left_len;
+        left.fade_out_sec = left.fade_out_sec.max(splice_fade);
+        left.fade_in_sec = left.fade_in_sec.min(left_len * 0.5);
+
+        let mut right = orig.clone();
+        right.start_sec = split_sec;
+        right.len_sec = right_len;
+        right.fade_in_sec = right.fade_in_sec.max(splice_fade);
+        right.fade_out_sec = right.fade_out_sec.min(right_len * 0.5);
+
+        if orig.reversed {
+            left.offset_sec = orig.offset_sec + right_len * rate;
+            right.offset_sec = orig.offset_sec;
+        } else {
+            left.offset_sec = orig.offset_sec;
+            right.offset_sec = orig.offset_sec + left_len * rate;
+        }
+
+        self.audio_clips[idx] = left;
+        let insert_at = idx + 1;
+        self.audio_clips.insert(insert_at, right);
+        Some(insert_at)
+    }
+
+    /// Duplicate an audio clip immediately after its end on the same track.
+    /// Returns the new clip's index.
+    pub fn duplicate_audio_clip(&mut self, idx: usize) -> Option<usize> {
+        let mut copy = self.audio_clips.get(idx)?.clone();
+        copy.start_sec += copy.len_sec;
+        let insert_at = idx + 1;
+        self.audio_clips.insert(insert_at, copy);
+        Some(insert_at)
+    }
+
+    /// Paste a copied audio clip onto `track_id` (or its original track if None) at `start_sec`.
+    pub fn paste_audio_clip(&mut self, mut clip: AudioClip, track_id: Option<&str>, start_sec: f64) -> usize {
+        if let Some(tid) = track_id {
+            clip.track = tid.to_owned();
+        }
+        clip.start_sec = start_sec.max(0.0);
+        self.audio_clips.push(clip);
+        self.audio_clips.len() - 1
     }
 
     /// Set a clip's linear gain (clamped 0..=4).
@@ -1749,6 +2065,256 @@ impl Project {
         };
         self.arrangement.push(ArrangementSlot { track: track_id.to_string(), pattern: next, bar, offset_ticks: 0, len_bars: None, gain: 1.0 });
         true
+    }
+
+    /// Look up the unique arrangement slot at `(track_id, bar, offset_ticks)`.
+    /// Rejects offsets `>= ticks_per_bar()` and ambiguous duplicate keys.
+    pub fn find_exact_clip(
+        &self,
+        track_id: &str,
+        bar: u32,
+        offset_ticks: u32,
+    ) -> anyhow::Result<Option<usize>> {
+        let tpb = self.ticks_per_bar();
+        anyhow::ensure!(
+            offset_ticks < tpb,
+            "clip offset must be 0–{} ticks",
+            tpb - 1
+        );
+        let mut found = self.arrangement.iter().enumerate().filter(|(_, clip)| {
+            clip.track == track_id && clip.bar == bar && clip.offset_ticks == offset_ticks
+        });
+        let index = found.next().map(|(index, _)| index);
+        anyhow::ensure!(
+            found.next().is_none(),
+            "multiple clips on {track_id} at bar {bar} + {offset_ticks} ticks"
+        );
+        Ok(index)
+    }
+
+    /// Add a clip or replace the clip at `(track_id, bar, offset_ticks)`.
+    /// Preserves all other arrangement slots in their original order, including
+    /// slots that overlap this range.
+    pub fn place_clip_exact(
+        &mut self,
+        track_id: &str,
+        pattern_id: &str,
+        bar: u32,
+        offset_ticks: u32,
+        len_bars: Option<u32>,
+        gain: f32,
+    ) -> anyhow::Result<usize> {
+        use anyhow::{ensure, Context};
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .with_context(|| format!("missing track {track_id}"))?;
+        ensure!(
+            track.track_type != TrackType::Audio && track.patterns.iter().any(|p| p == pattern_id),
+            "'{pattern_id}' is not a pattern on note track '{track_id}'"
+        );
+        let pattern = self
+            .patterns
+            .iter()
+            .find(|p| p.id() == pattern_id)
+            .with_context(|| format!("missing pattern '{pattern_id}'"))?;
+        ensure!(
+            gain.is_finite() && (0.0..=2.0).contains(&gain),
+            "clip gain must be 0..=2"
+        );
+        let index = self.find_exact_clip(track_id, bar, offset_ticks)?;
+        let tpb = self.ticks_per_bar();
+        let span = len_bars.unwrap_or_else(|| pattern.bars_in(self.steps_per_bar()));
+        ensure!(
+            span > 0
+                && bar
+                    .checked_add(span)
+                    .and_then(|n| n.checked_mul(tpb))
+                    .and_then(|n| n.checked_add(offset_ticks))
+                    .is_some(),
+            "invalid clip length or position"
+        );
+        let clip = ArrangementSlot {
+            track: track_id.to_string(),
+            pattern: pattern_id.to_string(),
+            bar,
+            offset_ticks,
+            len_bars,
+            gain,
+        };
+        if let Some(index) = index {
+            self.arrangement[index] = clip;
+            Ok(index)
+        } else {
+            let index = self.arrangement.len();
+            self.arrangement.push(clip);
+            Ok(index)
+        }
+    }
+
+    /// Remove the unique clip at `(track_id, bar, offset_ticks)`, preserving
+    /// all other arrangement slots in their original order.
+    pub fn remove_clip_exact(
+        &mut self,
+        track_id: &str,
+        bar: u32,
+        offset_ticks: u32,
+    ) -> anyhow::Result<ArrangementSlot> {
+        use anyhow::Context;
+        let index = self
+            .find_exact_clip(track_id, bar, offset_ticks)?
+            .with_context(|| {
+                format!("no clip on {track_id} at bar {bar} + {offset_ticks} ticks")
+            })?;
+        Ok(self.arrangement.remove(index))
+    }
+
+    /// Resize the unique clip at `(track_id, bar, offset_ticks)` to `len_bars` (min 1),
+    /// preserving all other arrangement slots in order.
+    pub fn resize_clip_exact(
+        &mut self,
+        track_id: &str,
+        bar: u32,
+        offset_ticks: u32,
+        len_bars: u32,
+    ) -> anyhow::Result<usize> {
+        use anyhow::{ensure, Context};
+        ensure!(len_bars > 0, "clip length must be at least 1 bar");
+        let index = self
+            .find_exact_clip(track_id, bar, offset_ticks)?
+            .with_context(|| {
+                format!("no clip on {track_id} at bar {bar} + {offset_ticks} ticks")
+            })?;
+        let tpb = self.ticks_per_bar();
+        ensure!(
+            bar.checked_add(len_bars)
+                .and_then(|n| n.checked_mul(tpb))
+                .and_then(|n| n.checked_add(offset_ticks))
+                .is_some(),
+            "invalid clip length or position"
+        );
+        self.arrangement[index].len_bars = Some(len_bars);
+        Ok(index)
+    }
+
+    /// Set the gain (`0.0..=2.0`) of the unique clip at `(track_id, bar, offset_ticks)`,
+    /// preserving all other arrangement slots in order.
+    pub fn set_clip_gain_exact(
+        &mut self,
+        track_id: &str,
+        bar: u32,
+        offset_ticks: u32,
+        gain: f32,
+    ) -> anyhow::Result<usize> {
+        use anyhow::{ensure, Context};
+        ensure!(
+            gain.is_finite() && (0.0..=2.0).contains(&gain),
+            "clip gain must be 0..=2"
+        );
+        let index = self
+            .find_exact_clip(track_id, bar, offset_ticks)?
+            .with_context(|| {
+                format!("no clip on {track_id} at bar {bar} + {offset_ticks} ticks")
+            })?;
+        self.arrangement[index].gain = gain;
+        Ok(index)
+    }
+
+    /// Move the unique clip at `(track_id, source_bar, source_offset_ticks)` to
+    /// `(track_id, dest_bar, dest_offset_ticks)`, rejecting invalid offsets,
+    /// overflow, missing sources, or colliding destination keys.
+    pub fn move_clip_offset_exact(
+        &mut self,
+        track_id: &str,
+        source_bar: u32,
+        source_offset_ticks: u32,
+        dest_bar: u32,
+        dest_offset_ticks: u32,
+    ) -> anyhow::Result<usize> {
+        use anyhow::{ensure, Context};
+        let src_index = self
+            .find_exact_clip(track_id, source_bar, source_offset_ticks)?
+            .with_context(|| {
+                format!(
+                    "no clip on {track_id} at bar {source_bar} + {source_offset_ticks} ticks"
+                )
+            })?;
+        let dest_existing = self.find_exact_clip(track_id, dest_bar, dest_offset_ticks)?;
+        if let Some(existing) = dest_existing {
+            if existing == src_index {
+                return Ok(src_index);
+            }
+            anyhow::bail!(
+                "clip already exists on {track_id} at bar {dest_bar} + {dest_offset_ticks} ticks"
+            );
+        }
+        let tpb = self.ticks_per_bar();
+        let span = self.arrangement[src_index]
+            .len_bars
+            .unwrap_or_else(|| self.pattern_bars(&self.arrangement[src_index].pattern));
+        ensure!(
+            span > 0
+                && dest_bar
+                    .checked_add(span)
+                    .and_then(|n| n.checked_mul(tpb))
+                    .and_then(|n| n.checked_add(dest_offset_ticks))
+                    .is_some(),
+            "invalid clip length or position"
+        );
+        self.arrangement[src_index].bar = dest_bar;
+        self.arrangement[src_index].offset_ticks = dest_offset_ticks;
+        Ok(src_index)
+    }
+
+    /// Describe overlaps and playback shadowing for `self.arrangement[slot_index]`
+    /// under first-covering-slot playback (earliest start tick wins, tie-broken
+    /// by arrangement order; overlapping clips are not layered).
+    pub fn clip_overlap_warnings(&self, slot_index: usize) -> Vec<String> {
+        let Some(slot) = self.arrangement.get(slot_index) else {
+            return Vec::new();
+        };
+        let tpb = self.ticks_per_bar();
+        let span_ticks = |s: &ArrangementSlot| -> Option<(u32, u32, u32)> {
+            let bars = s.len_bars.unwrap_or_else(|| self.pattern_bars(&s.pattern)).max(1);
+            let start = s.bar.checked_mul(tpb)?.checked_add(s.offset_ticks)?;
+            let end = start.checked_add(bars.checked_mul(tpb)?)?;
+            Some((start, end, bars))
+        };
+        let Some((start, end, _)) = span_ticks(slot) else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        for (other_idx, other) in self.arrangement.iter().enumerate() {
+            if other_idx == slot_index || other.track != slot.track {
+                continue;
+            }
+            let Some((o_start, o_end, o_bars)) = span_ticks(other) else {
+                continue;
+            };
+            if !(start < o_end && o_start < end) {
+                continue;
+            }
+            if o_start < start || (o_start == start && other_idx < slot_index) {
+                if o_start <= start && o_end >= end {
+                    warnings.push(format!(
+                        "shadowed completely by earlier clip '{}' at bar {}+{}t ({} bars) — first-covering-slot playback plays '{}' instead of '{}'",
+                        other.pattern, other.bar, other.offset_ticks, o_bars, other.pattern, slot.pattern
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "partially shadowed by earlier clip '{}' at bar {}+{}t ({} bars) during overlapping ticks (overlapping clips are not layered)",
+                        other.pattern, other.bar, other.offset_ticks, o_bars
+                    ));
+                }
+            } else {
+                warnings.push(format!(
+                    "overlaps and shadows later clip '{}' at bar {}+{}t ({} bars) during overlapping ticks (overlapping clips are not layered)",
+                    other.pattern, other.bar, other.offset_ticks, o_bars
+                ));
+            }
+        }
+        warnings
     }
 
     /// Place a specific pattern (`pattern_id`) at `bar` on `track_id`, clearing
@@ -1909,7 +2475,7 @@ impl Project {
             volume_automation: Vec::new(),
             modulators: Vec::new(),
             clap_fx: Vec::new(), tuning_cents: 0.0, pitch_bend_range_semitones: 2,
-            input: None,
+            input: None, freeze: None, sidechain_source: None,
         });
         tid
     }
@@ -1919,12 +2485,39 @@ impl Project {
         let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else { return false };
         let removed = self.tracks.remove(pos);
         self.arrangement.retain(|s| s.track != removed.id);
+        for tr in &mut self.tracks {
+            if tr.sidechain_source.as_deref() == Some(removed.id.as_str()) {
+                tr.sidechain_source = None;
+            }
+        }
+        for sec in &mut self.sections {
+            sec.foreground_track_ids.retain(|tid| tid != &removed.id);
+        }
         self.patterns.retain(|pat| {
             let owned = removed.patterns.iter().any(|pid| pid == pat.id());
             let used = self.tracks.iter().any(|t| t.patterns.iter().any(|pid| pid == pat.id()));
             !owned || used
         });
         true
+    }
+
+    /// L5 · Configure or clear a track's sidechain compressor key source, rejecting
+    /// missing tracks, self-routing, and sidechain cycles.
+    pub fn set_track_sidechain(
+        &mut self,
+        track_id: &str,
+        source_track_id: Option<String>,
+    ) -> Result<(), String> {
+        let Some(idx) = self.tracks.iter().position(|t| t.id == track_id) else {
+            return Err(format!("no track '{track_id}'"));
+        };
+        let prev = self.tracks[idx].sidechain_source.clone();
+        self.tracks[idx].sidechain_source = source_track_id;
+        if let Err(err) = self.validate() {
+            self.tracks[idx].sidechain_source = prev;
+            return Err(err.to_string());
+        }
+        Ok(())
     }
 
     /// Cycle a track Drum↔Melodic (Audio unchanged), swapping the soundfont bank.
@@ -2122,7 +2715,7 @@ mod tests {
             volume_automation: Vec::new(),
             modulators: vec![],
                 clap_fx: vec![], tuning_cents: 0.0, pitch_bend_range_semitones: 2,
-                input: None,
+                input: None, freeze: None, sidechain_source: None,
             }
         }
         let tracks = vec![
@@ -2159,6 +2752,7 @@ mod tests {
         p.audio_clips.push(AudioClip {
             track: "a".into(), path: "x.wav".into(),
             start_sec: 12.0, offset_sec: 0.0, len_sec: 8.0, gain: 1.0,
+            ..Default::default()
         });
         assert_eq!(p.song_bars(), 10);
     }
@@ -2456,6 +3050,7 @@ mod tests {
         p.audio_clips.push(AudioClip {
             track: "t1".into(), path: "kick.wav".into(),
             start_sec: 1.5, offset_sec: 0.0, len_sec: 2.0, gain: 1.0,
+            ..Default::default()
         });
         let json = serde_json::to_string(&p).unwrap();
         let back: Project = serde_json::from_str(&json).unwrap();
@@ -2488,6 +3083,7 @@ mod tests {
         p.audio_clips.push(AudioClip {
             track: "audio1".into(), path: "loop.wav".into(),
             start_sec: 4.0, offset_sec: 0.0, len_sec: 8.0, gain: 1.0,
+            ..Default::default()
         });
         p
     }
@@ -2552,6 +3148,36 @@ mod tests {
         p.remove_audio_clip(0);
         assert!(p.audio_clips.is_empty());
         p.remove_audio_clip(5); // out of range: no panic
+    }
+
+    #[test]
+    fn audio_clip_split_reverse_stretch_and_duplicate() {
+        let mut p = clip_project(); // start 4, offset 0, len 8, rate 1.0
+        p.set_audio_clip_rate(0, 2.0); // squeeze 2x -> len 4, source span stays 8
+        assert!((p.audio_clips[0].len_sec - 4.0).abs() < 1e-6);
+        assert!((p.audio_clips[0].playback_rate - 2.0).abs() < 1e-6);
+
+        // Split at start+1.5 -> left len 1.5 (offset 0), right len 2.5 (offset 3.0 source sec)
+        let right = p.split_audio_clip(0, 5.5).expect("split succeeds");
+        assert_eq!(right, 1);
+        assert!((p.audio_clips[0].len_sec - 1.5).abs() < 1e-6);
+        assert!((p.audio_clips[1].start_sec - 5.5).abs() < 1e-6);
+        assert!((p.audio_clips[1].offset_sec - 3.0).abs() < 1e-6);
+        assert!((p.audio_clips[1].len_sec - 2.5).abs() < 1e-6);
+        assert!(p.audio_clips[0].fade_out_sec > 0.0);
+        assert!(p.audio_clips[1].fade_in_sec > 0.0);
+
+        // Reverse and split right clip: left gets later source offset!
+        p.reverse_audio_clip(1);
+        assert!(p.audio_clips[1].reversed);
+        let r2 = p.split_audio_clip(1, 6.5).expect("reversed split succeeds");
+        assert_eq!(r2, 2);
+        // right2 len = 1.5 -> source span 3.0; left (clip 1) plays later half -> offset 3.0 + 3.0 = 6.0
+        assert!((p.audio_clips[1].offset_sec - 6.0).abs() < 1e-6);
+        assert!((p.audio_clips[2].offset_sec - 3.0).abs() < 1e-6);
+
+        let dup = p.duplicate_audio_clip(0).expect("duplicate succeeds");
+        assert!((p.audio_clips[dup].start_sec - 5.5).abs() < 1e-6);
     }
 
     #[test]
@@ -2792,5 +3418,154 @@ mod expressive_sampler_tests {
         assert!(p.set_note_velocity("phrase", 60, 62, 108));
         let Pattern::PianoRoll(pr) = p.patterns.last().unwrap() else { panic!("piano") };
         assert_eq!((pr.notes[0].tick, pr.notes[0].duration, pr.notes[0].vel), (62, 79, 108));
+    }
+}
+
+#[cfg(test)]
+mod exact_clip_tests {
+    use super::*;
+
+    fn bass_project_with_eight_bar_clip() -> Project {
+        let mut p = Project::default_project();
+        p.patterns.push(Pattern::PianoRoll(PianoRollPattern {
+            id: "bass_long".into(),
+            name: "Bass Long".into(),
+            bars: 8,
+            ticks_per_bar: 480,
+            notes: vec![Note { pitch: 36, tick: 0, duration: 120, vel: 90 }],
+            legato: false,
+            cc_events: Vec::new(),
+            pitch_bends: Vec::new(),
+            legato_overlap_ticks: 0,
+            legato_max_gap_ticks: None,
+            swing: None,
+        }));
+        p.patterns.push(Pattern::PianoRoll(PianoRollPattern {
+            id: "bass_fill".into(),
+            name: "Bass Fill".into(),
+            bars: 1,
+            ticks_per_bar: 480,
+            notes: vec![Note { pitch: 48, tick: 0, duration: 120, vel: 95 }],
+            legato: false,
+            cc_events: Vec::new(),
+            pitch_bends: Vec::new(),
+            legato_overlap_ticks: 0,
+            legato_max_gap_ticks: None,
+            swing: None,
+        }));
+        let bass = p.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        bass.patterns.push("bass_long".into());
+        bass.patterns.push("bass_fill".into());
+        p.arrangement.retain(|s| s.track != "t2");
+        p.arrangement.insert(
+            0,
+            ArrangementSlot {
+                track: "t2".into(),
+                pattern: "bass_long".into(),
+                bar: 0,
+                offset_ticks: 0,
+                len_bars: Some(8),
+                gain: 1.0,
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn exact_clip_operations_preserve_neighbors_and_order() {
+        let mut p = bass_project_with_eight_bar_clip();
+        let initial_slots = p.arrangement.clone();
+        let long_idx = p.find_exact_clip("t2", 0, 0).unwrap().expect("8-bar bass clip at bar 0");
+        assert_eq!(long_idx, 0);
+
+        // Place a 1-bar clip at 2+120t: must NOT erase the 8-bar bass clip at index 0.
+        let fill_idx = p
+            .place_clip_exact("t2", "bass_fill", 2, 120, Some(1), 0.9)
+            .unwrap();
+        assert_eq!(fill_idx, initial_slots.len());
+        assert_eq!(&p.arrangement[..initial_slots.len()], &initial_slots[..]);
+
+        // Place a second clip at the same bar (bar 2) with a different offset (2+240t).
+        let second_idx = p
+            .place_clip_exact("t2", "p2", 2, 240, Some(1), 0.75)
+            .unwrap();
+        assert_eq!(second_idx, fill_idx + 1);
+        assert_eq!(p.find_exact_clip("t2", 2, 120).unwrap(), Some(fill_idx));
+        assert_eq!(p.find_exact_clip("t2", 2, 240).unwrap(), Some(second_idx));
+        assert_eq!(p.find_exact_clip("t2", 2, 0).unwrap(), None);
+
+        // Replace the clip at 2+120t in place: preserves all other slots in exact order.
+        let replaced_idx = p
+            .place_clip_exact("t2", "p2", 2, 120, Some(2), 0.8)
+            .unwrap();
+        assert_eq!(replaced_idx, fill_idx);
+        assert_eq!(p.arrangement[0], initial_slots[0]);
+        assert_eq!(p.arrangement[1], initial_slots[1]);
+        assert_eq!(p.arrangement[fill_idx].pattern, "p2");
+        assert_eq!(p.arrangement[fill_idx].len_bars, Some(2));
+        assert_eq!(p.arrangement[second_idx].offset_ticks, 240);
+
+        // Remove 2+120t: preserves the 8-bar clip at 0, drums at 1, and 2+240t in order.
+        let removed = p.remove_clip_exact("t2", 2, 120).unwrap();
+        assert_eq!((removed.bar, removed.offset_ticks, removed.pattern.as_str()), (2, 120, "p2"));
+        assert_eq!(p.arrangement.len(), initial_slots.len() + 1);
+        assert_eq!(p.arrangement[0], initial_slots[0]);
+        assert_eq!(p.arrangement[1], initial_slots[1]);
+        assert_eq!((p.arrangement[2].bar, p.arrangement[2].offset_ticks), (2, 240));
+    }
+
+    #[test]
+    fn exact_clip_operations_reject_invalid_targets_owners_offsets_and_duplicates() {
+        let mut p = bass_project_with_eight_bar_clip();
+        let audio_id = p.add_track(TrackType::Audio);
+        let tpb = p.ticks_per_bar();
+
+        // Offset equal to ticks_per_bar rejected on lookup, place, and remove.
+        assert!(p.find_exact_clip("t2", 2, tpb).is_err());
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, tpb, Some(1), 1.0).is_err());
+        assert!(p.remove_clip_exact("t2", 2, tpb).is_err());
+
+        // Missing target rejected on remove.
+        assert!(p.remove_clip_exact("t2", 2, 120).is_err());
+
+        // Invalid owner rejected: pattern from another track, missing track, audio track.
+        assert!(p.place_clip_exact("t1", "bass_fill", 2, 0, Some(1), 1.0).is_err());
+        assert!(p.place_clip_exact("missing", "bass_fill", 2, 0, Some(1), 1.0).is_err());
+        assert!(p.place_clip_exact(&audio_id, "bass_fill", 2, 0, Some(1), 1.0).is_err());
+
+        // Invalid length or gain rejected.
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, 0, Some(0), 1.0).is_err());
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, 0, Some(1), -0.1).is_err());
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, 0, Some(1), 2.5).is_err());
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, 0, Some(1), f32::NAN).is_err());
+
+        // Ambiguous duplicate keys rejected on lookup, place, and remove.
+        p.arrangement.push(ArrangementSlot {
+            track: "t2".into(),
+            pattern: "bass_fill".into(),
+            bar: 2,
+            offset_ticks: 120,
+            len_bars: Some(1),
+            gain: 1.0,
+        });
+        p.arrangement.push(ArrangementSlot {
+            track: "t2".into(),
+            pattern: "p2".into(),
+            bar: 2,
+            offset_ticks: 120,
+            len_bars: Some(1),
+            gain: 1.0,
+        });
+        assert!(p.find_exact_clip("t2", 2, 120).is_err());
+        assert!(p.place_clip_exact("t2", "bass_fill", 2, 120, Some(1), 1.0).is_err());
+        assert!(p.remove_clip_exact("t2", 2, 120).is_err());
+    }
+
+    #[test]
+    fn covering_bar_helpers_retain_existing_behavior() {
+        let mut p = bass_project_with_eight_bar_clip();
+        assert!(p.place_pattern_id("t2", 2, "bass_fill"));
+        assert!(!p.arrangement.iter().any(|s| s.track == "t2" && s.bar == 0));
+        assert!(p.arrangement.iter().any(|s| s.track == "t2" && s.bar == 2 && s.pattern == "bass_fill"));
     }
 }

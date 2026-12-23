@@ -77,6 +77,9 @@ impl DawView {
         let click_bounds = bounds.clone();
         let click_track = track_id.clone();
         let drop_track = track_id.clone();
+        let arm_track = track_id.clone();
+        let is_armed = self.volume_auto_recorder.is_armed(track_id);
+        let is_writing = self.volume_auto_recorder.is_active();
         let selector = format!("volume-lane-{track_id}");
         div()
             .id(SharedString::from(selector.clone()))
@@ -155,6 +158,67 @@ impl DawView {
                     )
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| EmptyDrag))
             }))
+            .child(
+                div()
+                    .id(SharedString::from(format!("auto-controls-{track_id}")))
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        theme
+                            .cell_btn(
+                                SharedString::from(format!("auto-arm-{track_id}")),
+                                if is_armed { "Auto: Armed" } else { "Arm Auto" },
+                                is_armed,
+                                accent,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_volume_automation_arm(&arm_track, cx);
+                                if this.volume_auto_recorder.is_armed(&arm_track)
+                                    && !this.volume_auto_recorder.is_active()
+                                {
+                                    this.start_volume_automation_pass(None);
+                                }
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .children((is_armed && is_writing).then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                theme
+                                    .cell_btn(
+                                        SharedString::from(format!("auto-commit-{track_id}")),
+                                        "Commit Auto",
+                                        false,
+                                        0x6cc18e,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_volume_automation_pass(cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
+                                theme
+                                    .cell_btn(
+                                        SharedString::from(format!("auto-cancel-{track_id}")),
+                                        "Cancel",
+                                        false,
+                                        theme.panel_alt,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_volume_automation_pass(cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                    })),
+            )
     }
 
     fn edit_volume_point(
@@ -211,5 +275,90 @@ impl DawView {
             }
             cx.notify();
         }
+    }
+
+    /// Arm/disarm a track's volume fader for live automation pass writing (K3).
+    pub(super) fn toggle_volume_automation_arm(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        let armed = self.volume_auto_recorder.toggle_arm(track_id);
+        self.st.set_status(if armed {
+            format!("Volume automation armed on {track_id}")
+        } else {
+            format!("Volume automation disarmed on {track_id}")
+        });
+        cx.notify();
+    }
+
+    /// Start capturing armed volume fader gestures for a pass (K3).
+    pub(super) fn start_volume_automation_pass(&mut self, punch_window: Option<(u32, u32)>) {
+        self.volume_auto_recorder
+            .start_pass(&self.st.project, punch_window);
+    }
+
+    /// Commit captured armed volume fader gestures as one undoable pass (K3).
+    pub(super) fn commit_volume_automation_pass(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.st.project.clone();
+        match self.volume_auto_recorder.commit_pass(&mut self.st.project) {
+            Ok(tracks) if !tracks.is_empty() => {
+                self.undo.record("volume automation pass", &snapshot);
+                self.push_live();
+                self.st.set_status(format!(
+                    "Committed volume automation pass ({})",
+                    tracks.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.st.set_status(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancel an active volume automation pass without altering the project (K3).
+    pub(super) fn cancel_volume_automation_pass(&mut self, cx: &mut Context<Self>) {
+        self.volume_auto_recorder.cancel_pass();
+        self.st.set_status("Volume automation pass cancelled");
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daw_core::project::Project;
+    use daw_io::Host;
+
+    #[gpui::test]
+    fn k3_volume_automation_arm_write_cancel_and_commit_one_undo_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, _c, _a) = Host::headless();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
+            v.sf2_missing = false;
+            v
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.st.project.tracks[1].volume_automation.is_empty());
+
+            // Arm & start pass, write fader gestures, then CANCEL -> project stays untouched!
+            v.toggle_volume_automation_arm("t2", cx);
+            v.start_volume_automation_pass(Some((0, 960)));
+            v.volume_auto_recorder.record_fader("t2", 120, 0.6);
+            v.volume_auto_recorder.record_fader("t2", 480, 1.2);
+            v.cancel_volume_automation_pass(cx);
+            assert!(v.st.project.tracks[1].volume_automation.is_empty());
+
+            // Start second pass, write gestures, COMMIT -> one undoable pass!
+            v.start_volume_automation_pass(Some((0, 960)));
+            v.volume_auto_recorder.record_fader("t2", 120, 0.6);
+            v.volume_auto_recorder.record_fader("t2", 480, 1.2);
+            v.commit_volume_automation_pass(cx);
+            assert!(v.st.project.tracks[1].volume_automation.len() >= 2);
+
+            // Single undo restores the original empty automation lane!
+            v.undo();
+            assert!(v.st.project.tracks[1].volume_automation.is_empty());
+        });
     }
 }

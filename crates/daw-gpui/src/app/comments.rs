@@ -288,6 +288,9 @@ impl DawView {
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(theme.border))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 theme
                                     .cell_btn(
@@ -301,8 +304,25 @@ impl DawView {
                                         self.accent(),
                                     )
                                     .debug_selector(|| "comment-menu-item".into())
+                                    .on_click(cx.listener({
+                                        let loc = location.clone();
+                                        move |this, _, window, cx| {
+                                            this.start_comment(loc.clone(), window);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                theme
+                                    .cell_btn(
+                                        "cue-player-menu-item",
+                                        "Cue this player",
+                                        false,
+                                        self.accent(),
+                                    )
+                                    .debug_selector(|| "cue-player-menu-item".into())
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_comment(location.clone(), window);
+                                        this.open_cue_composer(&location.track_id, location.bar, window);
                                         cx.notify();
                                     })),
                             ),

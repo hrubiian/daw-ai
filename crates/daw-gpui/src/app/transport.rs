@@ -33,7 +33,8 @@ impl DawView {
         // Pausing also punches out an active audio take.
         if !self.playing {
             use daw_core::audio::input::RecordPhase;
-            if self.audio_take_active || matches!(self.audio_rec.phase, RecordPhase::AwaitingRoll | RecordPhase::Recording) {
+            let rec = self.host.recording.status();
+            if rec.take_active || matches!(rec.phase, RecordPhase::AwaitingRoll | RecordPhase::Recording) {
                 self.stop_audio_take();
             }
         }
@@ -56,19 +57,20 @@ impl DawView {
 
     /// True stop: pause and return the playhead to the start.
     pub(super) fn stop(&mut self) {
+        self.cancel_mix_gesture();
         if self.midi_recording {
             self.end_midi_record();
         }
         {
             use daw_core::audio::input::RecordPhase;
-            if self.audio_take_active {
+            let rec = self.host.recording.status();
+            if rec.take_active {
                 self.stop_audio_take();
-            } else if !self.audio_take_finishing {
-                match self.audio_rec.phase {
+            } else if !rec.take_finishing {
+                match rec.phase {
                     RecordPhase::AwaitingRoll | RecordPhase::Recording => self.stop_audio_take(),
                     // Stop while armed-but-idle disarms (closes the input stream).
                     RecordPhase::Armed => {
-                        self.audio_rec.disarm();
                         self.host.disarm_input();
                         self.armed_track = None;
                         self.armed_input = None;
@@ -98,34 +100,20 @@ impl DawView {
         }
     }
 
-    /// Insert a recorded note into the open pattern (dedup on pitch+tick, keep
-    /// sorted), then push the live project to the engine.
-    pub(super) fn insert_recorded_note(&mut self, idx: usize, note: daw_core::project::Note) {
-        // One label for the whole take: coalescing folds a run of notes into
-        // a single undo step.
-        self.undo.record("record MIDI", &self.st.project);
-        if let daw_core::project::Pattern::PianoRoll(pr) = &mut self.st.project.patterns[idx] {
-            if !pr.notes.iter().any(|n| n.pitch == note.pitch && n.tick == note.tick) {
-                pr.notes.push(note);
-                pr.notes.sort_by_key(|n| (n.tick, n.pitch));
-            }
-        }
-        self.push_live();
-    }
-
-    /// Flush still-held notes and disarm. Safe to call when not recording.
+    /// Finish the pinned pass, including expression and release events.
     pub(super) fn end_midi_record(&mut self) {
-        if !self.midi_recording {
-            return;
-        }
-        self.recorder.punch_window = None;
-        let ph = self.st.playhead();
-        if let Some((idx, len)) = self.open_pr_pattern() {
-            for note in self.recorder.stop(ph, len) {
-                self.insert_recorded_note(idx, note);
-            }
-        }
+        if !self.midi_recording { return; }
         self.midi_recording = false;
+        let ph = self.st.playhead();
+        if let Some(pass) = self.midi_pass.take() {
+            let result = pass.finish(&mut self.st.project, ph);
+            self.sync_midi_strip();
+            if let Err(err) = result {
+                self.st.set_status(err);
+                return;
+            }
+            self.push_live();
+        }
         self.st.set_status("recording stopped");
     }
 
@@ -151,6 +139,15 @@ impl DawView {
             }
             self.playing = true;
         }
+        let Some(pass) = daw_io::midi::MidiPass::start(
+            &self.st.project, self.st.selected_track.as_deref().unwrap_or_default(),
+            self.st.project.patterns[idx].id(), self.st.playhead(),
+        ) else {
+            self.st.set_status("select a track with a playable MIDI pattern");
+            return;
+        };
+        self.midi_pass = Some(pass);
+        self.sync_midi_strip();
         self.undo.record("record MIDI", &self.st.project);
         let lr = self.st.project.loop_region.clone();
         if !lr.enabled {
@@ -160,18 +157,7 @@ impl DawView {
                 pr.notes.clear();
             }
         }
-        self.recorder.punch_window = if lr.punch_in || lr.punch_out {
-            let (s, e) = lr.ticks_in(self.st.project.ticks_per_bar());
-            Some((
-                if lr.punch_in { s } else { 0 },
-                if lr.punch_out { e } else { u32::MAX },
-            ))
-        } else {
-            None
-        };
         self.push_live();
-        let ph = self.st.playhead();
-        self.recorder.start(ph);
         self.piano_step_input = None;
         self.midi_recording = true;
         self.st.set_status("recording MIDI…");
@@ -184,7 +170,8 @@ impl DawView {
         use daw_core::{audio::MAX_STRIPS, project::TrackType};
         let playable = self.st.project.tracks.iter().take(MAX_STRIPS).enumerate()
             .filter(|(_, track)| track.track_type != TrackType::Audio);
-        let target = playable.clone().find(|(_, track)| Some(&track.id) == self.st.selected_track.as_ref())
+        let target_id = self.midi_pass.as_ref().map(|p| &p.track_id).or(self.st.selected_track.as_ref());
+        let target = playable.clone().find(|(_, track)| Some(&track.id) == target_id)
             .or_else(|| playable.clone().find(|(_, track)| Some(&track.id) == self.midi_track.as_ref()))
             .or_else(|| playable.into_iter().next());
         self.midi_track = target.map(|(_, track)| track.id.clone());
@@ -203,14 +190,16 @@ impl DawView {
 
     /// Rec pill: audio track → audio take flow; otherwise the MIDI-record flow.
     pub(super) fn toggle_record(&mut self) {
+        if self.midi_recording { self.end_midi_record(); return; }
         use daw_core::audio::input::RecordPhase;
-        if self.audio_take_active { self.stop_audio_take(); return; }
-        if self.audio_take_finishing { self.st.set_status("finishing take…"); return; }
+        let rec = self.host.recording.status();
+        if rec.take_active { self.stop_audio_take(); return; }
+        if rec.take_finishing { self.st.set_status("finishing take…"); return; }
         if !self.selected_track_is_audio() {
             self.toggle_midi_record();
             return;
         }
-        match self.audio_rec.phase {
+        match rec.phase {
             RecordPhase::Idle => self.arm_audio_record(),
             RecordPhase::Armed => self.start_audio_take(),
             RecordPhase::AwaitingRoll | RecordPhase::Recording => self.stop_audio_take(),
@@ -229,11 +218,7 @@ impl DawView {
         cfg.input_device = input.device.clone();
         cfg.input_channels = input.channels;
         match self.host.arm_input(&cfg, input.source) {
-            Ok(cs) => {
-                cs.reset_clip_latch();
-                let name = cs.device_name.clone();
-                let guitar = self.host.capture_uses_guitar(input.source);
-                self.audio_rec.arm();
+            Ok((name, guitar)) => {
                 self.armed_track = Some(track_id.to_owned());
                 self.armed_input = Some(input);
                 self.capture_guitar = guitar;
@@ -246,13 +231,13 @@ impl DawView {
     /// Re-open the capture stream after a device/channel change, never mid-take.
     pub(super) fn rearm_capture_if_armed(&mut self) {
         use daw_core::audio::input::RecordPhase;
-        if !self.audio_take_active && !self.audio_take_finishing && self.host.capture.is_some() && self.audio_rec.phase == RecordPhase::Armed {
+        let rec = self.host.recording.status();
+        if !rec.take_active && !rec.take_finishing && rec.armed && rec.phase == RecordPhase::Armed {
             let Some(track) = self.armed_track.clone() else { return };
             let monitoring = self.track_monitoring(&track);
             self.host.disarm_input();
-            self.audio_rec.disarm();
             self.arm_audio_track(&track);
-            if monitoring && self.host.capture.is_some() {
+            if monitoring && self.host.recording.is_armed() {
                 self.enable_track_monitor(&track);
             }
         }
@@ -265,12 +250,11 @@ impl DawView {
         // The route must belong to the track receiving this take.
         if self.armed_track.as_deref() != Some(track_id.as_str())
             || self.armed_input != self.effective_track_input(&track_id)
-            || self.host.capture.is_none()
+            || !self.host.recording.is_armed()
         {
             self.host.disarm_input();
-            self.audio_rec.disarm();
             self.arm_audio_record();
-            if self.audio_rec.phase != daw_core::audio::input::RecordPhase::Armed { return; }
+            if self.host.recording.status().phase != daw_core::audio::input::RecordPhase::Armed { return; }
         }
         if let Some(input) = self.effective_track_input(&track_id) {
             self.capture_guitar = self.host.capture_uses_guitar(input.source);
@@ -279,37 +263,21 @@ impl DawView {
             self.st.set_status(format!("cannot record guitar rack: {e}"));
             return;
         }
-        let safe: String = track_id
-            .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let stamp = daw_core::audio::input::utc_timestamp(now);
-        // Session base: the writer appends "-p<N>.wav" per loop pass.
-        let base = std::path::PathBuf::from(format!("recordings/{safe}-{stamp}"));
-        if let Some(parent) = base.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Some(cs) = self.host.capture.as_ref() else { return };
         if self.config.guitar.ampforge_enabled {
             if let Some(plugin) = self.host.monitor.as_mut().and_then(|m| m.plugin.as_mut()) { plugin.hide_editor(); }
         }
+        self.host.recording.set_latency_trim_ms(self.config.latency_trim_ms);
         let bars = if self.playing { 0 } else { self.config.count_in_bars };
-        if let Some(session) = &self.host.session {
-            if let Err(e) = session.start_recording(bars, || cs.begin_session(base)) {
-                self.st.set_status(e.to_string());
-                return;
-            }
+        let res = if let Some(session) = &self.host.session {
+            session.start_recording_on_track(&track_id, bars)
         } else {
-            cs.begin_session(base);
-            let _ = self.send_command(SequencerCommand::RecordStart { count_in_bars: bars });
+            let base = self.st.project_path.as_deref().and_then(std::path::Path::parent);
+            self.host.recording.start_take(&track_id, bars, base)
+        };
+        if let Err(e) = res {
+            self.st.set_status(e.to_string());
+            return;
         }
-        self.rec_track = Some(track_id.clone());
-        self.audio_rec.begin();
-        self.audio_take_active = true;
         self.playing = true;
         self.st.set_status(if bars > 0 {
             format!("count-in: {bars} bar(s)…")
@@ -319,96 +287,94 @@ impl DawView {
     }
 
     /// Punch out: finalize the take; the transport keeps rolling. The clip is
-    /// placed when the TakeResult arrives in `poll_recording`.
+    /// committed by `RecordingController` (or placed in `poll_recording` when standalone).
     pub(super) fn stop_audio_take(&mut self) {
-        self.audio_take_active = false;
-        self.audio_take_finishing = true;
-        if let Some(cs) = self.host.capture.as_ref() {
-            cs.end_session();
-        }
-        let _ = self.send_command(SequencerCommand::RecordStop);
+        self.host.recording.stop_take(false);
         self.st.set_status("finishing take…");
     }
 
     /// Per-frame: latch the roll tick, collect finished takes into clips.
     /// Returns true while the meter should repaint (capture stream open).
     pub(super) fn poll_recording(&mut self) -> bool {
-        use daw_core::audio::input::{RecordPhase, TRANSPORT_ROLLING};
-        // Acquire completion before draining results: a finished writer has
-        // published every take, so reopening cannot discard an unread WAV.
-        let writer_finished = self.host.capture.as_ref()
-            .is_none_or(|c| !c.shared.session_active.load(Ordering::Acquire));
-        if self.audio_rec.phase == RecordPhase::AwaitingRoll
-            && self.host.transport_state.load(Ordering::Relaxed) == TRANSPORT_ROLLING
-        {
-            let tick = self.host.roll_start_tick.load(Ordering::Relaxed);
-            self.audio_rec.rolled(tick);
-            self.st.set_status("recording…");
-        }
-
-        let results: Vec<daw_core::audio::input::TakeResult> = self
-            .host
-            .capture
-            .as_ref()
-            .map(|c| c.take_rx.try_iter().collect())
-            .unwrap_or_default();
-        for take in results {
-            if take.dropped_frames > 0 {
-                self.st.set_status(format!("warning: {} input frames dropped", take.dropped_frames));
+        use daw_io::recording::TakeOutcome;
+        if self.host.session.is_some() {
+            let (notices, _needs_release) = self.host.recording.drain_notices();
+            for notice in notices {
+                self.st.set_status(notice.status);
             }
-            let placement =
-                self.audio_rec.finish(take.start_tick, self.st.bpm(), self.config.latency_trim_ms, take.duration_sec);
-            let Some((start_sec, offset_sec, len_sec)) = placement else {
-                let _ = std::fs::remove_file(&take.path);
-                self.st.set_status("take too short — discarded");
-                continue;
-            };
-            // The take belongs to the track it was started on, even if the
-            // selection moved while it recorded (or that track is gone).
-            let target = self.rec_track.clone().or_else(|| self.st.selected_track.clone())
-                .filter(|id| self.st.project.tracks.iter().any(|t| &t.id == id
-                    && t.track_type == daw_core::project::TrackType::Audio));
-            let Some(track_id) = target else {
-                self.st.set_status(format!("take kept on disk (its track was removed): {}", take.path.display()));
-                continue;
-            };
-            let path_str = take.path.to_string_lossy().into_owned();
-            // Undo removes the clip from the project; the WAV stays on disk.
-            self.undo.record("record take", &self.st.project);
-            self.st.project.audio_clips.push(daw_core::project::AudioClip {
-                track: track_id.clone(),
-                path: path_str.clone(),
-                start_sec,
-                offset_sec,
-                len_sec,
-                gain: 1.0,
-            });
-            // Loop passes stack: silence the previous pass's clip (it stays
-            // in the project for manual comping — nothing is destroyed).
-            if let Some(prev) = self.audio_rec.last_clip.take() {
-                self.st.project.set_audio_clip_gain(prev, 0.0);
-            }
-            self.audio_rec.last_clip = Some(self.st.project.audio_clips.len() - 1);
-            self.audio_rec.pass += 1;
-            // (pump section 0c caches the waveform peaks for the new path)
-            self.push_live();
-            if self.audio_rec.pass > 1 {
-                self.st.set_status(format!("pass {} saved: {path_str}", self.audio_rec.pass));
-            } else {
-                self.st.set_status(format!("take saved: {path_str}"));
+            return self.host.recording.is_armed();
+        }
+        let (outcomes, _needs_release) = self.host.recording.poll_standalone(
+            self.st.bpm(),
+            &self.st.project.tempo_changes,
+            &self.st.project.tracks,
+            self.st.selected_track.as_deref(),
+            false,
+        );
+        for outcome in outcomes {
+            match outcome {
+                TakeOutcome::Rolled { .. } => {
+                    self.st.set_status("recording…");
+                }
+                TakeOutcome::Failed { message } => {
+                    self.st.set_status(message);
+                }
+                TakeOutcome::TooShort { .. } => {
+                    self.st.set_status("take too short — discarded");
+                }
+                TakeOutcome::TrackMissing { path } => {
+                    self.st.set_status(format!("take kept on disk (its track was removed): {}", path.display()));
+                }
+                TakeOutcome::SavedClip {
+                    track_id,
+                    path,
+                    start_sec,
+                    offset_sec,
+                    len_sec,
+                    silence_clip_index,
+                    dropped_frames,
+                    pass,
+                } => {
+                    if dropped_frames > 0 {
+                        self.st.set_status(format!("warning: {dropped_frames} input frames dropped"));
+                    }
+                    // Undo removes the clip from the project; the WAV stays on disk.
+                    self.undo.record("record take", &self.st.project);
+                    self.st.project.audio_clips.push(daw_core::project::AudioClip {
+                        track: track_id,
+                        path: path.clone(),
+                        start_sec,
+                        offset_sec,
+                        len_sec,
+                        gain: 1.0,
+                        ..Default::default()
+                    });
+                    // Loop passes stack: silence the previous pass's clip (it stays
+                    // in the project for manual comping — nothing is destroyed).
+                    if let Some(prev) = silence_clip_index {
+                        self.st.project.set_audio_clip_gain(prev, 0.0);
+                    }
+                    self.host
+                        .recording
+                        .record_last_clip(self.st.project.audio_clips.len() - 1);
+                    // (pump section 0c caches the waveform peaks for the new path)
+                    self.push_live();
+                    if pass > 1 {
+                        self.st.set_status(format!("pass {pass} saved: {path}"));
+                    } else {
+                        self.st.set_status(format!("take saved: {path}"));
+                    }
+                }
+                TakeOutcome::Finished => {}
             }
         }
-        if self.audio_take_finishing && writer_finished {
-            self.audio_take_finishing = false;
-            self.audio_rec.arm(); // Also recovers a count-in canceled before any frames arrived.
-        }
-        self.host.capture.is_some()
+        self.host.recording.is_armed()
     }
 
     /// A small input-level meter, shown while the capture stream is open.
     pub(super) fn input_meter(&self) -> Option<gpui::Div> {
         let theme = self.theme();
-        let (peak, clipped) = self.host.capture.as_ref()?.meter();
+        let (peak, clipped) = self.host.recording.meter()?;
         let bars = 12usize;
         let lit = (peak.min(1.0) * bars as f32).round() as usize;
         let cells = (0..bars).map(move |i| {
@@ -438,5 +404,119 @@ mod tests {
         assert_eq!(playhead_time(14_399, 120.), "00:59.996");
         assert_eq!(playhead_time(14_400, 120.), "01:00.000");
         assert_eq!(playhead_time(864_000, 120.), "01:00:00.000");
+    }
+
+    #[gpui::test]
+    fn poll_recording_surfaces_failure_clears_wait_and_preserves_previous_pass(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use daw_core::audio::input::{
+            CaptureFailureStage, CaptureStream, InputChannels, RecordPhase, TakeEvent, TakeFailure,
+            TakeResult,
+        };
+        use daw_core::project::{Project, TrackType};
+        use daw_io::host::Host;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!("daw_gpui_a2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("take-p1.wav");
+        let p2_partial = dir.join("take-p2.wav");
+        let p3 = dir.join("take-p3.wav");
+        std::fs::write(&p2_partial, b"partial-take-bytes").unwrap();
+
+        let (host, _commands, _audio) = Host::headless();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut project = Project::default_project();
+            project.add_track(TrackType::Audio);
+            let mut view = super::super::DawView::new(host, project, None, String::new(), cx);
+            view.config = Default::default();
+            view.sf2_missing = false;
+            view
+        });
+
+        view.update(cx, |v, _| {
+            let audio_id = v
+                .st
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.track_type == TrackType::Audio)
+                .unwrap()
+                .id
+                .clone();
+            let (capture, take_tx) = CaptureStream::synthetic(48_000, InputChannels::Mono(0));
+            capture.shared.session_active.store(true, Ordering::Release);
+            v.host.attach_synthetic_capture(capture);
+            v.host.recording.set_track_and_auto_release_for_test(Some(audio_id), false);
+            v.host.recording.set_take_active_for_test(true);
+            v.host.recording.begin_for_test(Some(0));
+
+            // Pass 1 succeeds.
+            take_tx
+                .send(TakeEvent::Saved(TakeResult {
+                    path: p1.clone(),
+                    duration_sec: 2.0,
+                    dropped_frames: 0,
+                    start_tick: 0,
+                }))
+                .unwrap();
+            v.poll_recording();
+            assert_eq!(v.st.project.audio_clips.len(), 1);
+            assert_eq!(v.st.project.audio_clips[0].gain, 1.0);
+            assert_eq!(v.host.recording.status().pass, 1);
+
+            // Pass 2 fails: partial file stays on disk and off the timeline; pass 1 stays audible.
+            take_tx
+                .send(TakeEvent::Failed(TakeFailure {
+                    path: p2_partial.clone(),
+                    stage: CaptureFailureStage::Write,
+                    message: "disk full".into(),
+                    frames_written: 64,
+                }))
+                .unwrap();
+            v.poll_recording();
+            assert_eq!(v.st.project.audio_clips.len(), 1);
+            assert_eq!(v.st.project.audio_clips[0].gain, 1.0);
+            assert_eq!(v.host.recording.status().pass, 1);
+            assert!(p2_partial.exists());
+            assert!(v.st.status.contains("capture failed (write"), "status: {}", v.st.status);
+
+            // Pass 3 succeeds in the same loop session and silences pass 1.
+            take_tx
+                .send(TakeEvent::Saved(TakeResult {
+                    path: p3.clone(),
+                    duration_sec: 2.0,
+                    dropped_frames: 0,
+                    start_tick: 0,
+                }))
+                .unwrap();
+            v.poll_recording();
+            assert_eq!(v.st.project.audio_clips.len(), 2);
+            assert_eq!(v.st.project.audio_clips[0].gain, 0.0);
+            assert_eq!(v.st.project.audio_clips[1].gain, 1.0);
+
+            // Final pass fails on punch-out: clears finishing wait and resets phase to Armed.
+            v.host.recording.set_take_active_for_test(false);
+            v.host.recording.set_take_finishing_for_test(true);
+            take_tx
+                .send(TakeEvent::Failed(TakeFailure {
+                    path: p2_partial.clone(),
+                    stage: CaptureFailureStage::Finalize,
+                    message: "flush failed".into(),
+                    frames_written: 32,
+                }))
+                .unwrap();
+            v.host.recording.set_session_active_for_test(false);
+            v.poll_recording();
+            let rec = v.host.recording.status();
+            assert!(!rec.take_finishing, "finishing wait must clear on failure");
+            assert_eq!(rec.phase, RecordPhase::Armed);
+            assert_eq!(v.st.project.audio_clips.len(), 2);
+            assert_eq!(v.st.project.audio_clips[1].gain, 1.0);
+            assert!(v.st.status.contains("capture failed (finalize"), "status: {}", v.st.status);
+        });
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,7 +1,7 @@
 use crate::midi::MidiEvent;
 use crate::midi_map::{ButtonAction, FaderParam, KnobParam, MidiMap};
 use crossbeam_channel::Sender;
-use daw_core::audio::input::{CaptureStream, RecordPhase, RecordingSession};
+use daw_io::recording::{CaptureSlot, RecordingController, TakeOutcome};
 use daw_core::dsp::output::OutputHistory;
 use daw_core::project::{ArrangementSlot, Instrument, Note, Pattern, Project, TrackType};
 use daw_core::sequencer::SequencerCommand;
@@ -69,6 +69,7 @@ pub struct App {
     pub is_playing:    bool,
     pub seq_tx:        Sender<SequencerCommand>,
     pub should_quit:   bool,
+    pub pending_quit:  bool,
     pub active_track:  usize,
     pub seq_row:       usize,
     pub seq_col:       usize,
@@ -84,11 +85,8 @@ pub struct App {
     /// Audio-take recording (same capture subsystem as the GUI): the input
     /// stream is open only while a take is recording or finishing.
     pub rec_transport: RecordTransport,
-    pub capture:       Option<CaptureStream>,
-    pub rec:           RecordingSession,
-    /// Track the current take lands on.
-    pub rec_track:     Option<String>,
-    pub rec_latency_trim_ms: f32,
+    pub recording:     RecordingController,
+    capture_slot:      CaptureSlot,
     /// A take was open at punch-out; keep the input until it arrives.
     pub rec_awaiting_final: bool,
     pub rec_status:    String,
@@ -109,9 +107,9 @@ pub struct App {
     // Piano-roll real-time MIDI recording
     pub playback_tick:        Arc<AtomicU32>,
     pub pr_midi_record:       bool,
-    pub pr_record_seq_start:  u32,
-    pub pr_record_pat_start:  u32,
-    pub pr_pending_notes:     HashMap<u8, (u32, u8)>,  // pitch → (on_tick, velocity)
+    pub midi_pass: Option<daw_io::midi::MidiPass>,
+    // Armed mixer volume-fader automation pass recorder (K3)
+    pub volume_auto_recorder: daw_core::sequencer::VolumeAutomationRecorder,
     // Hardware MIDI CC positions (0-127), initialised to midpoint
     pub knob_values:          HashMap<KnobParam, u8>,
     pub fader_values:         HashMap<FaderParam, u8>,
@@ -128,6 +126,12 @@ pub struct App {
     pub repl_target:          usize,                    // track index the buffer targets
     pub repl_bufs:            HashMap<String, String>,  // track id → mini-notation buffer
     pub repl_status:          String,
+    // D2: explicit local edit generation & idle draw/copy gating
+    pub local_edit_generation: u64,
+    pub ui_dirty:              bool,
+    pub last_animation_draw:   std::time::Instant,
+    pub vis_copies:            u64,
+    pub ui_paints:             u64,
 }
 
 /// File modification time, or `None` if it can't be read.
@@ -152,6 +156,14 @@ impl App {
             if daw_core::project::format::project_revision(&disk).ok() == daw_core::project::format::project_revision(&project).ok() { revision } else { "stale-loaded-project".into() }
         }));
         let saved_hash = daw_core::project::format::project_revision(&project).unwrap_or_default();
+        let recording = RecordingController::new(
+            seq_tx.clone(),
+            Arc::clone(&rec_transport.take_gate),
+            Arc::clone(&rec_transport.roll_start_tick),
+            Arc::clone(&rec_transport.transport_state),
+            Arc::new(AtomicU32::new(44_100)),
+            None,
+        );
         App {
             session: None,
             export_control: None,
@@ -164,6 +176,7 @@ impl App {
             is_playing: false,
             seq_tx,
             should_quit: false,
+            pending_quit: false,
             active_track: 0,
             seq_row: 0,
             seq_col: 0,
@@ -177,10 +190,8 @@ impl App {
             rename_buf: String::new(),
             is_recording: false,
             rec_transport,
-            capture: None,
-            rec: RecordingSession::default(),
-            rec_track: None,
-            rec_latency_trim_ms: 0.0,
+            recording,
+            capture_slot: CaptureSlot::new(),
             rec_awaiting_final: false,
             rec_status: String::new(),
             effects_param: 0,
@@ -199,9 +210,8 @@ impl App {
             midi_last_cc: None,
             playback_tick,
             pr_midi_record:      false,
-            pr_record_seq_start: 0,
-            pr_record_pat_start: 0,
-            pr_pending_notes:    HashMap::new(),
+            midi_pass: None,
+            volume_auto_recorder: daw_core::sequencer::VolumeAutomationRecorder::new(),
             knob_values:         HashMap::new(),
             fader_values:        HashMap::new(),
             vis_buf,
@@ -213,7 +223,48 @@ impl App {
             repl_target:         0,
             repl_bufs:           HashMap::new(),
             repl_status:         String::new(),
+            local_edit_generation: 0,
+            ui_dirty:            true,
+            last_animation_draw: std::time::Instant::now(),
+            vis_copies:          0,
+            ui_paints:           0,
         }
+    }
+
+    /// Record that a local input/mutation may have changed `self.project`.
+    pub fn mark_local_edit(&mut self) {
+        self.local_edit_generation = self.local_edit_generation.wrapping_add(1);
+        self.ui_dirty = true;
+    }
+
+    /// Record that visible UI state changed (resize, tab switch, status, remote sync).
+    pub fn mark_ui_dirty(&mut self) {
+        self.ui_dirty = true;
+    }
+
+    /// Gate idle waveform copies and terminal redraws on active tab, changes,
+    /// and a 33 ms animation deadline while playing/recording.
+    pub fn prepare_frame(&mut self, now: std::time::Instant) -> bool {
+        let animating = self.is_playing || self.is_recording || self.rec_awaiting_final;
+        let animation_due = animating
+            && now.saturating_duration_since(self.last_animation_draw)
+                >= std::time::Duration::from_millis(33);
+        if !self.ui_dirty && !animation_due {
+            return false;
+        }
+        if self.active_tab == Tab::Viz && (animating || self.ui_dirty) {
+            if let Ok(buf) = self.vis_buf.try_lock() {
+                self.vis_snapshot.clear();
+                self.vis_snapshot.extend(buf.recent_mono(4096));
+                self.vis_copies += 1;
+            }
+        }
+        self.ui_dirty = false;
+        if animation_due || animating {
+            self.last_animation_draw = now;
+        }
+        self.ui_paints += 1;
+        true
     }
 
     pub fn toggle_metronome(&mut self) {
@@ -249,12 +300,20 @@ impl App {
 
     pub fn toggle_play(&mut self) {
         if self.is_playing {
+            if self.pr_midi_record { self.toggle_pr_midi_record(); }
             self.is_playing = false;
             self.send(SequencerCommand::Pause);
         } else {
             self.is_playing = true;
             self.send(SequencerCommand::Play);
         }
+    }
+
+    fn active_recording(&self) -> &RecordingController {
+        self.session
+            .as_ref()
+            .map(|s| s.recording())
+            .unwrap_or(&self.recording)
     }
 
     /// Ctrl+R: record an audio take on the active audio track, or punch out.
@@ -264,19 +323,13 @@ impl App {
     pub fn toggle_recording(&mut self) {
         if self.is_recording {
             self.is_recording = false;
-            // A take is open once the gate has opened; wait for its file.
-            self.rec_awaiting_final = self.rec.phase == RecordPhase::Recording
-                || self.rec_transport.take_gate.load(Ordering::Acquire) % 2 == 1;
-            if let Some(cs) = &self.capture {
-                cs.end_session();
+            let rec = self.active_recording().clone();
+            let waiting = rec.stop_take(true);
+            self.rec_awaiting_final = waiting;
+            if !waiting {
+                self.capture_slot.release_keeping_status(&rec);
             }
-            self.send(SequencerCommand::RecordStop);
-            if self.rec_awaiting_final {
-                self.rec_status = "finishing take…".into();
-            } else {
-                self.release_input();
-                self.rec_status = "recording cancelled".into();
-            }
+            self.rec_status = rec.status().status;
             return;
         }
         let Some(track) = self.project.tracks.get(self.active_track) else { return };
@@ -285,104 +338,111 @@ impl App {
         }
         let track_id = track.id.clone();
         let cfg = daw_io::config::UserConfig::load();
-        if self.capture.is_none() {
-            match CaptureStream::open(
-                cfg.input_device.as_deref(),
-                cfg.input_channels,
-                Arc::clone(&self.rec_transport.take_gate),
-                Arc::clone(&self.rec_transport.roll_start_tick),
-            ) {
-                Ok(cs) => self.capture = Some(cs),
-                Err(e) => {
-                    self.rec_status = format!("input unavailable: {e}");
-                    return;
-                }
-            }
+        let rec = self.active_recording().clone();
+        if let Err(e) = self.capture_slot.arm(&rec, &cfg) {
+            self.rec_status = format!("input unavailable: {e}");
+            return;
         }
-        // Sanitise the track id: it becomes part of a file name.
-        let safe_id: String = track_id.chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let stamp = daw_core::audio::input::utc_timestamp(now);
-        let _ = std::fs::create_dir_all("recordings");
-        // Session base: the writer appends "-p<N>.wav" per loop pass.
-        let base = std::path::PathBuf::from(format!("recordings/{safe_id}-{stamp}"));
+        rec.set_latency_trim_ms(cfg.latency_trim_ms);
         let bars = if self.is_playing { 0 } else { cfg.count_in_bars };
-        let arm = || {
-            if let Some(cs) = &self.capture { cs.begin_session(base); }
-        };
-        if let Some(session) = &self.session {
-            if let Err(e) = session.start_recording(bars, arm) {
-                self.rec_status = e.to_string();
-                return;
-            }
+        let res = if let Some(session) = &self.session {
+            session.start_recording_on_track(&track_id, bars)
         } else {
-            arm();
-            self.send(SequencerCommand::RecordStart { count_in_bars: bars });
+            let base = self.project_path.as_deref().and_then(std::path::Path::parent);
+            rec.start_take(&track_id, bars, base)
+        };
+        if let Err(e) = res {
+            self.rec_status = e.to_string();
+            return;
         }
-        self.rec.arm();
-        self.rec.begin();
-        self.rec_track = Some(track_id);
-        self.rec_latency_trim_ms = cfg.latency_trim_ms;
         self.is_playing = true;
         self.is_recording = true;
-        self.rec_status = if bars > 0 { format!("count-in: {bars} bar(s)…") } else { "recording…".into() };
+        self.rec_status = rec.status().status;
     }
 
     /// Close the input stream and reset the take flow.
+    #[allow(dead_code)]
     fn release_input(&mut self) {
-        self.capture = None;
-        self.rec.disarm();
+        let rec = self.active_recording().clone();
+        self.capture_slot.disarm(&rec);
         self.rec_awaiting_final = false;
     }
 
     /// Per frame: latch the roll tick and place finished takes as clips.
     pub fn poll_recording(&mut self) {
-        use daw_core::audio::input::TRANSPORT_ROLLING;
-        if self.rec.phase == RecordPhase::AwaitingRoll
-            && self.rec_transport.transport_state.load(Ordering::Acquire) == TRANSPORT_ROLLING
-        {
-            self.rec.rolled(self.rec_transport.roll_start_tick.load(Ordering::Acquire));
-            self.rec_status = "recording…".into();
-        }
-        let takes: Vec<daw_core::audio::input::TakeResult> = self.capture.as_ref()
-            .map(|c| c.take_rx.try_iter().collect())
-            .unwrap_or_default();
-        let got_take = !takes.is_empty();
-        for take in takes {
-            let placement = self.rec.finish(
-                take.start_tick, self.project.project.bpm, self.rec_latency_trim_ms, take.duration_sec,
-            );
-            let Some((start_sec, offset_sec, len_sec)) = placement else {
-                let _ = std::fs::remove_file(&take.path);
-                self.rec_status = "take too short — discarded".into();
-                continue;
-            };
-            let Some(track_id) = self.rec_track.clone() else { continue };
-            let path = take.path.to_string_lossy().into_owned();
-            self.project.audio_clips.push(daw_core::project::AudioClip {
-                track: track_id.clone(), path: path.clone(), start_sec, offset_sec, len_sec, gain: 1.0,
-            });
-            // Loop passes stack: silence the previous pass (kept for comping).
-            if let Some(prev) = self.rec.last_clip.take() {
-                self.project.set_audio_clip_gain(prev, 0.0);
+        if let Some(session) = self.session.clone() {
+            let rec = session.recording();
+            let (notices, needs_release) = rec.drain_notices();
+            for notice in notices {
+                self.ui_dirty = true;
+                self.rec_status = notice.status;
+                if let Some((track_id, path)) = notice.saved_clip {
+                    self.cache_waveform(&track_id, &path);
+                }
             }
-            self.rec.last_clip = Some(self.project.audio_clips.len() - 1);
-            self.rec.pass += 1;
-            self.cache_waveform(&track_id, &path);
-            self.send(SequencerCommand::UpdateLive(self.project.clone()));
-            self.rec_status = if take.dropped_frames > 0 {
-                format!("take saved: {path} ({} input frames dropped)", take.dropped_frames)
-            } else {
-                format!("take saved: {path}")
-            };
+            if needs_release {
+                self.capture_slot.release_keeping_status(rec);
+                self.rec_awaiting_final = false;
+            }
+            return;
         }
-        if got_take && !self.is_recording && self.rec_awaiting_final {
-            self.release_input();
+        let rec = self.recording.clone();
+        let (outcomes, needs_release) = rec.poll_standalone(
+            self.project.project.bpm,
+            &self.project.tempo_changes,
+            &self.project.tracks,
+            None,
+            true,
+        );
+        for outcome in outcomes {
+            self.ui_dirty = true;
+            match outcome {
+                TakeOutcome::Rolled { .. } => {
+                    self.rec_status = "recording…".into();
+                }
+                TakeOutcome::Failed { message } => {
+                    self.rec_status = message;
+                }
+                TakeOutcome::TooShort { .. } => {
+                    self.rec_status = "take too short — discarded".into();
+                }
+                TakeOutcome::TrackMissing { path } => {
+                    self.rec_status = format!("take kept on disk (its track was removed): {}", path.display());
+                }
+                TakeOutcome::SavedClip {
+                    track_id,
+                    path,
+                    start_sec,
+                    offset_sec,
+                    len_sec,
+                    silence_clip_index,
+                    dropped_frames,
+                    ..
+                } => {
+                    self.project.audio_clips.push(daw_core::project::AudioClip {
+                        track: track_id.clone(), path: path.clone(), start_sec, offset_sec, len_sec, gain: 1.0,
+                        ..Default::default()
+                    });
+                    // Loop passes stack: silence the previous pass (kept for comping).
+                    if let Some(prev) = silence_clip_index {
+                        self.project.set_audio_clip_gain(prev, 0.0);
+                    }
+                    self.recording.record_last_clip(self.project.audio_clips.len() - 1);
+                    self.cache_waveform(&track_id, &path);
+                    self.mark_local_edit();
+                    self.send(SequencerCommand::UpdateLive(self.project.clone()));
+                    self.rec_status = if dropped_frames > 0 {
+                        format!("take saved: {path} ({dropped_frames} input frames dropped)")
+                    } else {
+                        format!("take saved: {path}")
+                    };
+                }
+                TakeOutcome::Finished => {}
+            }
+        }
+        if needs_release {
+            self.capture_slot.release_keeping_status(&rec);
+            self.rec_awaiting_final = false;
         }
     }
 
@@ -543,7 +603,9 @@ impl App {
     /// Writes the active track's strip index into the shared atomic so the
     /// midir callback routes live MIDI to the selected track's strip.
     pub fn sync_midi_channel(&self) {
-        if let Some(ch) = self.active_midi_channel() {
+        let pinned = self.midi_pass.as_ref().and_then(|pass|
+            self.project.tracks.iter().position(|t| t.id == pass.track_id)).map(|i| i as u8);
+        if let Some(ch) = pinned.or_else(|| self.active_midi_channel()) {
             self.midi_channel.store(ch, Ordering::Relaxed);
         }
     }
@@ -571,83 +633,32 @@ impl App {
 
     // ── Real-time MIDI recording into piano roll ──────────────────────────────
 
-    fn active_pr_pattern_len(&self) -> u32 {
-        let pid = self.project.tracks.get(self.active_track)
-            .and_then(|t| t.patterns.first())
-            .cloned();
-        let Some(pid) = pid else { return 0 };
-        match self.project.patterns.iter().find(|p| p.id() == pid) {
-            Some(Pattern::PianoRoll(pr)) => pr.ticks_per_bar * pr.bars as u32,
-            _ => 0,
-        }
-    }
-
-    fn pr_current_record_tick(&self) -> u32 {
-        let seq_elapsed = self.playback_tick.load(Ordering::Relaxed)
-            .wrapping_sub(self.pr_record_seq_start);
-        let len = self.active_pr_pattern_len();
-        if len == 0 { return self.pr_record_pat_start; }
-        (self.pr_record_pat_start + seq_elapsed) % len
-    }
-
-    fn pr_commit_note(&mut self, pitch: u8, tick: u32, duration: u32, velocity: u8) {
-        let pid = self.project.tracks.get(self.active_track)
-            .and_then(|t| t.patterns.first())
-            .cloned();
-        let Some(pid) = pid else { return };
-        if let Some(pidx) = self.project.patterns.iter().position(|p| p.id() == pid) {
-            if let Pattern::PianoRoll(pr) = &mut self.project.patterns[pidx] {
-                if !pr.notes.iter().any(|n| n.pitch == pitch && n.tick == tick) {
-                    pr.notes.push(Note { pitch, tick, duration: duration.max(30), vel: velocity });
-                    pr.notes.sort_by_key(|n| (n.tick, n.pitch));
-                }
-            }
-        }
-    }
-
-    /// Toggle real-time MIDI recording. Only activates while the sequencer is playing.
     pub fn toggle_pr_midi_record(&mut self) {
-        if self.pr_midi_record {
-            let current = self.pr_current_record_tick();
-            let len     = self.active_pr_pattern_len();
-            let pending: Vec<(u8, u32, u8)> = self.pr_pending_notes
-                .iter().map(|(&p, &(t, v))| (p, t, v)).collect();
-            for (pitch, on_tick, velocity) in pending {
-                let duration = if current >= on_tick {
-                    current - on_tick
-                } else {
-                    len.saturating_sub(on_tick) + current
-                };
-                self.pr_commit_note(pitch, on_tick, duration, velocity);
-            }
-            self.pr_pending_notes.clear();
+        let tick = self.playback_tick.load(Ordering::Relaxed);
+        if let Some(pass) = self.midi_pass.take() {
             self.pr_midi_record = false;
+            self.sync_midi_channel();
+            if let Err(err) = pass.finish(&mut self.project, tick) {
+                self.dialog_status = err;
+                return;
+            }
             self.send(SequencerCommand::UpdateLive(self.project.clone()));
-        } else if self.is_playing && self.active_pr_pattern_len() > 0 {
-            self.pr_record_seq_start = self.playback_tick.load(Ordering::Relaxed);
-            self.pr_record_pat_start = 0;
-            self.pr_midi_record = true;
+        } else if self.is_playing {
+            if let Some(track) = self.project.tracks.get(self.active_track) {
+                self.midi_pass = track.patterns.first().and_then(|pid|
+                    daw_io::midi::MidiPass::start(&self.project, &track.id, pid, tick));
+                self.pr_midi_record = self.midi_pass.is_some();
+                self.sync_midi_channel();
+            }
         }
     }
 
-    /// Called on MIDI NoteOn while real-time record is active.
-    pub fn pr_note_on_record(&mut self, pitch: u8, velocity: u8) {
-        let tick = self.pr_current_record_tick();
-        self.pr_pending_notes.insert(pitch, (tick, velocity));
-    }
-
-    /// Called on MIDI NoteOff while real-time record is active.
-    pub fn pr_note_off_record(&mut self, pitch: u8) {
-        let Some((on_tick, velocity)) = self.pr_pending_notes.remove(&pitch) else { return };
-        let off_tick = self.pr_current_record_tick();
-        let len      = self.active_pr_pattern_len();
-        let duration = if off_tick >= on_tick {
-            off_tick - on_tick
-        } else {
-            len.saturating_sub(on_tick) + off_tick
-        };
-        self.pr_commit_note(pitch, on_tick, duration, velocity);
-        self.send(SequencerCommand::UpdateLive(self.project.clone()));
+    pub fn record_midi_event(&mut self, event: &daw_io::midi::MidiEvent) {
+        if let Some(pass) = &mut self.midi_pass {
+            if pass.record(&mut self.project, event) {
+                self.send(SequencerCommand::UpdateLive(self.project.clone()));
+            }
+        }
     }
 
     pub fn apply_effects(&self) {
@@ -684,13 +695,68 @@ impl App {
             if let Some(track) = self.project.tracks.get_mut(self.active_track) {
                 track.volume = v;
                 let (id, vol) = (track.id.clone(), track.volume);
+                if self.volume_auto_recorder.is_active() && self.volume_auto_recorder.is_armed(&id) {
+                    let tick = self.playback_tick.load(Ordering::Relaxed);
+                    self.volume_auto_recorder.record_fader(&id, tick, vol);
+                }
                 self.send(SequencerCommand::SetTrackVolume { track_id: id, volume: vol });
             }
         }
     }
 
+    pub fn is_dirty(&self) -> bool {
+        daw_core::project::format::project_revision(&self.project).ok().as_deref()
+            != Some(self.saved_hash.as_str())
+    }
+
+    pub fn cancel_dialog(&mut self) {
+        self.dialog_mode = DialogMode::None;
+        self.dialog_buf.clear();
+        self.pending_quit = false;
+    }
+
+    /// Attempt to quit cleanly: clean projects exit immediately, dirty named
+    /// projects save once (staying open with the error on failure), and dirty
+    /// untitled projects open Save As while remembering the pending quit.
+    pub fn request_quit(&mut self) {
+        if !self.is_dirty() {
+            self.pending_quit = false;
+            self.should_quit = true;
+            return;
+        }
+        if self.project_path.is_some() {
+            self.pending_quit = false;
+            match self.save() {
+                Ok(()) => {
+                    self.dialog_status = "Saved.".into();
+                    self.should_quit = true;
+                }
+                Err(e) => {
+                    self.should_quit = false;
+                    self.dialog_status = format!(
+                        "Save error: {e} (Ctrl+Shift+S Save As, Ctrl+Shift+Q discard)"
+                    );
+                }
+            }
+        } else {
+            self.pending_quit = true;
+            self.should_quit = false;
+            self.dialog_buf = "project.daw.json".into();
+            self.dialog_mode = DialogMode::SaveAs;
+        }
+    }
+
+    /// Explicitly discard unsaved local edits and exit without saving.
+    pub fn discard_and_quit(&mut self) {
+        self.pending_quit = false;
+        self.dialog_mode = DialogMode::None;
+        self.dialog_buf.clear();
+        self.should_quit = true;
+    }
+
     /// Save to current path, or open Save-As dialog if none is set.
     pub fn save_or_prompt(&mut self) {
+        self.pending_quit = false;
         if self.project_path.is_some() {
             if let Err(e) = self.save() {
                 self.dialog_status = format!("Save error: {e}");
@@ -718,55 +784,178 @@ impl App {
         }
     }
 
+    fn reconcile_track_index(
+        tracks: &[daw_core::project::Track],
+        prev_id: Option<&str>,
+        current: usize,
+    ) -> usize {
+        if let Some(id) = prev_id {
+            if let Some(pos) = tracks.iter().position(|t| t.id == id) {
+                return pos;
+            }
+        }
+        current.min(tracks.len().saturating_sub(1))
+    }
+
     /// Poll the project file (throttled) and hot-reload on external change.
     /// Called from the event loop. Uses `UpdateLive`, so the playhead keeps
-    /// running and the swap lands on the next bar.
-    pub fn poll_hot_reload(&mut self) {
+    /// running and the swap lands on the next bar. Returns `true` when visible
+    /// UI state changed.
+    pub fn poll_hot_reload(&mut self) -> bool {
+        let mut changed = false;
         if let Some(message) = self.export_result.lock().ok().and_then(|mut r| r.take()) {
             self.export_control = None;
             self.dialog_status = message;
+            changed = true;
         }
         if let Some(session) = &self.session {
-            if let Err(e) = session.sync(&mut self.project) { self.jam_status = e.to_string(); }
-            if let Ok(state) = session.inspect() {
-                self.is_playing = state.playing;
-                if state.engine_status.starts_with("failed") || state.engine_status.starts_with("unavailable") { self.jam_status = state.engine_status; }
+            let prev_active = self.project.tracks.get(self.active_track).map(|t| t.id.clone());
+            let prev_mixer = self.project.tracks.get(self.mixer_track).map(|t| t.id.clone());
+            let prev_arr = self.project.tracks.get(self.arr_track).map(|t| t.id.clone());
+            match session.sync_with_generation(&mut self.project, self.local_edit_generation) {
+                Ok(true) => {
+                    self.active_track = Self::reconcile_track_index(
+                        &self.project.tracks,
+                        prev_active.as_deref(),
+                        self.active_track,
+                    );
+                    self.mixer_track = Self::reconcile_track_index(
+                        &self.project.tracks,
+                        prev_mixer.as_deref(),
+                        self.mixer_track,
+                    );
+                    self.arr_track = Self::reconcile_track_index(
+                        &self.project.tracks,
+                        prev_arr.as_deref(),
+                        self.arr_track,
+                    );
+                    if let Some(t) = self.project.tracks.get(self.active_track) {
+                        self.seq_pat = self.seq_pat.min(t.patterns.len().saturating_sub(1));
+                    } else {
+                        self.seq_pat = 0;
+                    }
+                    changed = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let msg = e.to_string();
+                    if self.jam_status != msg {
+                        self.jam_status = msg;
+                        changed = true;
+                    }
+                }
+            }
+            let status = session.status();
+            if self.is_playing != status.playing {
+                self.is_playing = status.playing;
+                changed = true;
+            }
+            if status.engine_status.starts_with("failed")
+                || status.engine_status.starts_with("unavailable")
+                || status.engine_status.starts_with("overloaded")
+            {
+                if self.jam_status != status.engine_status {
+                    self.jam_status = status.engine_status;
+                    changed = true;
+                }
+            } else if self.jam_status.starts_with("failed")
+                || self.jam_status.starts_with("unavailable")
+                || self.jam_status.starts_with("overloaded")
+            {
+                self.jam_status.clear();
+                changed = true;
             }
         }
-        if !self.jam_mode { return; }
-        if self.last_reload_check.elapsed() < std::time::Duration::from_millis(300) { return; }
+        if !self.jam_mode {
+            if changed { self.ui_dirty = true; }
+            return changed;
+        }
+        if self.last_reload_check.elapsed() < std::time::Duration::from_millis(300) {
+            if changed { self.ui_dirty = true; }
+            return changed;
+        }
         self.last_reload_check = std::time::Instant::now();
 
-        let Some(path) = self.project_path.clone() else { return; };
-        let Some(mtime) = file_mtime(&path) else { return; };
-        if Some(mtime) == self.project_mtime { return; }
+        let Some(path) = self.project_path.clone() else {
+            if changed { self.ui_dirty = true; }
+            return changed;
+        };
+        let Some(mtime) = file_mtime(&path) else {
+            if changed { self.ui_dirty = true; }
+            return changed;
+        };
+        if Some(mtime) == self.project_mtime {
+            if changed { self.ui_dirty = true; }
+            return changed;
+        }
 
-        // File changed externally. It may be mid-write (partial/invalid JSON);
+        // File changed externally. Skip self-writes published via `session.SaveProject`.
+        if let Some(session) = &self.session {
+            let disk_hash = daw_core::project::format::revision(&path).ok().flatten();
+            if disk_hash.is_some() && disk_hash == session.expected_disk_hash() {
+                self.file_revision = disk_hash;
+                self.project_mtime = Some(mtime);
+                if let Ok((disk_proj, _)) = daw_core::project::format::load_versioned(&path) {
+                    if daw_core::project::format::project_revision(&disk_proj).ok()
+                        == daw_core::project::format::project_revision(&self.project).ok()
+                    {
+                        self.saved_hash = daw_core::project::format::project_revision(&self.project).unwrap_or_default();
+                    }
+                }
+                if changed {
+                    self.ui_dirty = true;
+                }
+                return changed;
+            }
+        }
+        // It may be mid-write (partial/invalid JSON);
         // on parse error we leave state untouched and retry on the next poll.
-        if daw_core::project::format::project_revision(&self.project).ok().as_deref() != Some(self.saved_hash.as_str()) {
-            self.jam_status = "JAM conflict: local edits retained; save as a new file before loading external changes".into();
-            return;
+        if self.is_dirty() {
+            let msg = "JAM conflict: local edits retained; save as a new file before loading external changes";
+            if self.jam_status != msg {
+                self.jam_status = msg.into();
+                changed = true;
+            }
+            return changed;
         }
         match daw_core::project::format::load_versioned(&path) {
             Ok((proj, revision)) => {
+                let prev_active = self.project.tracks.get(self.active_track).map(|t| t.id.clone());
+                let prev_mixer = self.project.tracks.get(self.mixer_track).map(|t| t.id.clone());
+                let prev_arr = self.project.tracks.get(self.arr_track).map(|t| t.id.clone());
+                if let Some(session) = &self.session {
+                    session.set_expected_disk_hash(Some(revision.clone()));
+                }
                 self.file_revision = Some(revision);
                 self.saved_hash = daw_core::project::format::project_revision(&proj).unwrap_or_default();
                 self.project = proj;
+                self.active_track = Self::reconcile_track_index(&self.project.tracks, prev_active.as_deref(), self.active_track);
+                self.mixer_track = Self::reconcile_track_index(&self.project.tracks, prev_mixer.as_deref(), self.mixer_track);
+                self.arr_track = Self::reconcile_track_index(&self.project.tracks, prev_arr.as_deref(), self.arr_track);
                 self.project_mtime = Some(mtime);
                 // Live update keeps the playhead so the groove continues.
                 self.send(SequencerCommand::UpdateLive(self.project.clone()));
                 let n = self.project.tracks.len();
                 self.jam_status = format!("⟳ reloaded ({n} tracks)");
+                changed = true;
             }
             Err(_) => { /* partial write — try again next tick */ }
         }
+        if changed {
+            self.ui_dirty = true;
+        }
+        changed
     }
 
     pub fn save(&mut self) -> anyhow::Result<()> {
         let path = self.project_path.clone()
             .ok_or_else(|| anyhow::anyhow!("no project path set"))?;
         let persisted = self.session.as_ref().filter(|s| Some(s.project_directory().as_path()) != path.parent()).map(|s| s.runtime_project(&self.project)).unwrap_or_else(|| self.project.clone());
-        self.file_revision = Some(daw_core::project::format::save_if_unchanged(&persisted, &path, self.file_revision.as_deref())?);
+        let revision = daw_core::project::format::save_if_unchanged(&persisted, &path, self.file_revision.as_deref())?;
+        if let Some(session) = &self.session {
+            session.set_expected_disk_hash(Some(revision.clone()));
+        }
+        self.file_revision = Some(revision);
         self.saved_hash = daw_core::project::format::project_revision(&self.project)?;
         // Remember our own write so JAM mode doesn't reload it as an external change.
         self.project_mtime = file_mtime(&path);
@@ -782,15 +971,19 @@ impl App {
         };
         let path = match daw_core::project::format::absolute(&path) {
             Ok(path) => path,
-            Err(e) => { self.dialog_status = format!("Save error: {e}"); return; }
+            Err(e) => {
+                self.dialog_status = format!("Save error: {e}");
+                self.cancel_dialog();
+                return;
+            }
         };
         let project = self.session.as_ref().map(|s| s.runtime_project(&self.project)).unwrap_or_else(|| self.project.clone());
         match daw_core::project::format::save_if_unchanged(&project, &path, None) {
             Ok(revision)  => {
                 if let Some(session) = &self.session {
-                    if let Err(e) = session.import(&project, &path) {
+                    if let Err(e) = session.adopt_saved_copy(&project, &path) {
                         self.dialog_status = format!("copy saved to {}; session conflict: {e}", path.display());
-                        self.dialog_mode = DialogMode::None;
+                        self.cancel_dialog();
                         return;
                     }
                 }
@@ -800,11 +993,18 @@ impl App {
                 self.project_path  = Some(path.clone());
                 self.project_mtime = file_mtime(&path);
                 self.dialog_status = format!("Saved → {}", path.display());
+                let finish_quit = std::mem::take(&mut self.pending_quit);
+                self.dialog_mode = DialogMode::None;
+                self.dialog_buf.clear();
+                if finish_quit {
+                    self.should_quit = true;
+                }
             }
-            Err(e) => { self.dialog_status = format!("Save error: {e}"); }
+            Err(e) => {
+                self.dialog_status = format!("Save error: {e}");
+                self.cancel_dialog();
+            }
         }
-        self.dialog_mode = DialogMode::None;
-        self.dialog_buf.clear();
     }
 
     pub fn arr_place(&mut self) {
@@ -941,22 +1141,23 @@ mod tests {
         let mut app = make_app(Project::default_project().tracks);
         // Default tracks are drums/bass: Ctrl+R records audio only on audio tracks.
         app.toggle_recording();
-        assert!(!app.is_recording && app.capture.is_none());
+        assert!(!app.is_recording && !app.recording.is_armed());
 
         // The roll latches the take's start tick once the transport rolls.
-        app.rec.begin();
+        app.recording.begin_for_test(None);
         app.rec_transport.roll_start_tick.store(480, Ordering::Release);
         app.rec_transport.transport_state.store(TRANSPORT_ROLLING, Ordering::Release);
         app.poll_recording();
-        assert_eq!((app.rec.phase, app.rec.roll_tick), (RecordPhase::Recording, 480));
+        let st = app.recording.status();
+        assert_eq!((st.phase, st.roll_tick), (RecordPhase::Recording, 480));
 
         // Punch-out during the count-in (no take open) releases the input now.
-        app.rec.begin();
+        app.recording.begin_for_test(None);
         app.is_recording = true;
         app.rec_transport.take_gate.store(0, Ordering::Release);
         app.toggle_recording();
-        assert!(!app.is_recording && !app.rec_awaiting_final && app.capture.is_none());
-        assert_eq!(app.rec.phase, RecordPhase::Idle);
+        assert!(!app.is_recording && !app.rec_awaiting_final && !app.recording.is_armed());
+        assert_eq!(app.recording.status().phase, RecordPhase::Idle);
     }
 
     fn melodic_track(id: &str) -> Track {
@@ -973,6 +1174,8 @@ mod tests {
             clap_fx: Vec::new(),
             tuning_cents: 0.0,
             pitch_bend_range_semitones: 2,
+            freeze: None,
+            sidechain_source: None,
             input: None,
         }
     }
@@ -991,6 +1194,8 @@ mod tests {
             clap_fx: Vec::new(),
             tuning_cents: 0.0,
             pitch_bend_range_semitones: 2,
+            freeze: None,
+            sidechain_source: None,
             input: None,
         }
     }
@@ -1009,6 +1214,8 @@ mod tests {
             clap_fx: Vec::new(),
             tuning_cents: 0.0,
             pitch_bend_range_semitones: 2,
+            freeze: None,
+            sidechain_source: None,
             input: None,
         }
     }
@@ -1049,6 +1256,59 @@ mod tests {
         assert!(app.jam_status.contains("reloaded"));
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jam_hot_reload_updates_session_expected_disk_hash() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!(
+            "daw_tui_jam_hash_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jam_hash.daw.json");
+        let socket = dir.join("jam_hash.sock");
+
+        let mut initial = Project::default_project();
+        initial.tracks = vec![melodic_track("t1")];
+        initial.patterns.clear();
+        initial.arrangement.clear();
+        daw_core::project::format::save(&initial, &path).unwrap();
+        let initial_rev = daw_core::project::format::revision(&path).unwrap().unwrap();
+
+        let (live, _rx) =
+            daw_io::session::LiveSession::start_headless(initial.clone(), Some(&path), socket)
+                .unwrap();
+        assert_eq!(live.expected_disk_hash().as_deref(), Some(initial_rev.as_str()));
+
+        let mut app = make_app(vec![melodic_track("t1")]);
+        app.project = initial.clone();
+        app.project_path = Some(path.clone());
+        app.session = Some(live.clone());
+        app.file_revision = Some(initial_rev);
+        app.saved_hash = daw_core::project::format::project_revision(&initial).unwrap();
+        app.toggle_jam();
+
+        // Simulate an external write to disk.
+        let mut edited = initial;
+        edited.project.bpm = 138.0;
+        daw_core::project::format::save(&edited, &path).unwrap();
+        let ext_rev = daw_core::project::format::revision(&path).unwrap().unwrap();
+
+        app.last_reload_check = Instant::now() - Duration::from_secs(1);
+        app.project_mtime = None;
+        app.poll_hot_reload();
+
+        assert_eq!(app.project.project.bpm, 138.0);
+        assert_eq!(
+            live.expected_disk_hash().as_deref(),
+            Some(ext_rev.as_str()),
+            "TUI JAM reload must sync session expected_disk_hash"
+        );
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1108,5 +1368,491 @@ mod tests {
         app.active_track = 1; assert_eq!(app.active_midi_channel(), None); // audio
         app.active_track = 2; assert_eq!(app.active_midi_channel(), Some(2));
         app.active_track = 3; assert_eq!(app.active_midi_channel(), Some(3));
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "daw_tui_{label}_{}_{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, modifiers)
+    }
+
+    fn ctrl_key(c: char) -> crossterm::event::KeyEvent {
+        key(crossterm::event::KeyCode::Char(c), crossterm::event::KeyModifiers::CONTROL)
+    }
+
+    fn ctrl_shift_key(c: char) -> crossterm::event::KeyEvent {
+        key(
+            crossterm::event::KeyCode::Char(c),
+            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
+        )
+    }
+
+    fn make_named_app(path: &std::path::Path) -> App {
+        let mut app = make_app(Project::default_project().tracks);
+        daw_core::project::format::save(&app.project, path).unwrap();
+        let (loaded, revision) = daw_core::project::format::load_versioned(path).unwrap();
+        app.saved_hash = daw_core::project::format::project_revision(&loaded).unwrap();
+        app.project = loaded;
+        app.project_path = Some(path.to_path_buf());
+        app.file_revision = Some(revision);
+        app
+    }
+
+    #[test]
+    fn ctrl_q_on_externally_modified_named_file_stays_open_and_preserves_disk() {
+        let dir = TempDir::new("a1_conflict");
+        let path = dir.path().join("song.daw.json");
+        let mut app = make_named_app(&path);
+
+        // Make a local edit.
+        app.project.project.bpm = 133.0;
+
+        // Simulate an external edit to the same file on disk.
+        let mut external = daw_core::project::format::load(&path).unwrap();
+        external.project.bpm = 99.0;
+        daw_core::project::format::save(&external, &path).unwrap();
+        let external_bytes = std::fs::read(&path).unwrap();
+
+        // Ctrl+Q must not quit or overwrite the external file.
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(!app.should_quit, "app should remain open on save conflict");
+        assert!(!app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::None, "user should be able to keep editing");
+        assert_eq!(app.project.project.bpm, 133.0, "local project edits must remain intact");
+        assert!(app.dialog_status.contains("Save error"), "status: {}", app.dialog_status);
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes, "external bytes must be unchanged");
+
+        // User can keep editing after the failed quit (e.g. bump BPM via '+').
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Char('+'), crossterm::event::KeyModifiers::NONE),
+        );
+        assert_eq!(app.project.project.bpm, 134.0);
+
+        // Retry via Ctrl+S still fails safely and leaves external bytes intact.
+        crate::event::handle_key(&mut app, ctrl_key('s'));
+        assert!(!app.should_quit);
+        assert!(app.dialog_status.contains("Save error"));
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes);
+
+        // Save As to a new path succeeds without quitting, keeping external file intact.
+        let copy_path = dir.path().join("song-local.daw.json");
+        crate::event::handle_key(&mut app, ctrl_shift_key('S'));
+        assert_eq!(app.dialog_mode, DialogMode::SaveAs);
+        assert!(!app.pending_quit);
+        app.dialog_buf = copy_path.to_string_lossy().into_owned();
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit, "Ctrl+Shift+S Save As must not quit");
+        assert!(!app.is_dirty());
+        assert_eq!(daw_core::project::format::load(&copy_path).unwrap().project.bpm, 134.0);
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes);
+
+        // Now Ctrl+Q quits cleanly.
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_q_conflict_allows_explicit_discard_without_overwriting_disk() {
+        let dir = TempDir::new("a1_discard");
+        let path = dir.path().join("song.daw.json");
+        let mut app = make_named_app(&path);
+        app.project.project.bpm = 140.0;
+
+        let mut external = daw_core::project::format::load(&path).unwrap();
+        external.project.bpm = 88.0;
+        daw_core::project::format::save(&external, &path).unwrap();
+        let external_bytes = std::fs::read(&path).unwrap();
+
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(!app.should_quit);
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes);
+
+        crate::event::handle_key(&mut app, ctrl_shift_key('Q'));
+        assert!(app.should_quit, "explicit discard must set should_quit");
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes, "discard must not write to disk");
+    }
+
+    #[test]
+    fn ctrl_q_on_dirty_untitled_song_opens_save_as_and_cancel_clears_pending_quit() {
+        let dir = TempDir::new("a1_untitled_esc");
+        let mut app = make_app(Project::default_project().tracks);
+        app.project.project.bpm = 128.0;
+
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(!app.should_quit, "dirty untitled song must not quit before saving");
+        assert!(app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::SaveAs, "must open Save As dialog");
+
+        // Esc cancels the Save As dialog and clears pending_quit.
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit);
+        assert!(!app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::None);
+        assert_eq!(app.project.project.bpm, 128.0);
+
+        // Subsequent Ctrl+S opens Save As and saves without quitting.
+        crate::event::handle_key(&mut app, ctrl_key('s'));
+        assert_eq!(app.dialog_mode, DialogMode::SaveAs);
+        assert!(!app.pending_quit);
+        let target = dir.path().join("saved-via-ctrl-s.daw.json");
+        app.dialog_buf = target.to_string_lossy().into_owned();
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit, "Ctrl+S after cancelled quit must not exit");
+        assert!(!app.is_dirty());
+        assert_eq!(daw_core::project::format::load(&target).unwrap().project.bpm, 128.0);
+    }
+
+    #[test]
+    fn ctrl_q_on_dirty_untitled_handles_save_failure_and_retry() {
+        let dir = TempDir::new("a1_untitled_retry");
+        let existing = dir.path().join("occupied.daw.json");
+        let mut external = Project::default_project();
+        external.project.bpm = 95.0;
+        daw_core::project::format::save(&external, &existing).unwrap();
+        let existing_bytes = std::fs::read(&existing).unwrap();
+
+        let mut app = make_app(Project::default_project().tracks);
+        app.project.project.bpm = 131.0;
+
+        // First attempt targets an already-existing file → fails safely.
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::SaveAs);
+        app.dialog_buf = existing.to_string_lossy().into_owned();
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit, "failed Save As must not quit");
+        assert!(!app.pending_quit, "failed Save As must clear pending_quit");
+        assert_eq!(app.dialog_mode, DialogMode::None);
+        assert!(app.dialog_status.contains("Save error"), "status: {}", app.dialog_status);
+        assert_eq!(std::fs::read(&existing).unwrap(), existing_bytes);
+        assert_eq!(app.project.project.bpm, 131.0);
+
+        // Second attempt targets a missing parent dir → fails safely and closes dialog.
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(app.pending_quit);
+        app.dialog_buf = dir.path().join("no-such-dir/song.daw.json").to_string_lossy().into_owned();
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit);
+        assert!(!app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::None);
+        assert!(app.dialog_status.contains("Save error"));
+
+        // Retry with a fresh path → saves once and quits.
+        let fresh = dir.path().join("fresh.daw.json");
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert!(app.pending_quit);
+        app.dialog_buf = fresh.to_string_lossy().into_owned();
+        crate::event::handle_key(
+            &mut app,
+            key(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        assert!(app.should_quit, "successful Save As for pending quit must exit");
+        assert!(!app.pending_quit);
+        assert!(!app.is_dirty());
+        assert_eq!(daw_core::project::format::load(&fresh).unwrap().project.bpm, 131.0);
+        assert_eq!(std::fs::read(&existing).unwrap(), existing_bytes);
+    }
+
+    #[test]
+    fn ctrl_q_untitled_save_as_can_explicitly_discard() {
+        let mut app = make_app(Project::default_project().tracks);
+        app.project.project.bpm = 145.0;
+
+        crate::event::handle_key(&mut app, ctrl_key('q'));
+        assert_eq!(app.dialog_mode, DialogMode::SaveAs);
+        assert!(app.pending_quit);
+
+        crate::event::handle_key(&mut app, ctrl_shift_key('Q'));
+        assert!(app.should_quit);
+        assert!(!app.pending_quit);
+        assert_eq!(app.dialog_mode, DialogMode::None);
+        assert!(app.project_path.is_none());
+    }
+
+    #[test]
+    fn ctrl_q_clean_quit_and_dirty_named_save_once() {
+        // Clean untitled song quits immediately without prompting.
+        let mut clean_untitled = make_app(Project::default_project().tracks);
+        crate::event::handle_key(&mut clean_untitled, ctrl_key('q'));
+        assert!(clean_untitled.should_quit);
+        assert_eq!(clean_untitled.dialog_mode, DialogMode::None);
+
+        // Clean named song quits without touching externally modified bytes.
+        let dir = TempDir::new("a1_clean_and_save_once");
+        let clean_path = dir.path().join("clean.daw.json");
+        let mut clean_named = make_named_app(&clean_path);
+        let mut external = daw_core::project::format::load(&clean_path).unwrap();
+        external.project.bpm = 77.0;
+        daw_core::project::format::save(&external, &clean_path).unwrap();
+        let external_bytes = std::fs::read(&clean_path).unwrap();
+        crate::event::handle_key(&mut clean_named, ctrl_key('q'));
+        assert!(clean_named.should_quit);
+        assert_eq!(std::fs::read(&clean_path).unwrap(), external_bytes);
+
+        // Dirty named song saves once and quits.
+        let dirty_path = dir.path().join("dirty.daw.json");
+        let mut dirty_named = make_named_app(&dirty_path);
+        let original_bytes = std::fs::read(&dirty_path).unwrap();
+        dirty_named.project.project.bpm = 136.0;
+        crate::event::handle_key(&mut dirty_named, ctrl_key('q'));
+        assert!(dirty_named.should_quit);
+        assert!(!dirty_named.is_dirty());
+        assert_eq!(daw_core::project::format::load(&dirty_path).unwrap().project.bpm, 136.0);
+        // Exactly one save means the .bak holds the original pre-edit bytes (a second save
+        // would overwrite .bak with the already-updated 136 BPM file).
+        let bak_path = dir.path().join("dirty.daw.json.bak");
+        assert_eq!(std::fs::read(&bak_path).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn poll_recording_surfaces_failure_clears_wait_and_preserves_previous_pass() {
+        use daw_core::audio::input::{
+            CaptureFailureStage, CaptureStream, InputChannels, RecordPhase, TakeEvent, TakeFailure,
+            TakeResult,
+        };
+        let dir = TempDir::new("a2_tui_poll");
+        let p1 = dir.path().join("take-p1.wav");
+        let p2_partial = dir.path().join("take-p2.wav");
+        let p3 = dir.path().join("take-p3.wav");
+        std::fs::write(&p2_partial, b"partial-audio-data").unwrap();
+
+        let mut app = make_app(vec![audio_track("a1")]);
+        let (capture, take_tx) = CaptureStream::synthetic(48_000, InputChannels::Mono(0));
+        capture.shared.session_active.store(true, Ordering::Release);
+        app.capture_slot.attach_synthetic(&app.recording, capture);
+        app.recording.set_track_and_auto_release_for_test(Some("a1".into()), true);
+        app.recording.set_take_active_for_test(true);
+        app.is_recording = true;
+        app.recording.begin_for_test(Some(0));
+
+        // Pass 1 succeeds and lands on the timeline at unity gain.
+        take_tx
+            .send(TakeEvent::Saved(TakeResult {
+                path: p1.clone(),
+                duration_sec: 2.0,
+                dropped_frames: 0,
+                start_tick: 0,
+            }))
+            .unwrap();
+        app.poll_recording();
+        assert_eq!(app.project.audio_clips.len(), 1);
+        assert_eq!(app.project.audio_clips[0].gain, 1.0);
+        assert_eq!(app.recording.status().pass, 1);
+
+        // Pass 2 fails mid-write: partial data stays on disk and OFF the timeline,
+        // pass 1 is NOT silenced, and capture remains open for pass 3.
+        take_tx
+            .send(TakeEvent::Failed(TakeFailure {
+                path: p2_partial.clone(),
+                stage: CaptureFailureStage::Write,
+                message: "disk full".into(),
+                frames_written: 128,
+            }))
+            .unwrap();
+        app.poll_recording();
+        assert_eq!(app.project.audio_clips.len(), 1, "failed pass must stay off timeline");
+        assert_eq!(app.project.audio_clips[0].gain, 1.0, "previous pass must not be silenced on error");
+        assert_eq!(app.recording.status().pass, 1);
+        assert!(p2_partial.exists(), "recoverable partial file must stay on disk");
+        assert!(app.rec_status.contains("capture failed (write"), "status: {}", app.rec_status);
+        assert!(app.recording.is_armed(), "loop recording stays open after a pass error");
+
+        // Pass 3 succeeds: lands on the timeline and now silences pass 1.
+        take_tx
+            .send(TakeEvent::Saved(TakeResult {
+                path: p3.clone(),
+                duration_sec: 2.0,
+                dropped_frames: 0,
+                start_tick: 0,
+            }))
+            .unwrap();
+        app.poll_recording();
+        assert_eq!(app.project.audio_clips.len(), 2);
+        assert_eq!(app.project.audio_clips[0].gain, 0.0);
+        assert_eq!(app.project.audio_clips[1].gain, 1.0);
+
+        // Punch out with a failing final take: clears waiting state and releases capture.
+        app.is_recording = false;
+        app.recording.set_take_active_for_test(false);
+        app.recording.set_take_finishing_for_test(true);
+        app.rec_awaiting_final = true;
+        take_tx
+            .send(TakeEvent::Failed(TakeFailure {
+                path: p2_partial.clone(),
+                stage: CaptureFailureStage::Finalize,
+                message: "flush failed".into(),
+                frames_written: 64,
+            }))
+            .unwrap();
+        app.recording.set_session_active_for_test(false);
+        app.poll_recording();
+        assert!(!app.rec_awaiting_final, "waiting state must clear after failed final take");
+        assert!(!app.recording.is_armed(), "input stream must be released");
+        assert_eq!(app.recording.status().phase, RecordPhase::Idle);
+        assert_eq!(app.project.audio_clips.len(), 2);
+        assert_eq!(app.project.audio_clips[1].gain, 1.0, "last good pass stays audible");
+        assert!(app.rec_status.contains("capture failed (finalize"), "status: {}", app.rec_status);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_hot_reload_skips_inspect_and_hashes_when_idle_tracks_status_and_preserves_selection() {
+        let dir = TempDir::new("d1_d2_idle");
+        let socket = dir.path().join("tui.sock");
+        let mut proj = Project::default_project();
+        let t3 = proj.add_track(TrackType::Melodic); // t1, t2, t3
+        let (live, _rx) = daw_io::session::LiveSession::start_headless(
+            proj.clone(),
+            None,
+            socket.clone(),
+        )
+        .unwrap();
+
+        let mut app = make_app(proj.tracks.clone());
+        app.project = proj;
+        app.session = Some(live.clone());
+        app.active_track = 2; // t3
+        app.mixer_track = 2;  // t3
+        app.arr_track = 2;    // t3
+
+        // Initial poll + initial paint.
+        app.poll_hot_reload();
+        let now = std::time::Instant::now();
+        assert!(app.prepare_frame(now));
+        let initial_inspects = live.inspect_count();
+        let initial_hashes = live.hash_count();
+        assert_eq!(initial_inspects, 0, "no full Inspect on unchanged init poll");
+        assert_eq!(app.vis_copies, 0, "no waveform copy on Tracks tab");
+        assert_eq!(app.ui_paints, 1);
+
+        // 1,000 unchanged polls while stopped: 0 full Inspects, 0 full hashes, 0 waveform copies, 0 extra paints.
+        for _ in 0..1000 {
+            assert!(!app.poll_hot_reload());
+            assert!(!app.prepare_frame(now));
+        }
+        assert_eq!(live.inspect_count(), initial_inspects, "0 full Inspects across 1000 idle polls");
+        assert_eq!(live.hash_count(), initial_hashes, "0 full hashes across 1000 idle polls");
+        assert_eq!(app.vis_copies, 0);
+        assert_eq!(app.ui_paints, 1);
+
+        // Play, pause, engine error and recovery reflected without any full Inspect.
+        live.set_headless_runtime_state(true, None);
+        assert!(app.poll_hot_reload());
+        assert!(app.is_playing);
+        assert_eq!(live.inspect_count(), 0);
+        live.set_headless_runtime_state(false, Some("audio stream lost".into()));
+        assert!(app.poll_hot_reload());
+        assert!(!app.is_playing);
+        assert!(app.jam_status.contains("audio stream lost"));
+        live.set_headless_runtime_state(false, None);
+        assert!(app.poll_hot_reload());
+        assert!(app.jam_status.is_empty(), "error clears on recovery: {}", app.jam_status);
+        assert_eq!(live.inspect_count(), 0);
+
+        // Remote agent removes t1 (before selected t3): t3 stays selected by ID, and redraws while stopped!
+        let rm = daw_io::session::call(
+            &socket,
+            &daw_core::session::Request {
+                version: daw_core::session::PROTOCOL_VERSION,
+                operation_id: "remote-rm-t1".into(),
+                expected_revision: Some(0),
+                expected_document_generation: Some(1),
+                command: daw_core::session::Command::Batch {
+                    label: "rm t1".into(),
+                    edits: vec![daw_core::session::Edit::RemoveTrack { id: "t1".into() }],
+                },
+            },
+        )
+        .unwrap();
+        assert!(rm.error.is_none());
+        assert!(app.poll_hot_reload(), "remote edit must mark UI dirty while stopped");
+        assert_eq!(app.active_track_id(), Some(t3.as_str()), "selection preserved by ID");
+        assert_eq!(app.active_track, 1);
+        assert_eq!(app.mixer_track, 1);
+        assert_eq!(app.arr_track, 1);
+        assert!(app.prepare_frame(now), "external edit triggers redraw while stopped");
+        assert_eq!(app.ui_paints, 2);
+
+        // Remote agent removes the selected track t3 itself -> safely clamps to surviving track (t2).
+        let rm_sel = daw_io::session::call(
+            &socket,
+            &daw_core::session::Request {
+                version: daw_core::session::PROTOCOL_VERSION,
+                operation_id: "remote-rm-t3".into(),
+                expected_revision: Some(1),
+                expected_document_generation: Some(1),
+                command: daw_core::session::Command::Batch {
+                    label: "rm t3".into(),
+                    edits: vec![daw_core::session::Edit::RemoveTrack { id: t3 }],
+                },
+            },
+        )
+        .unwrap();
+        assert!(rm_sel.error.is_none());
+        assert!(app.poll_hot_reload());
+        assert_eq!(app.active_track, 0);
+        assert_eq!(app.active_track_id(), Some("t2"));
+        assert!(app.prepare_frame(now));
+
+        // Terminal resize while stopped triggers a redraw without hashing or waveform copy.
+        let hashes_before_resize = live.hash_count();
+        app.mark_ui_dirty();
+        assert!(app.prepare_frame(now));
+        assert_eq!(live.hash_count(), hashes_before_resize);
+        assert_eq!(app.vis_copies, 0);
+
+        // Switching to Tab::Viz copies waveform once; while playing, 33 ms deadline gates animations.
+        app.active_tab = Tab::Viz;
+        app.mark_ui_dirty();
+        assert!(app.prepare_frame(now));
+        assert_eq!(app.vis_copies, 1);
+        app.is_playing = true;
+        assert!(!app.prepare_frame(now + std::time::Duration::from_millis(10)));
+        assert!(app.prepare_frame(now + std::time::Duration::from_millis(40)));
+        assert_eq!(app.vis_copies, 2);
+
+        // Local edit bumps generation -> next poll hashes once and publishes to session.
+        let hashes_before_edit = live.hash_count();
+        app.project.project.bpm = 135.0;
+        app.mark_local_edit();
+        app.poll_hot_reload();
+        assert_eq!(live.hash_count(), hashes_before_edit + 1);
+        assert_eq!(live.inspect().unwrap().project.project.bpm, 135.0);
     }
 }

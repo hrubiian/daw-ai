@@ -27,11 +27,73 @@ use std::sync::Arc;
 /// ALSA. 128 at 48 kHz is a 0.7 ms period and at most 2.7 ms queued.
 pub const BUFFER_CHOICES: [u32; 5] = [64, 128, 256, 512, 1024];
 
+/// Larger buffer steps used when opening the multi-track mixer playback stream.
+const PLAYBACK_BUFFER_CHOICES: [u32; 6] = [256, 512, 1024, 2048, 4096, 8192];
+
 fn buffer_sizes(requested: Option<u32>) -> impl Iterator<Item = cpal::BufferSize> {
     requested.into_iter()
         .flat_map(|minimum| BUFFER_CHOICES.into_iter().filter(move |frames| *frames >= minimum))
         .map(cpal::BufferSize::Fixed)
         .chain(std::iter::once(cpal::BufferSize::Default))
+}
+
+/// Convert a desired playback *callback period* (frames) into the device buffer
+/// size passed to `cpal::BufferSize::Fixed`.
+///
+/// On Linux ALSA/PipeWire, `Fixed(N)` configures the total ALSA ring buffer,
+/// which the adapter splits into ~4 periods (so `Fixed(256)` produces an
+/// extreme 64-frame / 1.33 ms callback quantum). Scaling by 4x on Linux ensures
+/// a requested 256-frame callback period actually delivers ~256 frames per
+/// callback (and 1024 frames delivers ~1024 frames), matching macOS/Windows.
+pub fn playback_buffer_for_period(requested_period_frames: u32) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        requested_period_frames.saturating_mul(4).clamp(1024, 4096)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        requested_period_frames.clamp(256, 4096)
+    }
+}
+
+fn playback_buffer_sizes(requested_period: Option<u32>) -> impl Iterator<Item = cpal::BufferSize> {
+    requested_period
+        .map(playback_buffer_for_period)
+        .into_iter()
+        .flat_map(|minimum| {
+            PLAYBACK_BUFFER_CHOICES
+                .into_iter()
+                .filter(move |frames| *frames >= minimum)
+        })
+        .map(cpal::BufferSize::Fixed)
+        .chain(std::iter::once(cpal::BufferSize::Default))
+}
+
+pub(super) fn open_with_playback_period<T>(
+    stream: &str,
+    requested_period: Option<u32>,
+    mut open: impl FnMut(cpal::BufferSize) -> Result<T>,
+) -> Result<T> {
+    let mut last_error = anyhow::anyhow!("no playback buffer size tried");
+    for size in playback_buffer_sizes(requested_period) {
+        match open(size) {
+            Ok(opened) => {
+                if let Some(req) = requested_period {
+                    match size {
+                        cpal::BufferSize::Fixed(frames) => eprintln!(
+                            "audio {stream}: opened with {frames}-frame device buffer (for {req}-frame target period)"
+                        ),
+                        cpal::BufferSize::Default => eprintln!(
+                            "audio {stream}: fixed buffers were unavailable; using the device default"
+                        ),
+                    }
+                }
+                return Ok(opened);
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 pub(super) fn open_with_audio_buffer<T>(

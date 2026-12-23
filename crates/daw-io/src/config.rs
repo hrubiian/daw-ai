@@ -22,6 +22,22 @@ pub struct UserConfig {
     pub guitar_presets: Vec<crate::guitar_presets::GuitarPreset>,
     /// Use the desktop GUI's white color scheme.
     pub light_theme: bool,
+    /// Selected UI accent swatch index.
+    pub accent_idx: usize,
+    /// Default arrangement track row height in pixels (`44.0..=260.0`).
+    pub default_track_height: f32,
+    /// Automatically open the Live Log bar on first MCP activity.
+    pub auto_open_live_log: bool,
+    /// Prefer compact (1-row) Live Log bar by default.
+    pub compact_live_log: bool,
+    /// Additional user-configured CLAP / Flow Music plugin search folders.
+    pub plugin_dirs: Vec<String>,
+    /// Optional custom default SoundFont (`.sf2`) path.
+    pub soundfont_path: Option<String>,
+    /// Optional custom samples / SFZ / IR assets directory.
+    pub assets_dir: Option<String>,
+    /// Optional default export directory for WAV / MP3 renders.
+    pub exports_dir: Option<String>,
 }
 
 /// Settings for the low-latency instrument monitor. Monitoring itself is
@@ -81,6 +97,14 @@ impl Default for UserConfig {
             guitar: GuitarConfig::default(),
             guitar_presets: Vec::new(),
             light_theme: false,
+            accent_idx: 0,
+            default_track_height: 72.0,
+            auto_open_live_log: true,
+            compact_live_log: false,
+            plugin_dirs: Vec::new(),
+            soundfont_path: None,
+            assets_dir: None,
+            exports_dir: None,
         }
     }
 }
@@ -162,6 +186,14 @@ mod tests {
             },
             guitar_presets: crate::guitar_presets::factory_presets(),
             light_theme: true,
+            accent_idx: 2,
+            default_track_height: 88.0,
+            auto_open_live_log: true,
+            compact_live_log: true,
+            plugin_dirs: vec!["/opt/clap".into()],
+            soundfont_path: Some("/usr/share/sounds/sf2/default.sf2".into()),
+            assets_dir: Some("/tmp/assets".into()),
+            exports_dir: Some("/tmp/exports".into()),
         };
         cfg.save_to(&path).unwrap();
         let loaded = UserConfig::load_from(&path);

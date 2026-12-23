@@ -11,6 +11,8 @@ pub mod nam;
 pub mod host;
 pub mod midi;
 pub mod midi_map;
+pub mod plugin_worker;
+pub mod recording;
 
 pub use host::Host;
 pub use midi::{connect_midi_port, list_midi_ports};

@@ -147,7 +147,7 @@ impl DawView {
             m.set(self.config.guitar.amp);
         }
         if self.capture_guitar && !self.config.guitar.ampforge_enabled {
-            if let Some(capture) = &self.host.capture { capture.set_guitar_settings(self.config.guitar.amp); }
+            self.host.recording.set_guitar_settings(self.config.guitar.amp);
         }
     }
 

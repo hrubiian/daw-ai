@@ -6,10 +6,15 @@ use daw_core::sequencer::SequencerCommand;
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     // Dialog mode (Save As / Export WAV): text input, Enter confirms, Esc cancels
     if app.dialog_mode != DialogMode::None {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                app.dialog_mode = DialogMode::None;
-                app.dialog_buf.clear();
+                app.cancel_dialog();
+            }
+            KeyCode::Char('q' | 'Q')
+                if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) && app.pending_quit =>
+            {
+                app.discard_and_quit();
             }
             KeyCode::Enter => {
                 match app.dialog_mode.clone() {
@@ -19,7 +24,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 }
             }
             KeyCode::Backspace => { app.dialog_buf.pop(); }
-            KeyCode::Char(c)   => { app.dialog_buf.push(c); }
+            KeyCode::Char(c) if !ctrl => { app.dialog_buf.push(c); }
             _ => {}
         }
         return;
@@ -106,9 +111,13 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             }
             return;
         }
-        // Quit — Ctrl+Q
+        // Discard & quit — Ctrl+Shift+Q; Save & quit — Ctrl+Q
+        KeyCode::Char('q' | 'Q') if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.discard_and_quit();
+            return;
+        }
         KeyCode::Char('q') if ctrl => {
-            app.should_quit = true;
+            app.request_quit();
             return;
         }
         // Tab switching — plain 1 … 6 (fully disabled in live piano mode)
@@ -132,8 +141,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             app.toggle_play(); return;
         }
         // Save / Save As / Export WAV / Record
-        KeyCode::Char('s') if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) => {
+        KeyCode::Char('s' | 'S') if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) => {
             // Ctrl+Shift+S → always prompt for filename
+            app.pending_quit = false;
             app.dialog_buf  = app.project_path.as_ref()
                 .and_then(|p| p.to_str()).unwrap_or("project.daw.json").into();
             app.dialog_mode = crate::app::DialogMode::SaveAs;

@@ -269,6 +269,8 @@ fn add_track(app: &mut App, track_type: TrackType) {
         clap_fx: Vec::new(),
         tuning_cents: 0.0,
         pitch_bend_range_semitones: 2,
+        freeze: None,
+        sidechain_source: None,
         input: None,
     });
 

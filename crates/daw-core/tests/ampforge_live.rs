@@ -138,7 +138,11 @@ fn recording_writer_prints_ampforge_instead_of_dry_guitar() {
         std::thread::sleep(Duration::from_millis(2));
     }
     gate.store(2, Ordering::Release);
-    let take = takes_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let daw_core::audio::input::TakeEvent::Saved(take) =
+        takes_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected saved take");
+    };
     tx.send(WriterCmd::Shutdown).unwrap();
     writer.join().unwrap();
     drop(owner);

@@ -9,13 +9,11 @@ From the daw-ai checkout, build with Cargo and Python 3.
 
 ```sh
 CARGO_BUILD_JOBS=1 python3 plugins/flow-model-m/build.py /path/to/Model-M_Modular_Synth_v4.fmx outputs/model-m/clap/Model-M.clap
-./run-gui.sh examples/quickstart.daw.json
+./run-gui.sh outputs/model-m/model-m.daw.json
 ```
 
-Select a melodic track in **First Light**, then choose **Model-M Modular
-Synth** from **Browse instruments… → CLAP**. Press **Space** to hear the
-track's notes or play it from your configured MIDI input. In the track's
-**FX** pane, click
+Press **Space** for the demo phrase. Select the Model-M track to play it
+from your configured MIDI input. In the track's **FX** pane, click
 **Open editor** to open the original Model-M panel in a new browser window.
 The knobs follow edits from daw-ai and work while playback is running.
 The scope displays daw-ai's master output. Save the daw-ai project to

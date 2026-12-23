@@ -2,8 +2,25 @@ use super::*;
 use daw_core::project::{EffectParam, ReturnParam};
 
 const STRIP_W: f32 = 136.;
+const STRIP_GAP: f32 = 8.;
+const STRIP_STRIDE: f32 = STRIP_W + STRIP_GAP;
 const STRIP_H: f32 = 326.;
 const LEVEL_H: f32 = 82.;
+
+pub(super) fn visible_strip_range(total: usize, scroll_x: f32, viewport_w: f32) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let content_w = total as f32 * STRIP_STRIDE + 16.0;
+    let max_scroll = (content_w - viewport_w.max(1.0)).max(0.0);
+    let x0 = scroll_x.clamp(0.0, max_scroll);
+    let x1 = x0 + viewport_w.max(1.0);
+    let first = ((x0 - 8.0).max(0.0) / STRIP_STRIDE).floor() as usize;
+    let last = (((x1 - 8.0).max(0.0) / STRIP_STRIDE).ceil() as usize).max(first + 1);
+    let start = first.saturating_sub(1).min(total.saturating_sub(1));
+    let end = (last + 1).min(total);
+    (start, end)
+}
 
 #[derive(Clone)]
 enum MixLevel {
@@ -515,28 +532,45 @@ impl DawView {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme();
         let pinned_returns = width >= 1100.;
+        let track_count = self.st.project.tracks.len();
+        let count = track_count + if pinned_returns { 0 } else { 2 };
+        let content_w = count as f32 * STRIP_STRIDE + 16.;
+        let outputs_w = if pinned_returns { 3. * STRIP_STRIDE } else { STRIP_STRIDE };
+        let measured_w = f32::from(self.mix_scroll.bounds().size.width);
+        let viewport_w = if measured_w > 1. {
+            measured_w
+        } else {
+            (width - outputs_w - 16.).max(STRIP_STRIDE)
+        };
+        let scroll_x = (-f32::from(self.mix_scroll.offset().x)).max(0.);
+        let (start, end) = visible_strip_range(count, scroll_x, viewport_w);
+
         let peaks: Vec<_> = self
             .host
             .strip_meters
             .lock()
             .map(|v| v.iter().map(|m| m.read()).collect())
             .unwrap_or_default();
-        let count = self.st.project.tracks.len() + if pinned_returns { 0 } else { 2 };
-        let mut channels = div()
-            .w(px(count as f32 * (STRIP_W + 8.) + 16.))
+
+        let lead_spacer_w = start as f32 * STRIP_STRIDE;
+        let trail_spacer_w = count.saturating_sub(end) as f32 * STRIP_STRIDE;
+        let visible_strips = (start..end).map(|idx| {
+            let strip = if idx < track_count {
+                let (peak, clipped) = peaks.get(idx).copied().unwrap_or((0., false));
+                self.mix_track_strip(idx, peak, clipped, cx)
+            } else {
+                self.mix_return_strip(idx - track_count, cx)
+            };
+            div().mr(px(STRIP_GAP)).flex_shrink_0().child(strip)
+        });
+        let channels = div()
+            .w(px(content_w))
             .h(px(STRIP_H))
             .flex()
-            .gap_2()
             .px_2()
-            .children(self.st.project.tracks.iter().enumerate().map(|(i, _)| {
-                let (peak, clipped) = peaks.get(i).copied().unwrap_or((0., false));
-                self.mix_track_strip(i, peak, clipped, cx)
-            }));
-        if !pinned_returns {
-            channels = channels
-                .child(self.mix_return_strip(0, cx))
-                .child(self.mix_return_strip(1, cx));
-        }
+            .children((lead_spacer_w > 0.).then(|| div().w(px(lead_spacer_w)).flex_shrink_0()))
+            .children(visible_strips)
+            .children((trail_spacer_w > 0.).then(|| div().w(px(trail_spacer_w)).flex_shrink_0()));
         let outputs = div()
             .flex()
             .gap_2()
@@ -607,6 +641,7 @@ impl DawView {
                                     .min_w_0()
                                     .h(px(STRIP_H))
                                     .overflow_x_scroll()
+                                    .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
                                     .child(channels),
                             )
                             .child(outputs),
@@ -808,6 +843,27 @@ mod tests {
             v.st.mixer_open = true;
             v
         });
+        // D4: offscreen strip at scroll=0 is not built, yet its meter clip latch persists.
+        cx.simulate_resize(size(px(800.), px(480.)));
+        view.update(cx, |v, cx| {
+            let mut meters = v.host.strip_meters.lock().unwrap();
+            meters.resize_with(v.st.project.tracks.len(), || {
+                std::sync::Arc::new(daw_core::audio::StripMeter::new())
+            });
+            meters.last().unwrap().store(1.05);
+            v.mix_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("mix-level-up-mix-extra-19").is_none(),
+            "offscreen last mixer strip should be virtualized away at scroll_x = 0"
+        );
+        assert!(
+            view.read_with(cx, |v, _| v.host.strip_meters.lock().unwrap().last().unwrap().read().1),
+            "meter clip latch must persist while strip is hidden"
+        );
+
         for (width, height) in [(800., 480.), (1280., 800.), (1920., 1080.), (800., 480.)] {
             cx.simulate_resize(size(px(width), px(height)));
             view.update(cx, |v, cx| {
@@ -856,5 +912,28 @@ mod tests {
                 assert!(!v.st.fx_window_open);
             });
         }
+
+        // D4: solo, mute, and volume automation stay responsive on the scrolled-in last track,
+        // and the offscreen clip latch is still latched.
+        view.update(cx, |v, cx| {
+            v.mix_scroll.set_offset(gpui::point(px(-10000.), px(0.)));
+            v.mix_vertical_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            v.volume_automation_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.host.strip_meters.lock().unwrap().last().unwrap().read().1),
+            "meter clip latch survived offscreen/onscreen transitions"
+        );
+        let mute_btn = cx.debug_bounds("mix-mute-mix-extra-19").unwrap();
+        let solo_btn = cx.debug_bounds("mix-solo-mix-extra-19").unwrap();
+        cx.simulate_click(mute_btn.center(), gpui::Modifiers::default());
+        cx.simulate_click(solo_btn.center(), gpui::Modifiers::default());
+        view.read_with(cx, |v, _| {
+            assert!(v.st.project.tracks.last().unwrap().muted);
+            assert!(v.st.soloed.contains("mix-extra-19"));
+            assert!(v.volume_automation_open);
+        });
     }
 }

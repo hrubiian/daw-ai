@@ -1,3 +1,4 @@
+mod jam_hud;
 mod transport;
 mod controls;
 use controls::*;
@@ -15,12 +16,14 @@ mod guitar;
 mod inputs;
 mod mixing;
 mod menus;
+mod settings;
 mod model_m_midi;
+mod studio_room;
 mod window_frame;
 mod layout;
 mod theme;
 
-use crate::state::{AudioDragKind, DockTab, HeadlessState, RenameTarget};
+use crate::state::{AudioDragKind, DockTab, HeadlessState, RenameTarget, WorkspaceView};
 use daw_core::project::Project;
 use daw_core::sequencer::SequencerCommand;
 use daw_io::Host;
@@ -46,6 +49,7 @@ fn track_color(track_idx: usize) -> u32 {
 }
 
 // Center-canvas geometry (track header column + arrangement lanes).
+#[cfg(test)]
 const TRACK_H: f32 = 72.0;
 const STEP_W: f32 = 22.0;
 // Piano Roll cell dimensions.
@@ -78,6 +82,20 @@ struct SampleImport {
     start_sec: f64,
     result: mpsc::Receiver<Result<(PathBuf, Vec<f32>, f64), String>>,
 }
+
+#[derive(Clone, Debug)]
+struct ActiveMixGesture {
+    document_generation: u64,
+    track_id: String,
+    param: daw_io::session::MixPreviewParam,
+    gesture_generation: u64,
+    value: f32,
+    last_input: std::time::Instant,
+}
+
+type BalanceResultSlot = std::sync::Arc<
+    std::sync::Mutex<Option<(String, Result<Vec<daw_core::audio::balance::BalanceResult>, String>)>>,
+>;
 
 /// GPUI root view: owns the headless state and the engine `Host`.
 pub struct DawView {
@@ -117,12 +135,12 @@ pub struct DawView {
     track_analyzer: output_analyzer::TrackAnalyzerView,
     fx_show_master_spectrum: bool,
     /// Real-time MIDI → piano-roll recorder (records into the open pattern).
-    recorder: daw_core::sequencer::MidiRecorder,
+    midi_pass: Option<daw_io::midi::MidiPass>,
+    /// Armed mixer volume-fader automation pass recorder (K3).
+    volume_auto_recorder: daw_core::sequencer::VolumeAutomationRecorder,
     /// True while armed/recording MIDI into the open piano-roll pattern.
     midi_recording: bool,
     midi_track: Option<String>,
-    /// Audio-input record session (armed / awaiting roll / recording).
-    audio_rec: daw_core::audio::input::RecordingSession,
     /// Persisted user config (input device/channel, count-in, latency trim).
     config: daw_io::config::UserConfig,
     /// Input device list for the settings panel (refreshed when it opens).
@@ -142,14 +160,9 @@ pub struct DawView {
     /// External file state already reported by JAM (conflict or parse error),
     /// so a broken or conflicting file is announced once, not every tick.
     jam_reported: Option<(Option<std::time::SystemTime>, JamIssue)>,
-    /// Track an audio take was started on; the finished take lands there
-    /// even if another track was selected while it recorded.
-    rec_track: Option<String>,
     armed_track: Option<String>,
     armed_input: Option<daw_core::project::TrackInput>,
     capture_guitar: bool,
-    audio_take_active: bool,
-    audio_take_finishing: bool,
     input_track: Option<String>,
     /// Whether the playhead was inside the visible timeline last frame
     /// (page-follow only when playback carries it out of view).
@@ -166,6 +179,12 @@ pub struct DawView {
     ir_pick: std::sync::Arc<std::sync::Mutex<Option<(bool, std::path::PathBuf)>>>,
     cabinet_export_result: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     guitar_window: Option<gpui::WindowHandle<guitar::GuitarWindow>>,
+    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    bpm_editing: bool,
+    bpm_buf: String,
+    bpm_focus: FocusHandle,
+    tap_times: Vec<std::time::Instant>,
+    clip_context_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     /// Cached unsaved-changes flag for the title pill: (when computed, value).
     dirty_shown: std::cell::Cell<(Option<std::time::Instant>, bool)>,
     piano_scroll: gpui::ScrollHandle,
@@ -175,6 +194,8 @@ pub struct DawView {
     piano_note_lights: [u64; 2],
     mix_scroll: gpui::ScrollHandle,
     mix_vertical_scroll: gpui::ScrollHandle,
+    active_mix_gesture: Option<ActiveMixGesture>,
+    next_mix_gesture_gen: u64,
     /// Snapshot undo/redo over `st.project`.
     undo: daw_core::undo::UndoStack,
     /// Focus handle for window-level shortcuts (Ctrl+Z etc.).
@@ -186,16 +207,33 @@ pub struct DawView {
     /// Focus handle for the inline rename editor.
     rename_focus: FocusHandle,
     /// Result of a background ⚖ auto-balance run; drained in pump().
-    balance_result: std::sync::Arc<std::sync::Mutex<Option<(String, Result<Vec<daw_core::audio::balance::BalanceResult>, String>)>>>,
+    balance_result: BalanceResultSlot,
     balance_running: bool,
+    /// SR3 · Active "Cue this player" modal composer.
+    cue_composer: Option<studio_room::CueComposer>,
+    cue_focus: FocusHandle,
+    /// SR4/SR5 · Shared temporary A/B overlay state visible in Arrange and Studio Room.
+    ab_overlay: studio_room::AbOverlayState,
+    /// Passive Live MCP Log bar mirrored from `host.session`.
+    jam_hud: jam_hud::JamHudState,
+    /// SR1 · Diagnostic render counters confirming only the active view is built.
+    arrange_builds: usize,
+    room_builds: usize,
 }
 
 impl DawView {
     fn new(mut host: Host, project: Project, path: Option<PathBuf>, sf2_path: String, cx: &mut Context<Self>) -> Self {
         host.enable_keylab_controls();
         let live_status = host.session.as_ref().map(|session| session.status_line());
+        let config = daw_io::config::UserConfig::load();
+        let mut jam_hud = jam_hud::JamHudState::new();
+        jam_hud.set_auto_open(config.auto_open_live_log);
+        jam_hud.set_compact(config.compact_live_log);
+        let mut st = HeadlessState::from_project(project, path);
+        st.accent_idx = config.accent_idx;
+        st.default_track_h = config.default_track_height.clamp(44.0, 200.0);
         let mut view = Self {
-            st: HeadlessState::from_project(project, path),
+            st,
             host,
             playing: false,
             last_session_poll: std::time::Instant::now(),
@@ -218,11 +256,11 @@ impl DawView {
             output_analyzer: Default::default(),
             track_analyzer: Default::default(),
             fx_show_master_spectrum: false,
-            recorder: daw_core::sequencer::MidiRecorder::new(),
+            midi_pass: None,
+            volume_auto_recorder: daw_core::sequencer::VolumeAutomationRecorder::new(),
             midi_recording: false,
             midi_track: None,
-            audio_rec: Default::default(),
-            config: daw_io::config::UserConfig::load(),
+            config,
             input_devices: Vec::new(),
             input_scan: Default::default(),
             input_scan_running: false,
@@ -235,12 +273,9 @@ impl DawView {
             confirm_then: ConfirmThen::Close,
             engine_error_shown: None,
             jam_reported: None,
-            rec_track: None,
             armed_track: None,
             armed_input: None,
             capture_guitar: false,
-            audio_take_active: false,
-            audio_take_finishing: false,
             input_track: None,
             playhead_was_visible: true,
             timeline_scroll_grab: None,
@@ -251,6 +286,12 @@ impl DawView {
             ir_pick: Default::default(),
             cabinet_export_result: Default::default(),
             guitar_window: None,
+            settings_window: None,
+            bpm_editing: false,
+            bpm_buf: String::new(),
+            bpm_focus: cx.focus_handle(),
+            tap_times: Vec::new(),
+            clip_context_menu: None,
             amp_readout_shown: None,
             ampforge_save_at: None,
             dirty_shown: Default::default(),
@@ -261,6 +302,8 @@ impl DawView {
             piano_note_lights: [0; 2],
             mix_scroll: gpui::ScrollHandle::new(),
             mix_vertical_scroll: gpui::ScrollHandle::new(),
+            active_mix_gesture: None,
+            next_mix_gesture_gen: 1,
             undo: daw_core::undo::UndoStack::new(),
             root_focus: cx.focus_handle(),
             rename_focus: cx.focus_handle(),
@@ -269,13 +312,19 @@ impl DawView {
             clap_scan: Default::default(),
             clap_scanning: Default::default(),
             plugin_import: None,
+            cue_composer: None,
+            cue_focus: cx.focus_handle(),
+            ab_overlay: studio_room::AbOverlayState::default(),
+            jam_hud,
+            arrange_builds: 0,
+            room_builds: 0,
         };
         view.sync_midi_strip();
         view
     }
 
     fn timeline_width(&self, window: &Window) -> f32 {
-        (f32::from(window.viewport_size().width) - TRACK_HEADER_W).max(1.)
+        (f32::from(window.viewport_size().width) - self.st.track_header_w).max(1.)
     }
 
     fn workspace_splitter(
@@ -381,6 +430,7 @@ impl DawView {
 
     /// Move the playhead to an absolute timeline tick.
     fn seek_to_tick(&mut self, tick: u32) {
+        if let Some(pass) = &mut self.midi_pass { pass.seek(tick); }
         if let Some(session) = &self.host.session {
             if let Err(e) = session.transport(daw_core::session::Command::Seek { tick }) { self.st.set_status(e.to_string()); }
         } else { let _ = self.send_command(SequencerCommand::Seek(tick)); }
@@ -388,10 +438,465 @@ impl DawView {
 
     /// Nudge the tempo and push it to the engine.
     fn nudge_bpm(&mut self, delta: f64) {
+        self.set_bpm(self.st.project.project.bpm + delta);
+    }
+
+    fn set_bpm(&mut self, bpm: f64) {
+        let clamped = bpm.clamp(daw_core::musical_time::MIN_BPM, daw_core::musical_time::MAX_BPM);
+        if (self.st.project.project.bpm - clamped).abs() < 1e-4 {
+            return;
+        }
         self.undo.record("BPM", &self.st.project);
-        let bpm = (self.st.project.project.bpm + delta).clamp(daw_core::musical_time::MIN_BPM, daw_core::musical_time::MAX_BPM);
-        self.st.project.project.bpm = bpm;
-        let _ = self.send_command(SequencerCommand::SetBpm(bpm));
+        self.st.project.project.bpm = clamped;
+        let _ = self.send_command(SequencerCommand::SetBpm(clamped));
+    }
+
+    fn start_bpm_edit(&mut self, window: &mut Window) {
+        self.bpm_editing = true;
+        self.bpm_buf = format!("{:.0}", self.st.bpm());
+        self.bpm_focus.focus(window);
+    }
+
+    fn commit_bpm_edit(&mut self, window: &mut Window) {
+        self.bpm_editing = false;
+        if let Ok(parsed) = self.bpm_buf.trim().parse::<f64>() {
+            if parsed.is_finite() {
+                self.set_bpm(parsed);
+            }
+        }
+        self.root_focus.focus(window);
+    }
+
+    fn tap_tempo(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .tap_times
+            .last()
+            .is_some_and(|prev| now.duration_since(*prev).as_secs_f64() > 2.0)
+        {
+            self.tap_times.clear();
+        }
+        self.tap_times.push(now);
+        if self.tap_times.len() > 6 {
+            self.tap_times.remove(0);
+        }
+        if self.tap_times.len() >= 2 {
+            let span = now
+                .duration_since(self.tap_times[0])
+                .as_secs_f64();
+            let avg = span / (self.tap_times.len() - 1) as f64;
+            if avg > 0.05 {
+                let bpm = (60.0 / avg).round();
+                self.set_bpm(bpm);
+                self.st.set_status(format!("Tap tempo: {bpm:.0} BPM"));
+            }
+        }
+    }
+
+    pub(super) fn playhead_sec(&self) -> f64 {
+        daw_core::musical_time::tick_f64_to_seconds(
+            self.st.bpm(),
+            &self.st.project.tempo_changes,
+            f64::from(self.st.playhead()),
+        )
+    }
+
+    pub(super) fn select_audio_clip(&mut self, idx: usize) {
+        if let Some(clip) = self.st.project.audio_clips.get(idx) {
+            let track_id = clip.track.clone();
+            self.st.selected_audio_clip = Some(idx);
+            self.st.select_track(&track_id);
+            self.sync_midi_strip();
+        }
+    }
+
+    pub(super) fn split_audio_clip_at_playhead(&mut self, idx: usize) {
+        let at_sec = self.playhead_sec();
+        let before = self.st.project.clone();
+        if let Some(right_idx) = self.st.project.split_audio_clip(idx, at_sec) {
+            self.undo.record("split audio clip", &before);
+            self.st.selected_audio_clip = Some(right_idx);
+            self.push_live();
+            self.st.set_status("Split audio clip at playhead");
+        } else {
+            self.st
+                .set_status("Move playhead inside the selected audio clip to split");
+        }
+    }
+
+    pub(super) fn split_selected_audio_clip_at_playhead(&mut self) {
+        if let Some(idx) = self
+            .st
+            .selected_audio_clip
+            .filter(|&i| i < self.st.project.audio_clips.len())
+        {
+            self.split_audio_clip_at_playhead(idx);
+        } else {
+            let at_sec = self.playhead_sec();
+            if let Some(idx) = self.st.project.audio_clips.iter().position(|c| {
+                self.st.selected_track.as_deref() == Some(c.track.as_str())
+                    && at_sec > c.start_sec + 0.02
+                    && at_sec < c.start_sec + c.len_sec - 0.02
+            }) {
+                self.split_audio_clip_at_playhead(idx);
+            } else {
+                self.st.set_status("Select an audio clip under the playhead to split");
+            }
+        }
+    }
+
+    pub(super) fn toggle_reverse_audio_clip(&mut self, idx: usize) {
+        if idx >= self.st.project.audio_clips.len() {
+            return;
+        }
+        let before = self.st.project.clone();
+        self.st.project.reverse_audio_clip(idx);
+        let rev = self.st.project.audio_clips[idx].reversed;
+        self.undo.record("reverse audio clip", &before);
+        self.push_live();
+        self.st
+            .set_status(if rev { "Audio clip reversed" } else { "Audio clip forward" });
+    }
+
+    pub(super) fn toggle_preserve_pitch_audio_clip(&mut self, idx: usize) {
+        let Some(cur) = self.st.project.audio_clips.get(idx).map(|c| c.preserve_pitch) else {
+            return;
+        };
+        let before = self.st.project.clone();
+        self.st.project.set_audio_clip_preserve_pitch(idx, !cur);
+        self.undo.record("stretch mode", &before);
+        self.push_live();
+        self.st.set_status(if !cur {
+            "Stretch mode: Pitch-Preserving"
+        } else {
+            "Stretch mode: Tape / Varispeed"
+        });
+    }
+
+    pub(super) fn set_audio_clip_rate(&mut self, idx: usize, rate: f32) {
+        if idx >= self.st.project.audio_clips.len() {
+            return;
+        }
+        let before = self.st.project.clone();
+        self.st.project.set_audio_clip_rate(idx, rate);
+        self.undo.record("stretch audio clip", &before);
+        self.push_live();
+        let actual = self.st.project.audio_clips[idx].effective_rate();
+        self.st.set_status(format!("Clip playback rate: {actual:.2}×"));
+    }
+
+    pub(super) fn scale_audio_clip_rate(&mut self, idx: usize, factor: f32) {
+        let Some(cur) = self
+            .st
+            .project
+            .audio_clips
+            .get(idx)
+            .map(|c| c.effective_rate())
+        else {
+            return;
+        };
+        self.set_audio_clip_rate(idx, cur * factor);
+    }
+
+    pub(super) fn nudge_audio_clip_gain(&mut self, idx: usize, delta_db: f32) {
+        let Some(clip) = self.st.project.audio_clips.get(idx) else {
+            return;
+        };
+        let cur_db = 20.0 * clip.gain.max(1e-4).log10();
+        let next_db = (cur_db + delta_db).clamp(-36.0, 12.0);
+        let next_gain = 10.0_f32.powf(next_db / 20.0);
+        let before = self.st.project.clone();
+        self.st.project.set_audio_clip_gain(idx, next_gain);
+        self.undo.record("clip gain", &before);
+        self.push_live();
+    }
+
+    pub(super) fn nudge_audio_clip_fade(&mut self, idx: usize, is_in: bool, delta_sec: f64) {
+        let Some(clip) = self.st.project.audio_clips.get(idx) else {
+            return;
+        };
+        let (fade_in, fade_out) = if is_in {
+            ((clip.fade_in_sec + delta_sec).max(0.0), clip.fade_out_sec)
+        } else {
+            (clip.fade_in_sec, (clip.fade_out_sec + delta_sec).max(0.0))
+        };
+        let before = self.st.project.clone();
+        self.st.project.set_audio_clip_fades(idx, fade_in, fade_out);
+        self.undo.record("clip fades", &before);
+        self.push_live();
+    }
+
+    pub(super) fn copy_audio_clip(&mut self, idx: usize) {
+        if let Some(clip) = self.st.project.audio_clips.get(idx).cloned() {
+            self.st.audio_clipboard = Some(clip);
+            self.st.set_status("Audio clip copied");
+        }
+    }
+
+    pub(super) fn cut_audio_clip(&mut self, idx: usize) {
+        if let Some(clip) = self.st.project.audio_clips.get(idx).cloned() {
+            self.st.audio_clipboard = Some(clip);
+            self.delete_audio_clip(idx);
+            self.st.set_status("Audio clip cut");
+        }
+    }
+
+    pub(super) fn paste_audio_clip_at_playhead(&mut self) {
+        let Some(clip) = self.st.audio_clipboard.clone() else {
+            self.st.set_status("Clipboard is empty");
+            return;
+        };
+        let target_track = self
+            .st
+            .selected_track
+            .as_deref()
+            .filter(|tid| {
+                self.st
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|t| t.id == *tid && t.track_type == daw_core::project::TrackType::Audio)
+            })
+            .unwrap_or(&clip.track)
+            .to_string();
+        let start_sec = self.st.snap_time_sec(self.playhead_sec(), false);
+        let before = self.st.project.clone();
+        let new_idx = self.st.project.paste_audio_clip(clip, Some(&target_track), start_sec);
+        self.undo.record("paste audio clip", &before);
+        self.st.selected_audio_clip = Some(new_idx);
+        self.push_live();
+        self.st.set_status("Audio clip pasted at playhead");
+    }
+
+    pub(super) fn duplicate_audio_clip(&mut self, idx: usize) {
+        let before = self.st.project.clone();
+        if let Some(new_idx) = self.st.project.duplicate_audio_clip(idx) {
+            self.undo.record("duplicate audio clip", &before);
+            self.st.selected_audio_clip = Some(new_idx);
+            self.push_live();
+            self.st.set_status("Audio clip duplicated");
+        }
+    }
+
+    pub(super) fn delete_audio_clip(&mut self, idx: usize) {
+        if idx >= self.st.project.audio_clips.len() {
+            return;
+        }
+        let before = self.st.project.clone();
+        self.st.project.remove_audio_clip(idx);
+        self.undo.record("remove audio clip", &before);
+        self.st.selected_audio_clip = match self.st.selected_audio_clip {
+            Some(sel) if sel == idx => None,
+            Some(sel) if sel > idx => Some(sel - 1),
+            other => other,
+        };
+        self.clip_context_menu = None;
+        self.push_live();
+    }
+
+    pub(super) fn adjust_global_track_height(&mut self, delta: f32) {
+        let next = (self.st.default_track_h + delta).clamp(44.0, 220.0);
+        if (next - self.st.default_track_h).abs() < 0.5 {
+            return;
+        }
+        self.st.default_track_h = next;
+        for h in self.st.track_heights.values_mut() {
+            *h = (*h + delta).clamp(44.0, 260.0);
+        }
+        self.config.default_track_height = next;
+        let _ = self.config.save();
+    }
+
+    fn audio_clip_context_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (idx, pos) = self.clip_context_menu?;
+        let clip = self.st.project.audio_clips.get(idx)?;
+        let theme = self.theme();
+        let reversed = clip.reversed;
+        let preserve_pitch = clip.preserve_pitch;
+        let vp = window.viewport_size();
+        let menu_w = 216.0_f32;
+        let menu_h = 300.0_f32;
+        let left = f32::from(pos.x).min((f32::from(vp.width) - menu_w - 8.0).max(8.0));
+        let top = f32::from(pos.y).min((f32::from(vp.height) - menu_h - 8.0).max(8.0));
+
+        let item = |id: &'static str, label: &'static str, hint: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .bg(rgb(theme.panel_alt))
+                .hover(|s| s.bg(rgb(theme.panel)))
+                .text_size(px(12.))
+                .whitespace_nowrap()
+                .child(div().text_color(rgb(if danger { RECORD } else { theme.text })).child(label))
+                .children((!hint.is_empty()).then(|| {
+                    div()
+                        .text_size(px(10.))
+                        .font_family("monospace")
+                        .text_color(rgb(theme.text_dim))
+                        .child(hint)
+                }))
+        };
+        let sep = || div().h(px(1.)).my(px(2.)).bg(rgb(theme.border));
+
+        let panel = overlay_surface()
+            .id("audio-clip-context-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.panel_alt))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .rounded_md()
+            .shadow_md()
+            .overflow_hidden()
+            .child(
+                item("acm-open-clip", "Open in Clip View", "Dbl-Click", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_audio_clip(idx);
+                        this.st.active_dock = DockTab::Clip;
+                        this.st.arrange_full = false;
+                        this.clip_context_menu = None;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item("acm-split", "Split at Playhead", "Ctrl+E", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.split_audio_clip_at_playhead(idx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item(
+                    "acm-reverse",
+                    if reversed { "Un-Reverse" } else { "Reverse" },
+                    "",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clip_context_menu = None;
+                    this.toggle_reverse_audio_clip(idx);
+                    cx.notify();
+                })),
+            )
+            .child(sep())
+            .child(
+                item("acm-squeeze", "Squeeze (2× Faster)", "÷2 len", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.scale_audio_clip_rate(idx, 2.0);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("acm-expand", "Expand (½× Slower)", "×2 len", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.scale_audio_clip_rate(idx, 0.5);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item(
+                    "acm-stretch-mode",
+                    if preserve_pitch {
+                        "Mode: Pitch-Preserve ✓"
+                    } else {
+                        "Mode: Tape / Varispeed"
+                    },
+                    "Toggle",
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clip_context_menu = None;
+                    this.toggle_preserve_pitch_audio_clip(idx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                item("acm-reset-rate", "Reset Speed (1.0×)", "", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.set_audio_clip_rate(idx, 1.0);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(sep())
+            .child(
+                item("acm-cut", "Cut", "Ctrl+X", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.cut_audio_clip(idx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("acm-copy", "Copy", "Ctrl+C", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.copy_audio_clip(idx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("acm-dup", "Duplicate", "Ctrl+D", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.duplicate_audio_clip(idx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("acm-del", "Delete", "Del", true).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.clip_context_menu = None;
+                        this.delete_audio_clip(idx);
+                        cx.notify();
+                    },
+                )),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    overlay_surface()
+                        .id("audio-clip-menu-scrim")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.clip_context_menu = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            this.clip_context_menu = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     /// Flip a track's own mute flag, then push its effective mute to the engine.
@@ -472,6 +977,7 @@ impl DawView {
     }
 
     fn undo(&mut self) {
+        self.cancel_mix_gesture();
         if let Some(session) = &self.host.session {
             let result = session.history(false, &mut self.st.project);
             self.validate_track_monitor();
@@ -493,6 +999,7 @@ impl DawView {
     }
 
     fn redo(&mut self) {
+        self.cancel_mix_gesture();
         if let Some(session) = &self.host.session {
             let result = session.history(true, &mut self.st.project);
             self.validate_track_monitor();
@@ -828,6 +1335,7 @@ impl DawView {
         let launch = || -> anyhow::Result<()> {
             let session = self.host.session.as_ref()
                 .ok_or_else(|| anyhow::anyhow!("The plugin editor needs a running session"))?;
+            anyhow::ensure!(!session.socket.as_os_str().is_empty(), "The plugin editor needs a live session socket");
             let path = session.project_directory().join(path).canonicalize()?;
             let path = path.to_str().ok_or_else(|| anyhow::anyhow!("invalid plugin path"))?;
             anyhow::ensure!(daw_core::audio::clap::is_available_plugin_path(path),
@@ -1056,8 +1564,85 @@ impl DawView {
         });
     }
 
+    fn flush_mix_gesture(&mut self) -> bool {
+        let Some(gesture) = self.active_mix_gesture.take() else {
+            return false;
+        };
+        if let Some(session) = &self.host.session {
+            if let Err(e) = session.commit_track_mix(
+                gesture.document_generation,
+                &gesture.track_id,
+                gesture.param,
+                gesture.value,
+                gesture.gesture_generation,
+                &mut self.st.project,
+            ) {
+                self.st.set_status(format!("{e} — mix reconciled"));
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cancel_mix_gesture(&mut self) {
+        if self.active_mix_gesture.take().is_some() {
+            if let Some(session) = &self.host.session {
+                let _ = session.cancel_mix_previews(&mut self.st.project);
+            }
+        }
+    }
+
+    fn preview_or_apply_mix(&mut self, id: &str, param: daw_io::session::MixPreviewParam, value: f32) {
+        if let Some(session) = self.host.session.clone() {
+            let same_control = self
+                .active_mix_gesture
+                .as_ref()
+                .is_some_and(|g| g.track_id == id && g.param == param);
+            if !same_control && self.active_mix_gesture.is_some() {
+                self.flush_mix_gesture();
+            }
+            let doc_gen = session.document_generation();
+            let gesture_gen = match &mut self.active_mix_gesture {
+                Some(g) if g.track_id == id && g.param == param && g.document_generation == doc_gen => {
+                    g.value = value;
+                    g.last_input = std::time::Instant::now();
+                    g.gesture_generation
+                }
+                slot => {
+                    let g = self.next_mix_gesture_gen;
+                    self.next_mix_gesture_gen = self.next_mix_gesture_gen.wrapping_add(1).max(1);
+                    *slot = Some(ActiveMixGesture {
+                        document_generation: doc_gen,
+                        track_id: id.to_string(),
+                        param,
+                        gesture_generation: g,
+                        value,
+                        last_input: std::time::Instant::now(),
+                    });
+                    g
+                }
+            };
+            let _ = session.preview_track_mix(doc_gen, id, param, value, gesture_gen);
+            return;
+        }
+        let cmd = match param {
+            daw_io::session::MixPreviewParam::Volume => SequencerCommand::SetTrackVolume {
+                track_id: id.to_string(),
+                volume: value,
+            },
+            daw_io::session::MixPreviewParam::Pan => SequencerCommand::SetTrackPan {
+                track_id: id.to_string(),
+                pan: value,
+            },
+        };
+        let _ = self.send_command(cmd);
+    }
+
     fn nudge_volume(&mut self, id: &str, delta: f32) {
-        self.undo.record("volume", &self.st.project);
+        // Suppress redundant local UndoStack copies when shared session history owns the edit.
+        if self.host.session.is_none() {
+            self.undo.record("volume", &self.st.project);
+        }
         let cur = self
             .st
             .project
@@ -1068,14 +1653,17 @@ impl DawView {
             .unwrap_or(0.0);
         let v = (cur + delta).clamp(0.0, 2.0); // 1.0 = unity, up to +6 dB
         self.st.project.set_track_volume(id, v);
-        let _ = self.send_command(SequencerCommand::SetTrackVolume {
-            track_id: id.to_string(),
-            volume: v,
-        });
+        if self.volume_auto_recorder.is_active() && self.volume_auto_recorder.is_armed(id) {
+            let ph = self.st.playhead();
+            self.volume_auto_recorder.record_fader(id, ph, v);
+        }
+        self.preview_or_apply_mix(id, daw_io::session::MixPreviewParam::Volume, v);
     }
 
     fn nudge_pan(&mut self, id: &str, delta: f32) {
-        self.undo.record("pan", &self.st.project);
+        if self.host.session.is_none() {
+            self.undo.record("pan", &self.st.project);
+        }
         let cur = self
             .st
             .project
@@ -1086,10 +1674,7 @@ impl DawView {
             .unwrap_or(0.0);
         let p = (cur + delta).clamp(-1.0, 1.0);
         self.st.project.set_track_pan(id, p);
-        let _ = self.send_command(SequencerCommand::SetTrackPan {
-            track_id: id.to_string(),
-            pan: p,
-        });
+        self.preview_or_apply_mix(id, daw_io::session::MixPreviewParam::Pan, p);
     }
 
     /// `is_dirty` for the title pill, refreshed at most four times a second.
@@ -1110,7 +1695,7 @@ impl DawView {
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let _ = self.save_ampforge_state();
         if self.st.renaming.is_some() { self.commit_rename(); }
-        if self.midi_recording || self.audio_rec.phase != daw_core::audio::input::RecordPhase::Idle {
+        if self.midi_recording || self.host.recording.status().phase != daw_core::audio::input::RecordPhase::Idle {
             self.stop();
         }
         if !self.is_dirty() { return true; }
@@ -1144,13 +1729,22 @@ impl DawView {
     }
 
     fn new_project(&mut self) {
+        self.cancel_mix_gesture();
         self.comment_menu = None;
         self.comment_draft = None;
+        self.reset_studio_room_for_document_switch();
         self.sample_import = None;
         self.host.disable_track_monitor();
         if self.playing || self.midi_recording { self.stop(); }
+        let fresh = daw_core::project::Project::default_project();
+        if let Some(session) = &self.host.session {
+            if let Err(e) = session.replace_document(&fresh, None) {
+                self.st.set_status(e.to_string());
+                return;
+            }
+        }
         self.undo.record("new project", &self.st.project);
-        self.st.project = daw_core::project::Project::default_project();
+        self.st.project = fresh;
         self.midi_track = None;
         self.st.project_path = None;
         self.st.file_revision = None;
@@ -1172,7 +1766,9 @@ impl DawView {
             self.st.select_track(&id);
         }
         self.sync_midi_strip();
-        self.push_live();
+        if self.host.session.is_none() {
+            self.push_live();
+        }
         self.st.set_status("new project — Save As to name it");
     }
 
@@ -1198,6 +1794,9 @@ impl DawView {
         let persisted = self.host.session.as_ref().filter(|s| Some(s.project_directory().as_path()) != path.parent()).map(|s| s.runtime_project(&self.st.project)).unwrap_or_else(|| self.st.project.clone());
         match daw_core::project::format::save_if_unchanged(&persisted, &path, self.st.file_revision.as_deref()) {
             Ok(revision) => {
+                if let Some(session) = &self.host.session {
+                    session.set_expected_disk_hash(Some(revision.clone()));
+                }
                 self.st.file_revision = Some(revision);
                 self.st.saved_hash = daw_core::project::format::project_revision(&self.st.project).unwrap_or_default();
                 self.st.set_status(format!("saved {}", path.display()));
@@ -1375,21 +1974,24 @@ impl DawView {
     /// Replace the current project with one loaded from `path` and hand it to the
     /// engine (resets the playhead). Used by the Load dialog.
     fn load_project(&mut self, path: std::path::PathBuf) {
+        self.cancel_mix_gesture();
+        if self.midi_recording { self.end_midi_record(); }
         match daw_core::project::format::load(&path) {
             Ok(project) => {
                 self.comment_menu = None;
                 self.comment_draft = None;
+                self.reset_studio_room_for_document_switch();
                 self.host.disable_track_monitor();
                 // A loaded file is a new document with its own history. Keeping
                 // the old steps let Ctrl+Z put the previous song under the new
                 // file's path, where Ctrl+S would overwrite the wrong file.
-                self.undo = daw_core::undo::UndoStack::new();
                 if let Some(session) = &self.host.session {
                     if let Err(e) = session.import(&project, &path) { self.st.set_status(e.to_string()); return; }
                     if let Err(e) = session.transport(daw_core::session::Command::Stop) { self.st.set_status(e.to_string()); return; }
                 } else {
                     let _ = self.send_command(SequencerCommand::LoadProject(project.clone()));
                 }
+                self.undo = daw_core::undo::UndoStack::new();
                 self.playing = false;
                 self.sample_import = None;
                 self.piano_scrolled_pattern = None;
@@ -1403,6 +2005,10 @@ impl DawView {
                 self.st.mixer_open = old.mixer_open;
                 self.st.arrange_zoom = old.arrange_zoom; self.st.arrange_full = old.arrange_full;
                 self.st.accent_idx = old.accent_idx; self.st.jam_mode = old.jam_mode;
+                self.st.track_header_w = old.track_header_w;
+                self.st.default_track_h = old.default_track_h;
+                self.st.snap_grid = old.snap_grid;
+                self.st.audio_clipboard = old.audio_clipboard;
                 self.st.active_dock = old.active_dock; self.st.browser_category = old.browser_category;
                 self.st.clap_plugins = old.clap_plugins;
                 self.midi_track = None;
@@ -1422,23 +2028,51 @@ impl DawView {
     /// changed that the view should be repainted to reflect.
     fn pump(&mut self) -> bool {
         let mut changed = self.pump_ampforge();
+        changed |= self.jam_hud.poll_session(self.host.session.as_ref());
+        if let Some(gesture) = &self.active_mix_gesture {
+            if gesture.last_input.elapsed() >= std::time::Duration::from_millis(180) {
+                changed |= self.flush_mix_gesture();
+            }
+        }
         if let Some(session) = &self.host.session {
+
             let playing = session.playing();
             if self.last_session_poll.elapsed() >= std::time::Duration::from_millis(50) {
             self.last_session_poll = std::time::Instant::now();
+            let rows = session.cue_rows();
+            if rows != self.ab_overlay.rows {
+                self.ab_overlay.rows = rows;
+                changed = true;
+            }
+            let playing_cue = session.active_cue_playback();
+            let active = playing_cue.as_ref().map(|(c, r, _)| (c.clone(), r.clone()));
+            if active != self.ab_overlay.active_take {
+                self.ab_overlay.active_take = active;
+                changed = true;
+            }
+            if let Some((c, r, Some(tick))) = playing_cue {
+                self.ab_overlay.last_heard_take = Some((c, r, tick));
+            }
+            if self.ab_overlay.last_heard_take.as_ref().is_some_and(|(c,r,_)|
+                !self.ab_overlay.rows.iter().any(|row| row.id == *c && row.drafts.iter().any(|d|
+                    d.reply_id == *r && d.compared && matches!(d.status, daw_core::session::CueStatus::Auditioning | daw_core::session::CueStatus::DraftReady)))) {
+                self.ab_overlay.last_heard_take = None;
+            }
             let live_status = Some(session.status_line());
             changed |= self.live_status != live_status;
             self.live_status = live_status;
-            match session.sync(&mut self.st.project) {
-                Ok(updated) => {
-                    changed |= updated;
-                    // An agent's edit must not yank the musician's selection
-                    // back to the first track; only repair what vanished.
-                    if updated { self.validate_track_monitor(); self.st.reconcile_selection(); self.sync_midi_strip(); }
-                }
-                Err(e) => {
-                    let text = format!("{e} — press Sync session to accept the shared version");
-                    changed |= self.st.status != text; self.st.set_status(text);
+            if self.active_mix_gesture.is_none() {
+                match session.sync(&mut self.st.project) {
+                    Ok(updated) => {
+                        changed |= updated;
+                        // An agent's edit must not yank the musician's selection
+                        // back to the first track; only repair what vanished.
+                        if updated { self.validate_track_monitor(); self.st.reconcile_selection(); self.sync_midi_strip(); }
+                    }
+                    Err(e) => {
+                        let text = format!("{e} — press Sync session to accept the shared version");
+                        changed |= self.st.status != text; self.st.set_status(text);
+                    }
                 }
             }
             }
@@ -1475,12 +2109,15 @@ impl DawView {
             let project = self.host.session.as_ref().map(|s| s.runtime_project(&self.st.project)).unwrap_or_else(|| self.st.project.clone());
             match daw_core::project::format::save_if_unchanged(&project, &path, None) {
                 Ok(revision) => {
-                    let imported = self.host.session.as_ref().map(|s| s.import(&project, &path)).transpose();
+                    let imported = self.host.session.as_ref().map(|s| s.adopt_saved_copy(&project, &path)).transpose();
                     match imported {
                         Ok(_) => {
                             self.st.project = project;
                             self.st.project_path = Some(path.clone());
-                            self.st.file_revision = Some(revision);
+                            if let Some(session) = &self.host.session {
+                    session.set_expected_disk_hash(Some(revision.clone()));
+                }
+                self.st.file_revision = Some(revision);
                             self.st.saved_hash = daw_core::project::format::project_revision(&self.st.project).unwrap_or_default();
                             self.st.project_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                             self.st.set_status(format!("saved {}", path.display()));
@@ -1609,29 +2246,19 @@ impl DawView {
         while let Ok(ev) = self.host.midi_ev_rx.try_recv() {
             changed = true;
             match ev {
-                daw_io::midi::MidiEvent::NoteOn { pitch, velocity } => {
-                    // The MIDI input callback has already sent the note to the selected strip.
-                    if self.midi_recording {
-                        if let Some((_, len)) = self.open_pr_pattern() {
-                            let ph = self.st.playhead();
-                            self.recorder.note_on(pitch, velocity, ph, len);
-                        }
+                daw_io::midi::MidiEvent::NoteOn { .. } | daw_io::midi::MidiEvent::NoteOff { .. }
+                | daw_io::midi::MidiEvent::PitchBend { .. } => {
+                    if let Some(pass) = &mut self.midi_pass {
+                        if pass.record(&mut self.st.project, &ev) { self.push_live(); }
                     }
                 }
-                daw_io::midi::MidiEvent::NoteOff { pitch } => {
-                    if self.midi_recording {
-                        if let Some((idx, len)) = self.open_pr_pattern() {
-                            let ph = self.st.playhead();
-                            if let Some(note) = self.recorder.note_off(pitch, ph, len) {
-                                self.insert_recorded_note(idx, note);
-                            }
-                        }
-                    }
-                }
-                daw_io::midi::MidiEvent::ControlChange { cc, value } => {
+                daw_io::midi::MidiEvent::ControlChange { cc, value, .. } => {
                     if model_m_midi::Control::midi_cc(cc, value).is_some_and(
                         |control| self.collect_model_m_control(control, &mut model_m_updates)
                     ) { continue; }
+                    if let Some(pass) = &mut self.midi_pass {
+                        pass.record(&mut self.st.project, &ev);
+                    }
                     let ch = self.host.midi_channel.load(std::sync::atomic::Ordering::Relaxed);
                     let _ = self.send_command(SequencerCommand::RawCC { channel: ch, cc, value });
                 }
@@ -1657,38 +2284,59 @@ impl DawView {
                     let first_observation = self.st.project_mtime.is_none();
                     if first_observation { self.st.project_mtime = mtime; }
                     if !first_observation {
-                        let dirty = daw_core::project::format::project_revision(&self.st.project).ok().as_deref() != Some(self.st.saved_hash.as_str());
-                        if dirty {
-                            // Report once per external write and keep polling the
-                            // rest of the app (export results, recording).
-                            if self.jam_reported != Some((mtime, JamIssue::Conflict)) {
-                                self.jam_reported = Some((mtime, JamIssue::Conflict));
-                                self.st.set_status("JAM conflict: the file changed on disk while you have unsaved edits — Save As to keep yours, or undo them to load the new version");
+                        let own_session_save = self.host.session.as_ref().and_then(|session| {
+                            let disk_hash = daw_core::project::format::revision(&path).ok().flatten()?;
+                            (Some(disk_hash.as_str()) == session.expected_disk_hash().as_deref())
+                                .then_some(disk_hash)
+                        });
+                        if let Some(disk_hash) = own_session_save {
+                            self.st.file_revision = Some(disk_hash);
+                            self.st.project_mtime = mtime;
+                            self.jam_reported = None;
+                            if let Ok((disk_proj, _)) = daw_core::project::format::load_versioned(&path) {
+                                if daw_core::project::format::project_revision(&disk_proj).ok()
+                                    == daw_core::project::format::project_revision(&self.st.project).ok()
+                                {
+                                    self.st.saved_hash = daw_core::project::format::project_revision(&self.st.project).unwrap_or_default();
+                                }
+                            }
+                        } else {
+                            let dirty = daw_core::project::format::project_revision(&self.st.project).ok().as_deref() != Some(self.st.saved_hash.as_str());
+                            if dirty {
+                                // Report once per external write and keep polling the
+                                // rest of the app (export results, recording).
+                                if self.jam_reported != Some((mtime, JamIssue::Conflict)) {
+                                    self.jam_reported = Some((mtime, JamIssue::Conflict));
+                                    self.st.set_status("JAM conflict: the file changed on disk while you have unsaved edits — Save As to keep yours, or undo them to load the new version");
+                                    changed = true;
+                                }
+                            } else if self.jam_reported != Some((mtime, JamIssue::Unreadable)) {
+                                match daw_core::project::format::load_versioned(&path) {
+                                    Ok((p, revision)) => {
+                                        self.st.project_mtime = mtime;
+                                        self.jam_reported = None;
+                                        if let Some(session) = &self.host.session {
+                                            session.set_expected_disk_hash(Some(revision.clone()));
+                                        }
+                                        self.st.file_revision = Some(revision);
+                                        self.st.saved_hash = daw_core::project::format::project_revision(&p).unwrap_or_default();
+                                        // External edits (LLM/scripts) are undoable in-app.
+                                        self.undo.record("JAM reload", &self.st.project);
+                                        self.st.project = p;
+                                        self.st.reconcile_selection();
+                                        self.sync_midi_strip();
+                                        self.push_live();
+                                        self.st.set_status(format!("JAM reloaded {}", path.display()));
+                                    }
+                                    // A half-written or invalid file: say why once and
+                                    // keep the sounding project; the next write retries.
+                                    Err(e) => {
+                                        self.jam_reported = Some((mtime, JamIssue::Unreadable));
+                                        self.st.set_status(format!("JAM: file not loaded, keeping current project — {e}"));
+                                    }
+                                }
                                 changed = true;
                             }
-                        } else if self.jam_reported != Some((mtime, JamIssue::Unreadable)) {
-                            match daw_core::project::format::load_versioned(&path) {
-                                Ok((p, revision)) => {
-                                    self.st.project_mtime = mtime;
-                                    self.jam_reported = None;
-                                    self.st.file_revision = Some(revision);
-                                    self.st.saved_hash = daw_core::project::format::project_revision(&p).unwrap_or_default();
-                                    // External edits (LLM/scripts) are undoable in-app.
-                                    self.undo.record("JAM reload", &self.st.project);
-                                    self.st.project = p;
-                                    self.st.reconcile_selection();
-                                    self.sync_midi_strip();
-                                    self.push_live();
-                                    self.st.set_status(format!("JAM reloaded {}", path.display()));
-                                }
-                                // A half-written or invalid file: say why once and
-                                // keep the sounding project; the next write retries.
-                                Err(e) => {
-                                    self.jam_reported = Some((mtime, JamIssue::Unreadable));
-                                    self.st.set_status(format!("JAM: file not loaded, keeping current project — {e}"));
-                                }
-                            }
-                            changed = true;
                         }
                     }
                 }
@@ -1759,6 +2407,39 @@ fn waveform_columns(peaks: &[f32], start_frac: f64, end_frac: f64, cols: usize) 
     }).collect()
 }
 
+/// Align waveform peak buckets to musical pixel x coordinates across tempo
+/// changes: each column `[x0, x1]` maps through `x_to_sec` back into the audio
+/// source interval `[offset_sec, offset_sec + len_sec]`.
+fn waveform_columns_mapped(
+    peaks: &[f32],
+    source_dur: f64,
+    offset_sec: f64,
+    start_sec: f64,
+    len_sec: f64,
+    left_x: f32,
+    width: f32,
+    cols: usize,
+    x_to_sec: impl Fn(f64) -> f64,
+) -> Vec<f32> {
+    if peaks.is_empty() || cols == 0 || source_dur <= 0.0 || width <= 0.0 {
+        return vec![0.0; cols];
+    }
+    let n = peaks.len();
+    (0..cols)
+        .map(|c| {
+            let x0 = f64::from(left_x) + f64::from(width) * (c as f64 / cols as f64);
+            let x1 = f64::from(left_x) + f64::from(width) * ((c + 1) as f64 / cols as f64);
+            let t0 = offset_sec + (x_to_sec(x0) - start_sec).clamp(0.0, len_sec);
+            let t1 = offset_sec + (x_to_sec(x1) - start_sec).clamp(0.0, len_sec);
+            let f0 = (t0.min(t1) / source_dur).clamp(0.0, 1.0);
+            let f1 = (t0.max(t1) / source_dur).clamp(0.0, 1.0);
+            let a = ((f0 * n as f64).floor() as usize).min(n.saturating_sub(1));
+            let b = ((f1 * n as f64).ceil() as usize).max(a + 1).min(n);
+            peaks[a..b].iter().copied().fold(0.0f32, f32::max)
+        })
+        .collect()
+}
+
 /// Why JAM did not load an external write of the project file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JamIssue { Conflict, Unreadable }
@@ -1769,7 +2450,7 @@ pub(crate) enum ConfirmThen { Close, New, Open }
 
 /// Top menu-bar dropdown identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TopMenu { File, Settings, AgentSession, Microphone, Midi }
+pub enum TopMenu { File }
 
 /// Identify the splitter being dragged, since both receive drag-move events.
 #[derive(Clone, Copy, PartialEq)]
@@ -1945,6 +2626,10 @@ struct ResizeClip { track: String, bar: u32 }
 #[derive(Clone)]
 struct TrackResize { track: String }
 
+/// Drag handle resizing the track-header column width.
+#[derive(Clone)]
+struct TrackHeaderResize;
+
 /// The audio clip (by index) being dragged to move.
 #[derive(Clone)]
 struct AudioMove { idx: usize }
@@ -1956,6 +2641,10 @@ struct AudioCropL { idx: usize }
 /// The audio clip (by index) whose right edge is dragged to crop its end.
 #[derive(Clone)]
 struct AudioCropR { idx: usize }
+
+/// The audio clip (by index) whose right stretch handle is dragged to shrink/expand.
+#[derive(Clone)]
+struct AudioStretchR { idx: usize }
 
 /// The little floating block rendered under the cursor during a clip drag.
 struct ClipDragPreview {
@@ -1996,7 +2685,8 @@ impl Render for DawView {
         // Window width — a conservative bound for timeline virtualization.
         let vis_w = f32::from(window.viewport_size().width);
         let content_h = window_frame::content_height(window);
-        let layout = layout::PanelLayout::new(content_h, &self.st, self.sf2_missing);
+        let layout_h = (content_h - self.jam_hud.panel_height()).max(0.);
+        let layout = layout::PanelLayout::new(layout_h, &self.st, self.sf2_missing);
         let timeline_width = self.timeline_width(window);
         let max_x = self.timeline_max_scroll(timeline_width);
         self.st.arrange_scroll_x = self.st.arrange_scroll_x.clamp(0., max_x);
@@ -2070,10 +2760,11 @@ impl Render for DawView {
             .child({
                 use daw_core::audio::input::RecordPhase;
                 let audio_sel = self.selected_track_is_audio();
-                let (label, bg, fg) = if self.audio_take_active && self.audio_rec.phase != RecordPhase::AwaitingRoll {
+                let rec = self.host.recording.status();
+                let (label, bg, fg) = if rec.take_active && rec.phase != RecordPhase::AwaitingRoll {
                     ("⏺ REC", RECORD, ON_CLIP)
                 } else if audio_sel {
-                    match self.audio_rec.phase {
+                    match rec.phase {
                         RecordPhase::Idle => ("⏺ Rec", theme.panel_alt, theme.text),
                         RecordPhase::Armed => ("⏺ Armed", METER_WARN, ON_CLIP),
                         RecordPhase::AwaitingRoll => ("⏺ …", RECORD, ON_CLIP),
@@ -2107,26 +2798,145 @@ impl Render for DawView {
                     .child(div().font_family("monospace").text_size(px(10.)).line_height(px(12.)).text_color(rgb(theme.text_dim))
                         .child(format!("{bar}.{beat}  ·  tick {tick}"))),
             );
+        let bpm_value_control: gpui::AnyElement = if self.bpm_editing {
+            let buf = self.bpm_buf.clone();
+            div()
+                .id("bpm-input")
+                .key_context("BpmInput")
+                .track_focus(&self.bpm_focus)
+                .min_w(px(66.))
+                .px_1()
+                .py(px(2.))
+                .rounded_sm()
+                .bg(rgb(theme.bg))
+                .border_1()
+                .border_color(rgb(accent))
+                .font_family("monospace")
+                .text_center()
+                .text_color(rgb(theme.text))
+                .child(format!("{buf}▏"))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, w, cx| {
+                    this.bpm_focus.focus(w);
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    match ev.keystroke.key.as_str() {
+                        "enter" => this.commit_bpm_edit(w),
+                        "escape" => {
+                            this.bpm_editing = false;
+                            this.root_focus.focus(w);
+                        }
+                        "backspace" => {
+                            this.bpm_buf.pop();
+                        }
+                        _ => {
+                            let s = ev
+                                .keystroke
+                                .key_char
+                                .as_deref()
+                                .unwrap_or(ev.keystroke.key.as_str());
+                            for c in s.chars() {
+                                if (c.is_ascii_digit() || c == '.') && this.bpm_buf.len() < 6 {
+                                    this.bpm_buf.push(c);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .id("bpm-display")
+                .debug_selector(|| "bpm-display".into())
+                .min_w(px(64.))
+                .px_1()
+                .py(px(2.))
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme.panel_alt)))
+                .font_family("monospace")
+                .text_center()
+                .text_color(rgb(theme.text))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| TextTooltip {
+                        theme,
+                        text: "Click to type exact BPM".into(),
+                    })
+                    .into()
+                })
+                .child(format!("{bpm:.0} BPM"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_bpm_edit(window);
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
         let tempo = header_group()
             .child(theme.cell_btn("bpm-down", "−", false, theme.panel_alt)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.nudge_bpm(-1.0);
                     cx.notify();
                 })))
-            .child(div().min_w(px(59.)).font_family("monospace").text_center()
-                .text_color(rgb(theme.text)).child(format!("{bpm:.0} BPM")))
+            .child(bpm_value_control)
             .child(theme.cell_btn("bpm-up", "+", false, theme.panel_alt)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.nudge_bpm(1.0);
                     cx.notify();
-                })));
-        let workspace = header_group()
-            .child(self.no_fx_button("no-fx", cx))
-            .child(theme.cell_btn("jam", "JAM", self.st.jam_mode, accent)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.st.toggle_jam();
-                    cx.notify();
                 })))
+            .child(theme.cell_btn_with_help(
+                "bpm-tap",
+                "Tap",
+                false,
+                accent,
+                "Tap repeatedly to set tempo".into(),
+            ).on_click(cx.listener(|this, _, _, cx| {
+                this.tap_tempo();
+                cx.notify();
+            })));
+
+        let workspace = header_group()
+            .child(
+                theme
+                    .cell_btn(
+                        "view-arrange",
+                        "Arrange",
+                        self.st.workspace_view == WorkspaceView::Arrange,
+                        accent,
+                    )
+                    .debug_selector(|| "view-arrange".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_workspace_view(WorkspaceView::Arrange);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                theme
+                    .cell_btn(
+                        "view-room",
+                        "Room",
+                        self.st.workspace_view == WorkspaceView::StudioRoom,
+                        accent,
+                    )
+                    .debug_selector(|| "view-room".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_workspace_view(WorkspaceView::StudioRoom);
+                        cx.notify();
+                    })),
+            )
+            .child(self.no_fx_button("no-fx", cx))
+            .child(theme.cell_btn_with_help(
+                "toggle-live-log",
+                if self.jam_hud.is_active() { "Live ●" } else { "Live Log" },
+                self.jam_hud.is_visible(),
+                accent,
+                "Show or hide the Live MCP settings and activity log bar".into(),
+            ).on_click(cx.listener(|this, _, _, cx| {
+                this.jam_hud.toggle_panel();
+                cx.notify();
+            })))
             .child(theme.cell_btn_with_help(
                 "toggle-mixer", "Mixer", self.st.mixer_open && !self.st.arrange_full, accent,
                 "Show or hide the mixer below the arrangement".into(),
@@ -2136,13 +2946,18 @@ impl Render for DawView {
                 cx.notify();
             })))
             .child(theme.cell_btn_with_help(
-                "toggle-arrange", "Arrange ⛶", self.st.arrange_full, accent,
+                "toggle-arrange", "Expand ⛶", self.st.arrange_full, accent,
                 "Expand the arrangement or restore the lower panels".into(),
             ).on_click(cx.listener(|this, _, _, cx| {
                 this.st.arrange_full = !this.st.arrange_full;
                 cx.notify();
             })));
 
+        // 3-column symmetric transport bar:
+        // At desktop widths (>= 1100px), left and right flex equally so Play/Stop/Rec + LCD timer
+        // sit dead-center. At narrow widths (< 1100px), center & right stay unclipped (`flex_shrink_0`)
+        // while left scrolls cleanly so no button is ever occluded.
+        let wide_transport = vis_w >= 1100.;
         let transport = div()
             .id("transport")
             .flex()
@@ -2157,40 +2972,75 @@ impl Render for DawView {
             .text_color(rgb(theme.text))
             .border_b_1()
             .border_color(rgb(theme.border))
-            .child(div().id("transport-scroll").flex_1().min_w_0().h_full()
-                .overflow_x_scroll().whitespace_nowrap()
-                .flex().items_center().gap_2()
-                .child(playback)
-                .child(theme.header_divider())
-                .child(tempo)
-                .child(self.cycle_controls(cx))
-                .child(theme.header_divider())
-                .child(self.key_controls(cx))
-                .children(self.host.session.as_ref().map(|_| {
-                    theme.cell_btn("sync-session", "Sync", false, theme.panel_alt)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reconcile_session();
-                            cx.notify();
-                        }))
-                })))
-            .child(theme.header_divider())
-            .child(workspace);
+            .child(
+                div()
+                    .id("transport-left")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(tempo)
+                    .child(theme.header_divider())
+                    .child(self.key_controls(cx))
+                    .child(theme.header_divider())
+                    .child(self.cycle_controls(cx)),
+            )
+            .child(
+                div()
+                    .id("transport-center")
+                    .debug_selector(|| "transport-center".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_1()
+                    .child(playback),
+            )
+            .child(
+                div()
+                    .id("transport-right")
+                    .h_full()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .when(wide_transport, |d| d.flex_1().min_w_0().justify_end())
+                    .when(!wide_transport, |d| d.flex_shrink_0())
+                    .child(workspace),
+            );
 
-        let arrangement = div()
-            .debug_selector(|| "arrangement".into())
-            .flex_1()
-            .flex()
-            .min_h_0()
-            .min_w_0()
-            .child(self.track_headers(cx))
-            .child(self.timeline(cx, timeline_width));
+        // SR1 · Build ONLY the active view (Arrange is default; Room never builds hidden Arrange trees).
+        let primary_stage: gpui::Div = match self.st.workspace_view {
+            WorkspaceView::Arrange => {
+                self.arrange_builds += 1;
+                let track_win = self.visible_track_window(self.tracks_vis_h(content_h));
+                div()
+                    .debug_selector(|| "arrangement".into())
+                    .flex_1()
+                    .flex()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.track_headers(track_win, cx))
+                    .child(self.timeline(track_win, cx, timeline_width))
+            }
+            WorkspaceView::StudioRoom => {
+                self.room_builds += 1;
+                self.studio_room_view(vis_w, content_h, cx)
+            }
+        };
+        let ab_overlay = self.ab_take_overlay(cx);
         let mixer = layout.mixer_height.map(|height| {
             div().h(px(height)).flex_shrink_0().overflow_hidden().flex().flex_col()
                 .child(self.mixing_workspace(vis_w, cx))
         });
         let editor = layout.editor_height.map(|height| self.editor_dock(height, cx));
         let main_row = div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(arrangement)
+            .children(ab_overlay)
+            .child(primary_stage)
             .children(layout.mixer_height.map(|height| {
                 self.workspace_splitter(Splitter::Mixer, height, layout.editor_height.is_some(), cx)
             }))
@@ -2203,6 +3053,54 @@ impl Render for DawView {
                 .then(|| self.editor_tabs(true, cx)));
 
         let toolbar = self.song_toolbar(cx);
+        let armed_track_name = self.armed_track.as_deref().and_then(|tid| {
+            self.st
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.name.as_str())
+        });
+        let armed_input_label = self.armed_input.as_ref().map(|inp| {
+            let dev = inp.device.as_deref().unwrap_or("Default");
+            let ch = match inp.channels {
+                daw_core::audio::input::InputChannels::Mono(c) => format!("Mono {}", c + 1),
+                daw_core::audio::input::InputChannels::Stereo(l, r) => {
+                    format!("Stereo {}-{}", l + 1, r + 1)
+                }
+            };
+            format!("{dev} ({ch})")
+        });
+        let loop_label = self.st.project.loop_region.enabled.then(|| {
+            format!(
+                "Bars {}–{}",
+                self.st.project.loop_region.start_bar + 1,
+                self.st.project.loop_region.end_bar
+            )
+        });
+        let current_bar = (self.st.playhead() / self.st.project.ticks_per_bar().max(1)) + 1;
+        let revision = self
+            .host
+            .session
+            .as_ref()
+            .map(|s| s.status().revision);
+        let jam_host = jam_hud::JamHudHostInfo {
+            live_session_active: self.host.session.is_some(),
+            session_socket: self.host.session.as_ref().map(|s| s.socket.as_path()),
+            jam_hot_reload: self.st.jam_mode,
+            playing: self.playing,
+            current_bar,
+            bpm: self.st.bpm(),
+            key: &self.st.project.project.key,
+            scale: &self.st.project.project.scale,
+            time_signature: self.st.project.project.time_signature,
+            loop_label,
+            revision,
+            input_phase: self.host.recording.status().phase,
+            armed_track_name,
+            armed_input_label,
+        };
+        let jam_hud_strip = self.jam_hud.render_panel(theme, accent, &jam_host, cx);
 
         let project_name = self.project_name();
         let dirty = self.is_dirty_for_display();
@@ -2241,6 +3139,8 @@ impl Render for DawView {
         let close_overlay = self.close_overlay(cx);
         let input_overlay = self.track_input_overlay(cx);
         let comment_overlay = self.comment_overlay(window, cx);
+        let clip_menu_overlay = self.audio_clip_context_overlay(window, cx);
+        let cue_overlay = self.cue_composer_overlay(cx);
 
         let piano_visible = layout.editor_height.is_some() && self.st.active_dock == DockTab::PianoRoll;
         let content = div()
@@ -2254,6 +3154,12 @@ impl Render for DawView {
                 this.root_focus.focus(w);
             }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                if !this.close_confirmation && this.cue_composer.is_some() {
+                    this.handle_cue_key(ev, w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if !this.close_confirmation && (this.comment_menu.is_some() || this.comment_draft.is_some()) {
                     if this.comment_draft.is_some() {
                         this.comment_key(ev, w, cx);
@@ -2279,7 +3185,29 @@ impl Render for DawView {
                     cx.stop_propagation();
                     return;
                 }
+                if !this.close_confirmation
+                    && this.clip_context_menu.is_some()
+                    && ev.keystroke.key == "escape"
+                {
+                    this.clip_context_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.bpm_editing {
+                    if ev.keystroke.key == "escape" {
+                        this.bpm_editing = false;
+                        this.root_focus.focus(w);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 let command = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                if command && ev.keystroke.key == "," {
+                    this.open_settings_window(settings::SettingsTab::Appearance, cx);
+                    cx.stop_propagation(); cx.notify(); return;
+                }
                 if command && ev.keystroke.key == "k" && this.st.open_menu.is_none() && !this.st.fx_window_open {
                     this.focus_instrument_browser(w);
                     cx.stop_propagation(); cx.notify(); return;
@@ -2312,7 +3240,8 @@ impl Render for DawView {
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
                 if this.search_focus.is_focused(w) || this.fx_library.focus.is_focused(w)
-                    || this.rename_focus.is_focused(w) || this.focus.is_focused(w) { return; }
+                    || this.rename_focus.is_focused(w) || this.focus.is_focused(w)
+                    || this.bpm_focus.is_focused(w) { return; }
                 if piano_visible && !this.st.browser_open && !this.st.fx_window_open
                     && this.handle_piano_step_key(ev)
                 {
@@ -2324,6 +3253,23 @@ impl Render for DawView {
                 if ev.keystroke.key == "space" && !m.control { this.toggle_play(); cx.notify(); return; }
                 if m.control && ev.keystroke.key == "s" { this.save_project(); cx.notify(); return; }
                 if !m.control {
+                    if this.st.workspace_view == WorkspaceView::StudioRoom {
+                        match ev.keystroke.key.as_str() {
+                            "up" => {
+                                this.st.select_adjacent_track(-1);
+                                this.sync_midi_strip();
+                                cx.notify();
+                                return;
+                            }
+                            "down" => {
+                                this.st.select_adjacent_track(1);
+                                this.sync_midi_strip();
+                                cx.notify();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     match ev.keystroke.key.as_str() {
                         "home" => {
                             this.seek_to_tick(0);
@@ -2335,6 +3281,13 @@ impl Render for DawView {
                             this.scroll_timeline_to(this.arrangement_end_offset(w), w);
                             cx.notify();
                             return;
+                        }
+                        "delete" | "backspace" => {
+                            if let Some(idx) = this.st.selected_audio_clip {
+                                this.delete_audio_clip(idx);
+                                cx.notify();
+                                return;
+                            }
                         }
                         _ => {}
                     }
@@ -2348,6 +3301,29 @@ impl Render for DawView {
                     "z" if m.shift => { this.redo(); cx.notify(); }
                     "z" => { this.undo(); cx.notify(); }
                     "y" => { this.redo(); cx.notify(); }
+                    "e" => { this.split_selected_audio_clip_at_playhead(); cx.notify(); }
+                    "x" => {
+                        if let Some(idx) = this.st.selected_audio_clip {
+                            this.cut_audio_clip(idx);
+                            cx.notify();
+                        }
+                    }
+                    "c" => {
+                        if let Some(idx) = this.st.selected_audio_clip {
+                            this.copy_audio_clip(idx);
+                            cx.notify();
+                        }
+                    }
+                    "v" if this.st.audio_clipboard.is_some() => {
+                        this.paste_audio_clip_at_playhead();
+                        cx.notify();
+                    }
+                    "d" => {
+                        if let Some(idx) = this.st.selected_audio_clip {
+                            this.duplicate_audio_clip(idx);
+                            cx.notify();
+                        }
+                    }
                     _ => {}
                 }
             }))
@@ -2356,12 +3332,15 @@ impl Render for DawView {
             .child(transport)
             .child(toolbar)
             .child(main_row)
+            .children(jam_hud_strip)
             .child(status)
             .child(instrument_browser)
             .children(fx_overlay)
             .children(overlay)
             .children(input_overlay)
             .children(comment_overlay)
+            .children(clip_menu_overlay)
+            .children(cue_overlay)
             .children(close_overlay);
         window_frame::frame(theme, content, window, cx.listener(|this, _, w, cx| {
             if this.confirm_close(w, cx) { w.remove_window(); }
@@ -2791,10 +3770,8 @@ mod tests {
                 });
                 cx.run_until_parked();
             }
-            for menu in [TopMenu::File, TopMenu::Settings, TopMenu::AgentSession] {
-                view.update(cx, |v, cx| { v.st.open_menu = Some(menu); cx.notify(); });
-                cx.run_until_parked();
-            }
+            view.update(cx, |v, cx| { v.st.open_menu = Some(TopMenu::File); cx.notify(); });
+            cx.run_until_parked();
             view.update(cx, |v, cx| { v.st.open_menu = None; v.st.fx_window_open = true; cx.notify(); });
             cx.run_until_parked();
             view.update(cx, |v, cx| { v.close_confirmation = true; cx.notify(); });
@@ -2898,23 +3875,20 @@ mod tests {
         assert!(cx.debug_bounds("arr-end").unwrap().right() <= mic.left());
 
         cx.simulate_click(mic.center(), gpui::Modifiers::default());
-        assert!(cx.debug_bounds("in-dev-0").is_some());
-        assert!(cx.debug_bounds("in-channel-0").is_some());
-        assert!(cx.debug_bounds("midip-0").is_none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.settings_window.is_some()));
 
         cx.simulate_click(midi.center(), gpui::Modifiers::default());
-        assert!(cx.debug_bounds("midip-0").is_some());
-        view.read_with(cx, |view, _| assert!(view.st.open_menu == Some(TopMenu::Midi)));
-        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert!(view.st.open_menu.is_none());
+            assert!(view.settings_window.is_some());
             assert_eq!(view.theme().bg, 0xffffff);
         });
 
         let settings = cx.debug_bounds("menu-settings").unwrap();
         cx.simulate_click(settings.center(), gpui::Modifiers::default());
-        assert!(cx.debug_bounds("theme-light").is_some());
-        assert!(cx.debug_bounds("theme-dark").is_some());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.settings_window.is_some()));
     }
 
     #[gpui::test]
@@ -3100,6 +4074,7 @@ mod tests {
             offset_sec: 0.,
             len_sec: 2.5,
             gain: 1.,
+            ..Default::default()
         });
         let (_, cx) = cx.add_window_view(|_, cx| {
             let mut view = DawView::new(host, project, None, String::new(), cx);
@@ -3520,5 +4495,172 @@ mod tests {
             cc_events: Vec::new(), pitch_bends: Vec::new(), legato_overlap_ticks: 0, legato_max_gap_ticks: None, swing: None,
         });
         assert!(clip_preview_marks(&big, 6000.0, 40.0, 48_000).len() <= 256);
+    }
+
+    #[test]
+    fn waveform_columns_mapped_aligns_buckets_across_tempo_step() {
+        // 6-second audio file with a sharp impulse ONLY at 2.0 s (bar 1 at 120 BPM).
+        // Tempo steps from 120 -> 60 BPM at tick 480 (bar 1 = 2.0 s):
+        // bar 0..1 takes 2.0 s -> 100 px; bar 1..2 takes 4.0 s -> 100 px.
+        // So 2.0 s sits at the visual midpoint (50% of width), NOT 33% of width!
+        let mut p = Project::default_project();
+        p.project.bpm = 120.0;
+        p.tempo_changes = vec![daw_core::project::TempoPoint { tick: 480, bpm: 60.0, ramp: false }];
+        let st = HeadlessState::from_project(p, None);
+        let bw = 100.0f32;
+        let left = st.seconds_to_timeline_x(0.0, bw);
+        let right = st.seconds_to_timeline_x(6.0, bw);
+        assert!((left - 0.0).abs() < 1e-4);
+        assert!((right - 200.0).abs() < 1e-4);
+
+        let mut peaks = vec![0.0f32; 600];
+        peaks[200] = 1.0; // impulse at exactly 2.0 s out of 6.0 s
+        let cols = waveform_columns_mapped(
+            &peaks,
+            6.0,
+            0.0,
+            0.0,
+            6.0,
+            left,
+            right - left,
+            20,
+            |x| st.timeline_x_to_seconds(x, bw),
+        );
+        let peak_col = cols.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        // 2.0 s is at x = 100 px = column 10 (out of 20), NOT column 6 (~33%).
+        assert!((9..=10).contains(&peak_col), "expected impulse at visual bar-1 midpoint (~col 10), got col {peak_col}: {cols:?}");
+    }
+
+    #[gpui::test]
+    fn ui_overhaul_layout_centered_transport_settings_window_and_bpm_edit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, _commands, _audio) = Host::headless();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
+            v.sf2_missing = false;
+            v.root_focus.focus(window);
+            v
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+
+        // Top bar: File flush-left at x = 0; heritage JAM, Sync, Agent Session removed.
+        let file = cx.debug_bounds("menu-file").expect("File menu present");
+        assert_eq!(file.left(), px(0.), "File menu should sit flush left");
+        assert!(cx.debug_bounds("jam").is_none(), "JAM button removed");
+        assert!(cx.debug_bounds("sync-session").is_none(), "Sync button removed");
+        assert!(cx.debug_bounds("menu-agent-session").is_none(), "Agent Session menu removed");
+        assert!(cx.debug_bounds("dock-tab-Code").is_none(), "Code tab removed");
+        assert!(cx.debug_bounds("dock-tab-Clip").is_some(), "Clip tab replaces Code");
+
+        // Transport center: Play, Stop, Rec, LCD timer centered horizontally.
+        let center = cx.debug_bounds("transport-center").expect("centered transport block");
+        assert!(
+            (f32::from(center.center().x) - 640.0).abs() < 40.0,
+            "transport-center should be near horizontal center (640), got {:?}",
+            center.center().x
+        );
+        let pos = cx.debug_bounds("transport-position").unwrap();
+        assert!(pos.left() >= center.left() && pos.right() <= center.right());
+
+        // Click-to-edit BPM.
+        let bpm_el = cx.debug_bounds("bpm-display").expect("BPM display");
+        cx.simulate_click(bpm_el.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.bpm_buf = "132".into();
+            cx.notify();
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!((v.st.bpm() - 132.0).abs() < 1e-3));
+
+        // Grid snap cycles and track height zooms.
+        let snap = cx.debug_bounds("snap-grid").expect("Snap button");
+        let snap_before = view.read_with(cx, |v, _| v.st.snap_grid);
+        cx.simulate_click(snap.center(), gpui::Modifiers::default());
+        view.read_with(cx, |v, _| assert_eq!(v.st.snap_grid, snap_before.next()));
+
+        let h_before = view.read_with(cx, |v, _| v.st.default_track_h);
+        let h_up = cx.debug_bounds("trk-h-up").expect("Track height + button");
+        cx.simulate_click(h_up.center(), gpui::Modifiers::default());
+        view.read_with(cx, |v, _| assert!(v.st.default_track_h > h_before));
+
+        // Ctrl+, opens separate Settings window.
+        cx.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.settings_window.is_some()));
+    }
+
+    #[gpui::test]
+    fn audio_clip_editing_split_reverse_stretch_copy_paste_and_clip_dock(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, _commands, _audio) = Host::headless();
+        let mut project = Project::default_project();
+        let aud = project.add_track(daw_core::project::TrackType::Audio);
+        project.add_audio_clip(&aud, "guitar.wav", 0.0, 4.0);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut v = DawView::new(host, project, None, String::new(), cx);
+            v.sf2_missing = false;
+            v.st.peaks_cache
+                .insert("guitar.wav".into(), std::sync::Arc::new(vec![0.3, 0.8, 0.5, 0.9]));
+            v.st.peaks_dur_cache.insert("guitar.wav".into(), 4.0);
+            v.select_audio_clip(0);
+            v.st.active_dock = DockTab::Clip;
+            v.root_focus.focus(window);
+            v
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+
+        // Clip dock renders waveform + controls.
+        assert!(cx.debug_bounds("clip-split").is_some());
+        assert!(cx.debug_bounds("clip-reverse").is_some());
+        assert!(cx.debug_bounds("clip-stretch-mode").is_some());
+        assert!(cx.debug_bounds("clip-squeeze-2x").is_some());
+
+        // Reverse + Pitch/Tape toggle + Squeeze 2× via Clip View controls.
+        let rev = cx.debug_bounds("clip-reverse").unwrap();
+        cx.simulate_click(rev.center(), gpui::Modifiers::default());
+        let mode = cx.debug_bounds("clip-stretch-mode").unwrap();
+        cx.simulate_click(mode.center(), gpui::Modifiers::default());
+        let squeeze = cx.debug_bounds("clip-squeeze-2x").unwrap();
+        cx.simulate_click(squeeze.center(), gpui::Modifiers::default());
+        view.read_with(cx, |v, _| {
+            let c = &v.st.project.audio_clips[0];
+            assert!(c.reversed);
+            assert!(!c.preserve_pitch);
+            assert!((c.effective_rate() - 2.0).abs() < 1e-3);
+            assert!((c.len_sec - 2.0).abs() < 1e-3);
+        });
+
+        // Split at playhead (1.0 s -> ticks at 120 BPM = 240).
+        view.update(cx, |v, cx| {
+            v.st.project.project.bpm = 120.0;
+            v.st.set_playhead(240);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("ctrl-e");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.st.project.audio_clips.len(), 2);
+            assert_eq!(v.st.selected_audio_clip, Some(1));
+        });
+
+        // Copy + Paste at bar 4 (playhead = 4 * 480) + Duplicate + Cut.
+        cx.simulate_keystrokes("ctrl-c");
+        view.update(cx, |v, _| v.st.set_playhead(4 * 480));
+        cx.simulate_keystrokes("ctrl-v");
+        view.read_with(cx, |v, _| assert_eq!(v.st.project.audio_clips.len(), 3));
+
+        cx.simulate_keystrokes("ctrl-d");
+        view.read_with(cx, |v, _| assert_eq!(v.st.project.audio_clips.len(), 4));
+
+        cx.simulate_keystrokes("ctrl-x");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.st.project.audio_clips.len(), 3);
+            assert!(v.st.audio_clipboard.is_some());
+        });
     }
 }
