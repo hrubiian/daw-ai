@@ -1458,6 +1458,12 @@ pub fn render_track_freeze_pre_fader(
         .position(|t| t.id == track_id)
         .ok_or_else(|| anyhow::anyhow!("unknown track '{track_id}'"))?;
 
+    // The render plays this track alone, so nothing would trigger its ducking.
+    anyhow::ensure!(
+        project.tracks[track_idx].sidechain_source.is_none(),
+        "'{track_id}' is ducked by a sidechain, which freezing would lose. Clear the sidechain first"
+    );
+
     let source_hash = compute_track_freeze_source_hash(project, track_id)?;
     let asset_fingerprints = collect_track_asset_fingerprints(project, track_id, base_dir)?;
 
@@ -1695,6 +1701,12 @@ mod l2_l3_freeze_tests {
         }];
         p.tracks[1].patterns.clear();
         p.tracks[1].muted = true;
+
+        // 0. A ducked track cannot be frozen: rendered alone, it would lose its ducking.
+        let mut ducked = p.clone();
+        ducked.set_track_sidechain("t1", Some("t2".into())).unwrap();
+        let refused = render_track_freeze_pre_fader(&ducked, "t1", Path::new("/missing.sf2"), &dir, 1.0, &crate::render_control::RenderControl::default());
+        assert!(refused.is_err_and(|e| e.to_string().contains("sidechain")));
 
         // 1. Cancellation aborts without publishing any file.
         let cancelled = crate::render_control::RenderControl::new(std::time::Duration::from_secs(30));

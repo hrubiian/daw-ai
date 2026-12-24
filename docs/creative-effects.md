@@ -14,6 +14,11 @@ Every track type exposes insert delay, saturation, low-pass filtering,
 three-band EQ, compression and reverb/echo sends. SoundFont instruments
 also expose instrument chorus, resonance and vibrato.
 
+To duck one track under another, switch to **Room** and click **SC** on a player
+to step through the source tracks, or ask an agent to use `set_track_sidechain`.
+The source then drives that track's compressor, so turn the compressor on to hear
+it.
+
 Reverb adds 0–250 ms pre-delay and low/high cuts to room size, damping and
 width. Small room, wide hall and dark space are presets of the existing
 Freeverb network, not separate plate/convolution algorithms.

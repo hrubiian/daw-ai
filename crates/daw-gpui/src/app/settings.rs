@@ -68,7 +68,7 @@ impl McpClientPreset {
         match self {
             McpClientPreset::Antigravity => "Paste into ~/.gemini/config/mcp_config.json, then refresh MCP Servers.",
             McpClientPreset::ClaudeDesktop => "Paste into Claude Desktop's claude_desktop_config.json and restart Claude.",
-            McpClientPreset::ClaudeCode => "Save as .mcp.json in your project root (already included in daw-ai repo).",
+            McpClientPreset::ClaudeCode => "Claude Code: save as .mcp.json in your project root (the daw-ai repo has one). Codex: add it to ~/.codex/config.toml.",
             McpClientPreset::ChatGpt => "Add as a local Stdio MCP server in ChatGPT Desktop MCP settings.",
         }
     }

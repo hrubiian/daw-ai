@@ -125,7 +125,9 @@ split at playhead (**Ctrl+E**), and **Cut / Copy / Paste / Duplicate**
 Open **Mixer** to show channel strips below the arrangement, **Room** for the
 ensemble rehearsal stage view, or **Live Log** to watch live MCP chat commands and
 edits stream in real time. Open **Settings** (**Ctrl+,**) for Appearance, Audio,
-MCP Configuration, MIDI, Plugin folders, and Asset paths.
+MCP Configuration, MIDI, Plugins, and Assets.
+
+![A cue for the bass player in the Studio Room, limited to bars 5 to 8](assets/screenshots/studio-room.png)
 
 Hover over **Browse instruments…** or press **Ctrl+K** to search SoundFont and
 CLAP instruments for the selected track.
@@ -168,10 +170,10 @@ Native VST2/VST3 binaries require separate host support.
 |---|---|
 | **Sequencing** | Time signatures from 1/2 to 16/16 (3/4, 5/4, 7/4, 6/8 …), stepped or ramped tempo changes, 16th-note step grid with per-step velocity, piano roll with drag-stretch legato and laptop-key entry, pitch bends and CC curves, per-pattern swing, arrangement timeline with clip previews, grid snap, resizable tracks and per-clip gain, loop region |
 | **Audio Clips** | Crop start/end, reverse, squeeze/expand time-stretch (toggle between pitch-preserving SOLA and tape/varispeed), micro-fades, clip gain, split at playhead (`Ctrl+E`), cut/copy/paste/duplicate, right-click context menu, and dedicated Clip View dock |
-| **Mixing** | Docked mixer with channel strips, EQ/comp/delay/drive/filter, shaped reverb, synced stereo echoes, sends, editable volume-automation lanes, live meters, master limiter and auto-balance |
+| **Mixing** | Docked mixer with channel strips, EQ/comp/delay/drive/filter, sidechain ducking, track freeze, shaped reverb, synced stereo echoes, sends, editable volume-automation lanes, live meters, master limiter and auto-balance |
 | **Recording** | Transport-synced takes with count-in, punch-in/out, loop-cycle takes (one WAV per pass), MIDI recording into patterns, input metering with clip latch |
 | **Plugins** | CLAP hosting: instruments and insert effects, custom plugin folder scanning, native/browser plugin editors, generic param editing, Flow Music `.fmx` import, state saved in the project |
-| **AI & Live Jam** | Live MCP server (`daw-mcp --live`) with `compose`, bar-boundary horizon edits (`jam_horizon_edit`), in-process guitar clock lock, passive GPUI Live Log bar, Studio Room rehearsal view, listening & analysis tools (mix, melody, groove, arrangement), auditions, auto-balance, and track comments |
+| **AI & Live Jam** | Live MCP server (`daw-mcp --live`) with `compose`, bar-boundary horizon edits (`jam_horizon_edit`), in-process guitar clock lock (experimental), passive GPUI Live Log bar, Studio Room rehearsal view, listening & analysis tools (mix, melody, groove, arrangement), auditions, auto-balance, and track comments |
 | **Guitar** | Low-latency live amp rig (gate, boost, amp, modeled cabinets with A/B blend, pedals), custom cabinet IRs, presets, recording dry or through the rig, optional native NAM and AmpForge CLAP backends ([guide](docs/guitar-amp.md)) |
 | **I/O** | GM soundfonts (per-track `.sf2`), SFZ multi-sampled instruments, velocity-layered samplers with alternate takes, audio clips, MIDI input, WAV and MP3 export |
 

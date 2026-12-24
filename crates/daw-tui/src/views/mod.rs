@@ -50,7 +50,7 @@ fn render_tab_bar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let selected = Tab::all().iter().position(|t| t == &app.active_tab).unwrap_or(0);
     let tabs = Tabs::new(titles)
         .select(selected)
-        .block(Block::default().borders(Borders::ALL).title("DAW-CLI"))
+        .block(Block::default().borders(Borders::ALL).title("daw-ai"))
         .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
     frame.render_widget(tabs, area);
 }

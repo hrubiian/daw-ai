@@ -79,7 +79,7 @@ before refreshing from the authoritative session.
 
 Agent edits that rebuild audio resources return `resources_require_pause`
 while the transport is running. This includes track and instrument changes,
-plugin state replacement, and changes to audio clip sources. The current loop
+plugin state replacement, freezing, and changes to audio clip sources. The current loop
 continues. Pause and retry against the current revision. Once accepted while
 paused, wait for `loading_audio_resources` to clear before starting playback or
 recording. The desktop panel shows this state as **loading audio resources**.
@@ -120,7 +120,7 @@ The CI matrix includes ordinary Linux builds and a required-soundfont job, build
 
 Callback work drains at most 1,024 events per block. Replaced strip and audio-buffer collections are retired through a bounded queue on a worker. Diagnostics expose queue drops, late scheduled events, maximum callback time, callback overruns and stream errors. Counters are cumulative for the process lifetime. This is not a complete realtime certification: voice growth, plugin event/storage behavior and legacy recording allocation still require further audit. Sequenced events now carry device-frame timestamps through the relay. The producer prepares two callback buffers plus 10 ms ahead; the audio callback splits rendering at event positions. The UI playhead and transport/gate publications are scheduled alongside audio. Pause/seek invalidate old performance events while preserving project updates and their acknowledgements. Both event intake and scheduled dispatch are bounded to 1,024 events per callback; future events use a preallocated 4,096-entry queue and scheduling envelopes retire off-thread. Overload can still cause late delivery and is counted. Direct MIDI/preview input retains immediate callback delivery. Hardware recording alignment and whole-mix live/offline sample identity remain unqualified; controlled sampler timing tests pass across buffer sizes.
 
-Still outstanding from the larger roadmap: a richer graphical merge/approval workflow, in-app experiment browsing and A/B switching, complete background-job migration of legacy analysis, deeper callback allocation tests and controlled live/offline equivalence tests. Cloud collaboration, broad platform support, plugin sandboxing and time-stretch remain deferred as planned.
+Still outstanding from the larger roadmap: a richer graphical merge/approval workflow, in-app experiment browsing and A/B switching, complete background-job migration of legacy analysis, deeper callback allocation tests and controlled live/offline equivalence tests. Cloud collaboration, broad platform support and plugin sandboxing remain deferred as planned.
 
 ## Expressive playback review (2026-09-23)
 

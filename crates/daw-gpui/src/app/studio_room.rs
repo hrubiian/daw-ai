@@ -107,17 +107,6 @@ pub(super) struct SpatialMixPreview {
     pub preview_reverb: f32,
 }
 
-/// J2 / SR9 · Explicit musical preference displayed in Studio Room (never inferred from Keep).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RoomPreference {
-    pub id: String,
-    pub role: String,
-    pub listener_words: String,
-    pub reason: String,
-    pub override_note: Option<String>,
-    pub opted_out: bool,
-}
-
 /// SR10 / SR11 · Follow Me rehearsal state (guide picker, followers, strengths, downbeat correction).
 #[derive(Clone, Debug)]
 pub(super) struct FollowMeState {
@@ -158,12 +147,6 @@ pub(super) struct AbOverlayState {
     pub stage_positions: std::collections::HashMap<String, (f32, f32)>,
     /// SR8 · Pending spatial preview (audio previewed live; saved project unchanged until Keep).
     pub spatial_preview: Option<SpatialMixPreview>,
-    /// J2 / SR9 · Explicit preference drawer state (opt-out & forgettable; never auto-inferred).
-    pub preferences_open: bool,
-    pub preferences_opt_out_all: bool,
-    pub room_preferences: Vec<RoomPreference>,
-    /// Text being typed for a new preference note.
-    pub note_draft: Option<String>,
     /// SR10 / SR11 · Studio Room Follow Me controls (guide, followers, timing/velocity strengths, downbeat offset).
     pub follow_me: FollowMeState,
     /// SR12 · Hold band suspends future scheduled phrase-boundary entries without stopping playback.
@@ -184,10 +167,6 @@ impl Default for AbOverlayState {
             spatial_edit_mode: false,
             stage_positions: std::collections::HashMap::new(),
             spatial_preview: None,
-            preferences_open: false,
-            preferences_opt_out_all: false,
-            room_preferences: Vec::new(),
-            note_draft: None,
             follow_me: FollowMeState::default(),
             hold_band: false,
             last_heard_take: None,
@@ -550,83 +529,6 @@ impl DawView {
             end_bar
         ));
         Ok(cue_id)
-    }
-
-    /// J2 / SR9 · Record ONLY an explicit musician preference (never called by Keep).
-    pub(super) fn record_explicit_room_preference(
-        &mut self,
-        role: impl Into<String>,
-        listener_words: impl Into<String>,
-        reason: impl Into<String>,
-    ) -> String {
-        let id = format!("pref-{}", self.ab_overlay.room_preferences.len() + 1);
-        self.ab_overlay.room_preferences.push(RoomPreference {
-            id: id.clone(),
-            role: role.into(),
-            listener_words: listener_words.into(),
-            reason: reason.into(),
-            override_note: None,
-            opted_out: false,
-        });
-        id
-    }
-
-    /// Store the typed note, if there is one, and close the field.
-    pub(super) fn save_note_draft(&mut self, role: &str) {
-        let note = self.ab_overlay.note_draft.take().unwrap_or_default();
-        if !note.trim().is_empty() {
-            self.record_explicit_room_preference(role, note.trim(), "Explicitly saved by musician in Studio Room");
-        }
-    }
-
-    pub(super) fn handle_note_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let role = self.st.selected_track.clone().unwrap_or_else(|| "producer".into());
-        match ev.keystroke.key.as_str() {
-            "escape" => self.ab_overlay.note_draft = None,
-            "enter" => self.save_note_draft(&role),
-            _ => if let Some(note) = &mut self.ab_overlay.note_draft { type_into(note, ev, 500, cx); }
-        }
-    }
-
-    pub(super) fn override_room_preference(&mut self, id: &str, note: impl Into<String>) -> bool {
-        if let Some(p) = self.ab_overlay.room_preferences.iter_mut().find(|p| p.id == id) {
-            p.override_note = Some(note.into());
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn toggle_opt_out_room_preference(&mut self, id: &str) -> bool {
-        if let Some(p) = self.ab_overlay.room_preferences.iter_mut().find(|p| p.id == id) {
-            p.opted_out = !p.opted_out;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn forget_room_preference(&mut self, id: &str) -> bool {
-        let before = self.ab_overlay.room_preferences.len();
-        self.ab_overlay.room_preferences.retain(|p| p.id != id);
-        self.ab_overlay.room_preferences.len() != before
-    }
-
-    /// K4 · Combine two or more recorded passes non-destructively while preserving every source pass.
-    pub(super) fn comp_recorded_passes_from_ui(
-        &mut self,
-        target_track_id: &str,
-        slices: &[daw_core::project::phrase::PassCompSlice],
-    ) -> Result<daw_core::project::phrase::PassCompOutcome, String> {
-        let before = self.st.project.clone();
-        let out = daw_core::project::phrase::comp_recorded_passes(
-            &mut self.st.project,
-            target_track_id,
-            slices,
-        )
-        .map_err(|e| e.to_string())?;
-        self.undo.record("comp recorded passes", &before);
-        self.push_live();
-        self.st.set_status(format!("Comped {} slices on {target_track_id}", slices.len()));
-        Ok(out)
     }
 
     /// K6 · Extract groove from `guide_track_id` and apply independent timing & velocity strengths to `target_track_id`.
@@ -1405,19 +1307,6 @@ impl DawView {
             .child(
                 theme
                     .cell_btn(
-                        "room-prefs-btn",
-                        format!("Prefs ({})", self.ab_overlay.room_preferences.len()),
-                        self.ab_overlay.preferences_open,
-                        accent,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ab_overlay.preferences_open = !this.ab_overlay.preferences_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                theme
-                    .cell_btn(
                         "room-follow-btn",
                         "Follow Me",
                         self.ab_overlay.follow_me.open,
@@ -1789,138 +1678,6 @@ impl DawView {
                 )
         });
 
-        let prefs_drawer = self.ab_overlay.preferences_open.then(|| {
-            let opt_all = self.ab_overlay.preferences_opt_out_all;
-            let mut rows = Vec::new();
-            for p in &self.ab_overlay.room_preferences {
-                let id_opt = p.id.clone();
-                let id_ovr = p.id.clone();
-                let id_del = p.id.clone();
-                rows.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(rgb(if p.opted_out || opt_all { theme.text_dim } else { theme.text }))
-                        .child(format!(
-                            "[{}] \"{}\" — why: {}{}",
-                            p.role,
-                            p.listener_words,
-                            p.reason,
-                            p.override_note
-                                .as_deref()
-                                .map(|o| format!(" (override: {o})"))
-                                .unwrap_or_default()
-                        ))
-                        .child(
-                            theme
-                                .cell_btn(
-                                    SharedString::from(format!("pref-ovr-{}", p.id)),
-                                    "Override",
-                                    p.override_note.is_some(),
-                                    theme.panel_alt,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.override_room_preference(&id_ovr, "Brief takes precedence");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            theme
-                                .cell_btn(
-                                    SharedString::from(format!("pref-opt-{}", p.id)),
-                                    if p.opted_out { "Re-enable" } else { "Opt out" },
-                                    p.opted_out,
-                                    theme.panel_alt,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_opt_out_room_preference(&id_opt);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            theme
-                                .cell_btn(
-                                    SharedString::from(format!("pref-forget-{}", p.id)),
-                                    "Forget",
-                                    false,
-                                    theme.panel_alt,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.forget_room_preference(&id_del);
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
-            let sel_role = selected_id.clone().unwrap_or_else(|| "producer".into());
-            div()
-                .id("room-preferences-drawer")
-                .debug_selector(|| "room-preferences-drawer".into())
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .bg(rgb(theme.panel))
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(rgb(theme.text))
-                        .child("Explicit preferences (never inferred from Keep):")
-                        .children(self.ab_overlay.note_draft.as_ref().map(|note| {
-                            div()
-                                .debug_selector(|| "room-note-draft".into())
-                                .px_2()
-                                .rounded_sm()
-                                .bg(rgb(theme.bg))
-                                .border_1()
-                                .border_color(rgb(accent))
-                                .child(format!("{note}▏"))
-                        }))
-                        .child(
-                            theme
-                                .cell_btn(
-                                    "room-prefs-add",
-                                    if self.ab_overlay.note_draft.is_some() { "Save (Enter)" } else { "+ Remember note" },
-                                    false,
-                                    theme.panel_alt,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.ab_overlay.note_draft.is_some() {
-                                        this.save_note_draft(&sel_role);
-                                    } else {
-                                        this.ab_overlay.note_draft = Some(String::new());
-                                        this.st.set_status("Type the note, Enter saves it, Esc cancels");
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            theme
-                                .cell_btn(
-                                    "room-prefs-opt-all",
-                                    if opt_all { "Preferences paused" } else { "Pause all preferences" },
-                                    opt_all,
-                                    accent,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ab_overlay.preferences_opt_out_all =
-                                        !this.ab_overlay.preferences_opt_out_all;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .children(rows)
-        });
-
         let follow_drawer = self.ab_overlay.follow_me.open.then(|| {
             let guide_cur = self
                 .ab_overlay
@@ -2018,45 +1775,6 @@ impl DawView {
                             cx.notify();
                         })),
                 )
-                .children((self.st.project.recorded_passes.len() >= 2).then(|| {
-                    let target_tid = selected_id.clone().unwrap_or_else(|| "t2".into());
-                    theme
-                        .cell_btn("follow-comp-passes", "Comp passes", false, theme.panel_alt)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let ids: Vec<String> = this
-                                .st
-                                .project
-                                .recorded_passes
-                                .iter()
-                                .take(2)
-                                .map(|p| p.id.clone())
-                                .collect();
-                            if ids.len() == 2 {
-                                let slices = vec![
-                                    daw_core::project::phrase::PassCompSlice {
-                                        pass_id: ids[0].clone(),
-                                        start_bar: 0,
-                                        end_bar: 1,
-                                        sample_offset_frames: 0,
-                                        sample_rate: 44_100,
-                                    },
-                                    daw_core::project::phrase::PassCompSlice {
-                                        pass_id: ids[1].clone(),
-                                        start_bar: 1,
-                                        end_bar: 2,
-                                        sample_offset_frames: 0,
-                                        sample_rate: 44_100,
-                                    },
-                                ];
-                                if let Err(err) =
-                                    this.comp_recorded_passes_from_ui(&target_tid, &slices)
-                                {
-                                    this.st.set_status(err);
-                                }
-                            }
-                            cx.notify();
-                        }))
-                }))
                 .children((!self.st.project.audio_clips.is_empty()).then(|| {
                     theme
                         .cell_btn("follow-transcribe", "Transcribe audio", false, theme.panel_alt)
@@ -2077,7 +1795,6 @@ impl DawView {
             .bg(rgb(theme.bg))
             .child(header)
             .children(spatial_bar)
-            .children(prefs_drawer)
             .children(follow_drawer)
             .child(stage)
     }
@@ -2897,7 +2614,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn sr7_sr9_producer_rest_and_explicit_preferences_lifecycle(
+    fn sr7_producer_rest_leaves_the_song_untouched_until_kept(
         cx: &mut gpui::TestAppContext,
     ) {
         let (mut host, _c, _a) = Host::headless();
@@ -2919,43 +2636,14 @@ mod tests {
             );
             let rows = v.host.session.as_ref().unwrap().cue_rows();
             assert!(rows.iter().any(|r| r.id == cue_id && !r.drafts.is_empty()));
-
-            // SR9 / J2: Preferences start empty (never inferred), support explicit add, override, opt-out, and forget.
-            assert!(v.ab_overlay.room_preferences.is_empty());
-            let pid = v.record_explicit_room_preference(
-                "producer",
-                "Leave bar 4 open before the chorus",
-                "Musician explicitly requested space before chorus transitions",
-            );
-            assert_eq!(v.ab_overlay.room_preferences.len(), 1);
-            assert!(v.override_room_preference(&pid, "Only in verses"));
-            assert_eq!(
-                v.ab_overlay.room_preferences[0].override_note.as_deref(),
-                Some("Only in verses")
-            );
-            assert!(v.toggle_opt_out_room_preference(&pid));
-            assert!(v.ab_overlay.room_preferences[0].opted_out);
-            assert!(v.forget_room_preference(&pid));
-            assert!(v.ab_overlay.room_preferences.is_empty());
-
-            // A note only ever contains what the musician typed.
-            v.ab_overlay.note_draft = Some("   ".into());
-            v.save_note_draft("producer");
-            assert!(v.ab_overlay.room_preferences.is_empty());
-            v.ab_overlay.note_draft = Some("quieter ride ".into());
-            v.save_note_draft("producer");
-            assert_eq!(v.ab_overlay.room_preferences[0].listener_words, "quieter ride");
-            assert!(v.ab_overlay.note_draft.is_none());
         });
     }
 
     #[gpui::test]
-    fn k4_k6_k7_sr10_sr11_frontend_comp_groove_transcribe_and_follow_me_preserve_guides(
+    fn k6_k7_sr10_sr11_frontend_groove_transcribe_and_follow_me_preserve_guides(
         cx: &mut gpui::TestAppContext,
     ) {
-        use daw_core::project::{
-            format, phrase, AudioClip, RecordedPass, RecordedPassKind, TrackType,
-        };
+        use daw_core::project::{format, phrase, AudioClip, TrackType};
 
         let dir = std::env::temp_dir().join(format!("daw-k4-k7-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2996,40 +2684,6 @@ mod tests {
             gain: 1.0,
             ..Default::default()
         });
-        phrase::register_recorded_pass(
-            &mut song,
-            RecordedPass {
-                id: "pass-1".into(),
-                label: "Take 1".into(),
-                track_id: "t2".into(),
-                pass_number: 1,
-                kind: RecordedPassKind::Midi,
-                start_bar: 0,
-                end_bar: 2,
-                source_path: None,
-                source_sha256: None,
-                pattern_id: Some("p2".into()),
-                volume_automation: vec![],
-            },
-        )
-        .unwrap();
-        phrase::register_recorded_pass(
-            &mut song,
-            RecordedPass {
-                id: "pass-2".into(),
-                label: "Take 2".into(),
-                track_id: "t2".into(),
-                pass_number: 2,
-                kind: RecordedPassKind::Midi,
-                start_bar: 0,
-                end_bar: 2,
-                source_path: None,
-                source_sha256: None,
-                pattern_id: Some("p2".into()),
-                volume_automation: vec![],
-            },
-        )
-        .unwrap();
         host.session = Some(daw_io::session::LiveSession::local(song.clone(), None, &host).unwrap());
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut v = DawView::new(host, song, None, String::new(), cx);
@@ -3037,32 +2691,6 @@ mod tests {
             v
         });
         view.update(cx, |v, _| {
-            // K4: Comp two passes non-destructively while keeping both original passes intact!
-            let comp = v
-                .comp_recorded_passes_from_ui(
-                    "t2",
-                    &[
-                        phrase::PassCompSlice {
-                            pass_id: "pass-1".into(),
-                            start_bar: 0,
-                            end_bar: 1,
-                            sample_offset_frames: 0,
-                            sample_rate: 44_100,
-                        },
-                        phrase::PassCompSlice {
-                            pass_id: "pass-2".into(),
-                            start_bar: 1,
-                            end_bar: 2,
-                            sample_offset_frames: 0,
-                            sample_rate: 44_100,
-                        },
-                    ],
-                )
-                .unwrap();
-            assert!(comp.composite_pattern_id.is_some());
-            assert!(v.st.project.recorded_passes.iter().any(|p| p.id == "pass-1"));
-            assert!(v.st.project.recorded_passes.iter().any(|p| p.id == "pass-2"));
-
             // K6 & SR10: Follow Me applies guide groove + downbeat shift while preserving guide bit-for-bit!
             let guide_before = phrase::capture_track_scheduled_events(&v.st.project, "t1", 960);
             v.ab_overlay.follow_me.guide_track_id = Some("t1".into());

@@ -6,7 +6,8 @@ inserts and reverb/echo tails, then encoded as a stereo **320 kbps MP3**. The ap
 while exporting. Choosing either Export action again requests cancellation.
 
 The result is saved under the project's `renders/<unique-id>/export.mp3`; the
-status bar shows the full path. A project snapshot and a report containing source
+status bar shows the full path. An exports folder chosen under **Settings →
+Assets** replaces the project's `renders/`. A project snapshot and a report containing source
 hashes, format, bitrate and gain policy are saved alongside it. Unsaved projects
 use the app's working directory as the base. **Export WAV** remains available.
 

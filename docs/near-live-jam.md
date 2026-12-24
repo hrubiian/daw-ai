@@ -16,7 +16,7 @@ cargo build --bins -p daw-ai -p daw-mcp
 
 ## 2. Connect Your Chat App (`daw-mcp --live`)
 
-Register `daw-mcp` in your MCP client (this repo's `.mcp.json` already configures it):
+Register `daw-mcp` in your MCP client. **Settings (`Ctrl+,`) → MCP Configuration** copies this entry with the right path filled in:
 
 ```json
 {
@@ -30,7 +30,8 @@ Register `daw-mcp` in your MCP client (this repo's `.mcp.json` already configure
 ```
 
 - **Antigravity / Claude Desktop / ChatGPT Desktop:** Add the snippet above to your MCP servers config.
-- **Claude Code / Codex:** Automatically picks up `.mcp.json` in this repo.
+- **Claude Code:** Picks up `.mcp.json` in this repo automatically.
+- **Codex:** Add the server to `~/.codex/config.toml`, with `args = ["--live"]` under `[mcp_servers.daw]`.
 
 ## 3. Running a Live Jam Session
 
@@ -49,6 +50,7 @@ Register `daw-mcp` in your MCP client (this repo's `.mcp.json` already configure
 3. **Arm your guitar track (if recording live audio):**
    - Select or add an **Audio** track, pick your interface (e.g., Behringer UMC404HD, Mono 1), and click **`⏺ Rec` once** (`⏺ Armed`).
    - While armed, `daw-ai` tracks your live guitar tempo and downbeat in pure Rust (`LiveClockEstimator`) — no extra processes needed.
+   - **Experimental:** starting a recording on your guitar's downbeat has had little testing with real instruments. If it starts in the wrong place, ask the agent to record with `lock_to_guitar_clock: false`, which uses the normal count-in.
 
 4. **Talk to Antigravity / Claude / ChatGPT:**
    - *"Check `jam_status` and bring in a 110 BPM dusty boom-bap drum beat and warm bass while I record guitar."* → agent calls `jam_record_start` (auto-locks to your guitar downbeat when locked, or uses a 1-bar count-in).
@@ -62,7 +64,7 @@ Register `daw-mcp` in your MCP client (this repo's `.mcp.json` already configure
 |---|---|
 | `jam_status` | Single-call snapshot of live playback state, current bar, safe future horizon bars, armed recording phase, live guitar BPM clock lock, tracks, and recorded audio clips. |
 | `jam_horizon_edit` | Atomically apply `ComposeHorizon` parts, track mix tweaks, and/or tempo changes onto future bars while rolling, logging your `prompt` in the GUI `Live Log` bar and auto-saving `.daw.json`. |
-| `jam_record_start` | Save `"jam-start"` checkpoint and trigger `ScheduledStartRecording` with optional backing parts dropped in on beat 1 (auto-locks to guitar downbeat clock when locked). |
+| `jam_record_start` | Save `"jam-start"` checkpoint and trigger `ScheduledStartRecording` with optional backing parts dropped in on beat 1 (auto-locks to guitar downbeat clock when locked; experimental). |
 | `jam_record_stop` | Save `"pre-stop"` checkpoint, stop recording, wait for the WAV clip commit, flush `.daw.json`, and return the new `audio_clips` entry. |
 | `jam_log` | Post a chat prompt or status note directly to `daw-ai`'s `Live Log` bar. |
 

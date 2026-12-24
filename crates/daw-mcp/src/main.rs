@@ -1816,7 +1816,7 @@ impl DawServer {
         blocking(move || tools.follow_audio_take(a.id, a.request)).await
     }
 
-    #[tool(description = "Checked track freeze (L2/L3): renders the track pre-fader / post-insert with tails and fingerprints, publishes atomically, retains all editable source state, and bypasses inserts once while keeping fader, pan, and sends live.")]
+    #[tool(description = "Checked track freeze (L2/L3): renders the track pre-fader / post-insert with tails and fingerprints, publishes atomically, retains all editable source state, and bypasses inserts once while keeping fader, pan, and sends live. Refuses a track that is ducked by a sidechain.")]
     async fn freeze_track(&self, Parameters(a): Parameters<FreezeTrackArgs>) -> Result<CallToolResult, McpError> {
         let tools = self.tools.clone();
         blocking(move || tools.freeze_track(a.track_id, a.tail_sec)).await

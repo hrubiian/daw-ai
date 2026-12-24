@@ -3189,16 +3189,6 @@ impl Render for DawView {
                     cx.notify();
                     return;
                 }
-                // Only while the field is on screen, or hidden text would swallow every key.
-                if !this.close_confirmation && this.ab_overlay.note_draft.is_some()
-                    && this.ab_overlay.preferences_open
-                    && this.st.workspace_view == WorkspaceView::StudioRoom
-                {
-                    this.handle_note_key(ev, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
                 if !this.close_confirmation && (this.comment_menu.is_some() || this.comment_draft.is_some()) {
                     if this.comment_draft.is_some() {
                         this.comment_key(ev, w, cx);

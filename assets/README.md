@@ -44,7 +44,7 @@ Any sample rate / bit depth works — the loader resamples to the engine rate.
 ]}
 ```
 
-**Loops / vocals** → use in-app **File ▸ Import Sample** (or `+WAV`), or add an
+**Loops / vocals** → use in-app **File ▸ Import Sample** (or **Import** in the toolbar), or add an
 `audio_clips` entry.
 
 **Custom soundfont per track:**
@@ -52,7 +52,5 @@ Any sample rate / bit depth works — the loader resamples to the engine rate.
 "instrument": { "type": "soundfont", "preset": 0, "bank": 0,
                 "soundfont": "assets/MyPiano.sf2" }
 ```
-> ⚠️ **Caveat:** the per-track `soundfont` field currently only affects **WAV
-> export** — the live engine plays a single soundfont (`assets/GeneralUser.sf2`).
-> To change *live* sound for the whole project, replace that file. (A live
-> soundfont picker is a possible future enhancement.)
+Tracks without a `soundfont` use the default one, `assets/GeneralUser.sf2`.
+Choose a different default under **Settings → Assets** and restart daw-ai.

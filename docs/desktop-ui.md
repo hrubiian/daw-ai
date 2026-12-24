@@ -8,8 +8,12 @@ preserves playback.
 
 The transport bar centers **Play**, **Stop**, **Rec**, and the live **time / bar**
 display. Click the BPM readout to type an exact tempo, or click **Tap** repeatedly
-for tap tempo. Open **Settings** (**Ctrl+,**) for Appearance, Audio, MCP
-Configuration, MIDI, Plugin folders, and Asset paths.
+for tap tempo.
+
+Open **Settings** (**Ctrl+,**) for Appearance, Audio, MCP Configuration, MIDI,
+Plugins, and Assets. A new default SoundFont is used after a restart.
+The samples folder is where file pickers open, and exports go to the exports
+folder instead of the project's `renders/` when you set one.
 
 Drag the bottom edge of any track header to resize that track (double-click to
 reset), use **Height − / +** or **Ctrl+Shift+Wheel** to scale all track heights,
@@ -58,8 +62,9 @@ Click an audio clip to select it, or double-click it to open the **Clip** dock:
   (or hold **Shift** while dragging the right edge), or use **÷2 Squeeze**,
   **×2 Expand**, and **±10%** in the Clip dock. Toggle between **Pitch-Preserve**
   and **Tape / Varispeed** mode per clip.
-- **Reverse, Fades & Gain:** Toggle **Reverse** (`⇄ REV`), adjust **Fade In /
-  Fade Out**, and trim clip **Gain** in the Clip dock or right-click menu.
+- **Reverse, Fades & Gain:** Toggle **Reverse** (`⇄ REV`) in the Clip dock or
+  right-click menu. Adjust **Fade In / Fade Out** and clip **Gain** (up to
+  +12 dB) in the Clip dock.
 - **Split & Clipboard:** Press **Ctrl+E** to split at the playhead, **Ctrl+X** to
   cut, **Ctrl+C** to copy, **Ctrl+V** to paste at the playhead, **Ctrl+D** to
   duplicate, and **Delete / Backspace** to remove. Right-click any audio clip for

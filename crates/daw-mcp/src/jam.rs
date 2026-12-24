@@ -61,6 +61,7 @@ pub struct JamRecordStartArgs {
     /// Optional explicit tempo override (BPM). When omitted and `live_clock` is locked, locks to guitar BPM.
     pub bpm: Option<f64>,
     /// Lock recording start to the armed guitar's live downbeat clock when locked (default `true`).
+    /// Experimental: pass `false` for a normal count-in if the start lands off the beat.
     pub lock_to_guitar_clock: Option<bool>,
     /// Count-in bars when starting without a locked guitar downbeat (default `1` if stopped, `0` if rolling).
     pub count_in_bars: Option<u8>,
