@@ -162,6 +162,8 @@ pub(super) struct AbOverlayState {
     pub preferences_open: bool,
     pub preferences_opt_out_all: bool,
     pub room_preferences: Vec<RoomPreference>,
+    /// Text being typed for a new preference note.
+    pub note_draft: Option<String>,
     /// SR10 / SR11 · Studio Room Follow Me controls (guide, followers, timing/velocity strengths, downbeat offset).
     pub follow_me: FollowMeState,
     /// SR12 · Hold band suspends future scheduled phrase-boundary entries without stopping playback.
@@ -185,6 +187,7 @@ impl Default for AbOverlayState {
             preferences_open: false,
             preferences_opt_out_all: false,
             room_preferences: Vec::new(),
+            note_draft: None,
             follow_me: FollowMeState::default(),
             hold_band: false,
             last_heard_take: None,
@@ -284,6 +287,24 @@ fn cue_status_label(status: CueStatus) -> (&'static str, u32) {
         CueStatus::Expired => ("expired", 0xe0795a),
         CueStatus::Rejected => ("rejected", 0xe0795a),
     }
+}
+
+/// Apply one keystroke to a plain text field of at most `max` characters.
+fn type_into(text: &mut String, ev: &KeyDownEvent, max: usize, cx: &mut Context<DawView>) {
+    let key = &ev.keystroke;
+    let command = key.modifiers.control || key.modifiers.platform;
+    let typed = match key.key.as_str() {
+        "backspace" => {
+            text.pop();
+            return;
+        }
+        "v" if command => cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default(),
+        _ if command => return,
+        "space" => " ".into(),
+        other => key.key_char.clone().unwrap_or_else(|| if other.len() == 1 { other.into() } else { String::new() }),
+    };
+    let room = max.saturating_sub(text.chars().count());
+    text.extend(typed.chars().filter(|c| !c.is_control()).take(room));
 }
 
 impl DawView {
@@ -550,6 +571,23 @@ impl DawView {
         id
     }
 
+    /// Store the typed note, if there is one, and close the field.
+    pub(super) fn save_note_draft(&mut self, role: &str) {
+        let note = self.ab_overlay.note_draft.take().unwrap_or_default();
+        if !note.trim().is_empty() {
+            self.record_explicit_room_preference(role, note.trim(), "Explicitly saved by musician in Studio Room");
+        }
+    }
+
+    pub(super) fn handle_note_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let role = self.st.selected_track.clone().unwrap_or_else(|| "producer".into());
+        match ev.keystroke.key.as_str() {
+            "escape" => self.ab_overlay.note_draft = None,
+            "enter" => self.save_note_draft(&role),
+            _ => if let Some(note) = &mut self.ab_overlay.note_draft { type_into(note, ev, 500, cx); }
+        }
+    }
+
     pub(super) fn override_room_preference(&mut self, id: &str, note: impl Into<String>) -> bool {
         if let Some(p) = self.ab_overlay.room_preferences.iter_mut().find(|p| p.id == id) {
             p.override_note = Some(note.into());
@@ -600,7 +638,7 @@ impl DawView {
         end_bar: u32,
         timing_strength: f32,
         velocity_strength: f32,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let groove = daw_core::project::phrase::extract_groove_template(
             &self.st.project,
             guide_track_id,
@@ -632,6 +670,7 @@ impl DawView {
         )
         .map_err(|e| e.to_string())?;
         let before = self.st.project.clone();
+        let isolated_pattern = res.isolated_pattern_id;
         self.st.project = res.project;
         self.undo.record("apply groove", &before);
         self.push_live();
@@ -640,50 +679,81 @@ impl DawView {
             timing_strength * 100.0,
             velocity_strength * 100.0
         ));
-        Ok(())
+        Ok(isolated_pattern)
     }
 
-    /// K7 · Transcribe an audio clip at `clip_index` into editable MIDI while preserving the original clip & hash.
-    pub(super) fn transcribe_audio_clip_from_ui(
-        &mut self,
-        clip_index: usize,
-        name: &str,
-    ) -> Result<(daw_core::audio::transcribe::TranscriptionResult, String, String), String> {
-        let clip = self
-            .st
-            .project
-            .audio_clips
-            .get(clip_index)
-            .cloned()
-            .ok_or_else(|| format!("audio clip index {clip_index} out of range"))?;
+    /// K7 · Transcribe the selected audio clip on a worker. The clip and its file
+    /// stay untouched; `finish_transcription` adds the notes as a new track.
+    pub(super) fn transcribe_selected_audio_clip(&mut self) {
+        if self.transcription.is_some() {
+            self.st.set_status("A transcription is already running");
+            return;
+        }
+        let clips = &self.st.project.audio_clips;
+        // With a single clip there is nothing to choose.
+        let index = self.st.selected_audio_clip.or((clips.len() == 1).then_some(0));
+        if index.and_then(|i| clips.get(i)).is_none() {
+            self.st.set_status("Select an audio clip in Arrange first, then transcribe it");
+            return;
+        }
+        let project = self.host.session.as_ref()
+            .map(|s| s.runtime_project(&self.st.project))
+            .unwrap_or_else(|| self.st.project.clone());
+        let clip = project.audio_clips[index.unwrap_or(0)].clone();
         let opts = daw_core::audio::transcribe::TranscribeOptions {
-            base_bpm: self.st.project.project.bpm,
-            clip_start_sec: clip.start_sec,
-            tempo_changes: self.st.project.tempo_changes.clone(),
+            base_bpm: project.project.bpm,
+            tempo_changes: project.tempo_changes.clone(),
             ..Default::default()
         };
-        let report = daw_core::audio::transcribe::transcribe_audio_file(
-            std::path::Path::new(&clip.path),
-            44_100,
-            &opts,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+        let hash = daw_core::project::format::project_revision(&self.st.project).unwrap_or_default();
+        let (sender, result) = std::sync::mpsc::channel();
+        self.transcription = Some((hash, result));
+        self.st.set_status("Transcribing the selected clip…");
+        std::thread::spawn(move || {
+            let path = std::path::PathBuf::from(&clip.path);
+            let _ = sender.send(
+                daw_core::audio::transcribe::transcribe_audio_clip(&clip, &path, 44_100, &opts, None)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+    }
+
+    /// Add a finished transcription to the song. Returns true when one was handled.
+    pub(super) fn finish_transcription(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some((_, result)) = &self.transcription else { return false };
+        let result = match result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("the worker stopped".into()),
+        };
+        let Some((hash, _)) = self.transcription.take() else { return false };
+        if daw_core::project::format::project_revision(&self.st.project).unwrap_or_default() != hash {
+            self.st.set_status("The song changed during transcription; transcribe the clip again");
+            return true;
+        }
         let before = self.st.project.clone();
-        let (tid, pid) = daw_core::audio::transcribe::materialize_transcribed_midi(
-            &mut self.st.project,
-            name,
-            &report,
-        )
-        .map_err(|e| e.to_string())?;
-        self.undo.record("transcribe audio clip", &before);
-        self.push_live();
-        self.st.set_status(format!(
-            "Transcribed {} notes ({} uncertain) preserving source clip",
-            report.notes.len(),
-            report.uncertain_regions.len()
-        ));
-        Ok((report, tid, pid))
+        let added = result.and_then(|report| {
+            daw_core::audio::transcribe::materialize_transcribed_midi(&mut self.st.project, "Transcribed Melody", &report)
+                .map(|_| report)
+                .map_err(|e| e.to_string())
+        });
+        match added {
+            Ok(report) => {
+                self.undo.record("transcribe audio clip", &before);
+                self.push_live();
+                self.st.set_status(format!(
+                    "Transcribed {} notes ({} uncertain) preserving source clip",
+                    report.notes.len(),
+                    report.uncertain_regions.len()
+                ));
+            }
+            Err(e) => {
+                self.st.project = before;
+                self.st.set_status(format!("Transcription failed: {e}"));
+            }
+        }
+        true
     }
 
     /// SR10 / SR11 · Run Studio Room Follow Me using the selected guide, followers,
@@ -721,7 +791,7 @@ impl DawView {
         let vel = self.ab_overlay.follow_me.velocity_strength.clamp(0.0, 1.0);
         let shift_beats = self.ab_overlay.follow_me.downbeat_offset_beats;
         let tpb = self.st.project.ticks_per_bar();
-        let shift_ticks = shift_beats.saturating_mul((tpb / 4) as i32);
+        let shift_ticks = shift_beats.saturating_mul(self.st.project.ticks_per_meter_beat() as i32);
 
         let before = self.st.project.clone();
         let guide_events_before = daw_core::project::phrase::capture_track_scheduled_events(
@@ -731,21 +801,18 @@ impl DawView {
         );
         let mut applied = 0usize;
         for fid in &followers {
-            self.apply_groove_from_ui(&guide_id, fid, start_bar, end_bar, timing, vel)?;
+            // The pattern holding exactly the selected bars; a continuation may follow it.
+            let pid = self.apply_groove_from_ui(&guide_id, fid, start_bar, end_bar, timing, vel)?;
             if shift_ticks != 0 {
                 let win_len = (end_bar - start_bar) * tpb;
-                if let Some(track) = self.st.project.tracks.iter().find(|t| t.id == *fid) {
-                    if let Some(pid) = track.patterns.last().cloned() {
-                        if let Some(daw_core::project::Pattern::PianoRoll(pr)) =
-                            self.st.project.patterns.iter_mut().find(|p| p.id() == pid)
-                        {
-                            for note in &mut pr.notes {
-                                let shifted = (note.tick as i64 + shift_ticks as i64).clamp(0, win_len.saturating_sub(1) as i64) as u32;
-                                note.tick = shifted;
-                            }
-                            pr.notes.sort_by_key(|n| (n.tick, n.pitch));
-                        }
+                if let Some(daw_core::project::Pattern::PianoRoll(pr)) =
+                    self.st.project.patterns.iter_mut().find(|p| p.id() == pid)
+                {
+                    for note in &mut pr.notes {
+                        let shifted = (note.tick as i64 + shift_ticks as i64).clamp(0, win_len.saturating_sub(1) as i64) as u32;
+                        note.tick = shifted;
                     }
+                    pr.notes.sort_by_key(|n| (n.tick, n.pitch));
                 }
             }
             applied += 1;
@@ -991,35 +1058,11 @@ impl DawView {
             self.dismiss_cue_composer(window);
             return;
         }
-        if key.key == "v" && (key.modifiers.control || key.modifiers.platform) {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let remaining = 2000usize.saturating_sub(comp.prompt.chars().count());
-                comp.prompt.extend(text.chars().take(remaining));
-            }
-            return;
-        }
-        if key.key == "backspace" {
-            comp.prompt.pop();
-            return;
-        }
-        if key.key == "space" {
-            comp.prompt.push(' ');
-            return;
-        }
         if key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
             if self.send_cue(false).is_ok() { self.dismiss_cue_composer(window); }
             return;
         }
-        if let Some(ch) = &key.key_char {
-            if !key.modifiers.control && !key.modifiers.platform {
-                for c in ch.chars().filter(|c| !c.is_control()) {
-                    comp.prompt.push(c);
-                }
-            }
-        } else if key.key.len() == 1 && !key.modifiers.control && !key.modifiers.platform {
-            comp.prompt.push_str(&key.key);
-        }
-        let _ = cx;
+        type_into(&mut comp.prompt, ev, 2000, cx);
     }
 
     /// SR4/SR5 · Keep the selected compared draft as one checked batch from Room or Arrange.
@@ -1041,7 +1084,7 @@ impl DawView {
                     self.undo.record(&resp.recent_edit, &before);
                 }
                 self.st.project = resp.project;
-                self.st.reconcile_selection();
+                self.reconcile_selection();
                 self.sync_midi_strip();
                 self.ab_overlay.last_heard_take = None;
                 self.ab_overlay.active_take = None;
@@ -1115,7 +1158,9 @@ impl DawView {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("daw-freeze-{}", std::process::id())));
         let _ = std::fs::create_dir_all(&base_dir);
-        let sf2 = if std::path::Path::new("assets/GeneralUser.sf2").exists() {
+        let sf2 = if std::path::Path::new(&self.sf2_path).is_file() {
+            std::path::Path::new(&self.sf2_path)
+        } else if std::path::Path::new("assets/GeneralUser.sf2").exists() {
             std::path::Path::new("assets/GeneralUser.sf2")
         } else {
             std::path::Path::new("../../assets/GeneralUser.sf2")
@@ -1130,7 +1175,7 @@ impl DawView {
             &ctrl,
         )
         .map_err(|e| e.to_string())?;
-        let freeze_wav = base_dir.join(format!("freeze_{track_id}.wav"));
+        let freeze_wav = daw_core::audio::export::freeze_wav_path(&base_dir, track_id, &rendered.source_hash);
         let state = daw_core::audio::export::publish_freeze_render_atomic(&freeze_wav, &rendered)
             .map_err(|e| e.to_string())?;
         daw_core::audio::export::freeze_track_checked(
@@ -1414,6 +1459,13 @@ impl DawView {
             let tid_freeze = tid.clone();
             let tid_sc = tid.clone();
             let is_frozen = track.freeze.is_some();
+            let freeze_label = if !is_frozen {
+                "Freeze"
+            } else if daw_core::audio::export::freeze_is_current(&self.st.project, track) {
+                "Thaw"
+            } else {
+                "Thaw (outdated)"
+            };
             let sc_label = track
                 .sidechain_source
                 .as_deref()
@@ -1637,7 +1689,7 @@ impl DawView {
                             theme
                                 .cell_btn(
                                     SharedString::from(format!("rm-frz-{idx}")),
-                                    if is_frozen { "Thaw" } else { "Freeze" },
+                                    freeze_label,
                                     is_frozen,
                                     accent,
                                 )
@@ -1823,21 +1875,31 @@ impl DawView {
                         .text_xs()
                         .text_color(rgb(theme.text))
                         .child("Explicit preferences (never inferred from Keep):")
+                        .children(self.ab_overlay.note_draft.as_ref().map(|note| {
+                            div()
+                                .debug_selector(|| "room-note-draft".into())
+                                .px_2()
+                                .rounded_sm()
+                                .bg(rgb(theme.bg))
+                                .border_1()
+                                .border_color(rgb(accent))
+                                .child(format!("{note}▏"))
+                        }))
                         .child(
                             theme
-                                .cell_btn("room-prefs-add", "+ Remember note", false, theme.panel_alt)
+                                .cell_btn(
+                                    "room-prefs-add",
+                                    if self.ab_overlay.note_draft.is_some() { "Save (Enter)" } else { "+ Remember note" },
+                                    false,
+                                    theme.panel_alt,
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let note = this
-                                        .cue_composer
-                                        .as_ref()
-                                        .map(|c| c.prompt.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| "Keep arrangement spacious".into());
-                                    this.record_explicit_room_preference(
-                                        sel_role.clone(),
-                                        note,
-                                        "Explicitly saved by musician in Studio Room",
-                                    );
+                                    if this.ab_overlay.note_draft.is_some() {
+                                        this.save_note_draft(&sel_role);
+                                    } else {
+                                        this.ab_overlay.note_draft = Some(String::new());
+                                        this.st.set_status("Type the note, Enter saves it, Esc cancels");
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -1999,11 +2061,7 @@ impl DawView {
                     theme
                         .cell_btn("follow-transcribe", "Transcribe audio", false, theme.panel_alt)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(err) =
-                                this.transcribe_audio_clip_from_ui(0, "Transcribed Melody")
-                            {
-                                this.st.set_status(err);
-                            }
+                            this.transcribe_selected_audio_clip();
                             cx.notify();
                         }))
                 }))
@@ -2678,7 +2736,7 @@ mod tests {
                 assert!(v.send_cue(false).is_err());
                 let brief = v.copy_cue_offline(cx).unwrap();
                 assert!(brief.contains("Guide hits") && brief.contains("Drop last pickup"));
-                let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../docs/studio-chat/rehearsal.json")).unwrap();
+                let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../daw-core/tests/fixtures/rehearsal.json")).unwrap();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(fixture["return"]["body"].to_string()));
                 v.cue_composer.as_mut().unwrap().prompt = "New request".into();
                 v.import_cue_clipboard(window, cx);
@@ -2879,6 +2937,15 @@ mod tests {
             assert!(v.ab_overlay.room_preferences[0].opted_out);
             assert!(v.forget_room_preference(&pid));
             assert!(v.ab_overlay.room_preferences.is_empty());
+
+            // A note only ever contains what the musician typed.
+            v.ab_overlay.note_draft = Some("   ".into());
+            v.save_note_draft("producer");
+            assert!(v.ab_overlay.room_preferences.is_empty());
+            v.ab_overlay.note_draft = Some("quieter ride ".into());
+            v.save_note_draft("producer");
+            assert_eq!(v.ab_overlay.room_preferences[0].listener_words, "quieter ride");
+            assert!(v.ab_overlay.note_draft.is_none());
         });
     }
 
@@ -3009,11 +3076,35 @@ mod tests {
                 guide_before
             );
 
+            // A downbeat offset moves the selected bars only, also when the pattern
+            // continues after them.
+            let phrase_id = v.st.project.tracks[1].patterns[0].clone();
+            v.st.project.arrangement.retain(|s| s.track != "t2");
+            let daw_core::project::Pattern::PianoRoll(pr) = v.st.project.patterns.iter_mut().find(|p| p.id() == phrase_id).unwrap() else { panic!() };
+            pr.bars = 4;
+            pr.notes = (0..4).map(|b| daw_core::project::Note { pitch: 60, tick: b * 480, duration: 60, vel: 90 }).collect();
+            v.st.project.arrangement.push(daw_core::project::ArrangementSlot {
+                track: "t2".into(), pattern: phrase_id, bar: 0, offset_ticks: 0, len_bars: Some(4), gain: 1.0,
+            });
+            v.ab_overlay.follow_me.timing_strength = 0.0;
+            v.ab_overlay.follow_me.downbeat_offset_beats = 1;
+            v.run_follow_me_from_ui(0, 1).unwrap();
+            let ticks: Vec<u32> = phrase::capture_track_scheduled_events(&v.st.project, "t2", 1920)
+                .iter().filter_map(|e| match e { phrase::ScheduledEventTuple::NoteOn { tick, .. } => Some(*tick), _ => None }).collect();
+            assert_eq!(ticks, [120, 480, 960, 1440]);
+
             // K7 & SR11: Transcribe audio clip to editable MIDI while preserving source WAV + SHA-256!
-            let (report, _new_tid, new_pid) = v
-                .transcribe_audio_clip_from_ui(0, "Transcribed UI")
-                .unwrap();
-            assert!(!report.notes.is_empty());
+            let patterns = v.st.project.patterns.len();
+            v.st.selected_audio_clip = Some(0);
+            v.transcribe_selected_audio_clip();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !v.finish_transcription() {
+                assert!(std::time::Instant::now() < deadline, "transcription did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(v.st.project.patterns.len() > patterns, "{}", v.st.status);
+            let new_pid = v.st.project.patterns.last().unwrap().id().to_owned();
+            assert!(matches!(v.st.project.patterns.last(), Some(daw_core::project::Pattern::PianoRoll(p)) if !p.notes.is_empty()));
             assert_eq!(format::digest(&std::fs::read(&wav_path).unwrap()), wav_sha);
             assert_eq!(v.st.project.audio_clips.len(), 1);
             v.undo();

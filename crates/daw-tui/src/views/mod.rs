@@ -62,7 +62,7 @@ fn render_transport(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
             let (prompt, hint) = if app.pending_quit {
                 (
                     "Save project before quitting: ",
-                    "  [Enter] save & quit  [Esc] cancel  [Ctrl+Shift+Q] discard",
+                    "  [Enter] save & quit  [Esc] cancel  [Ctrl+D] quit without saving",
                 )
             } else {
                 ("Save project as: ", "  [Enter] confirm  [Esc] cancel")

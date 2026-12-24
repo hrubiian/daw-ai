@@ -1,0 +1,152 @@
+{
+  "claim": {
+    "v": 1,
+    "session_id": "s-demo",
+    "cue_id": "c-demo",
+    "lease_id": "l-demo",
+    "document_generation": 7,
+    "base_revision": 12,
+    "lease_ms": 30000,
+    "input": {
+      "role": "player",
+      "targets": [
+        "bass"
+      ],
+      "guides": [
+        "drums"
+      ],
+      "locked_tracks": [
+        "drums",
+        "keys"
+      ],
+      "allowed": [
+        "phrase"
+      ],
+      "scope": "this_occurrence",
+      "range": {
+        "start_tick": 1920,
+        "end_tick": 3840,
+        "ticks_per_bar": 480,
+        "ticks_per_quarter": 120
+      },
+      "music": {
+        "bpm": 104,
+        "meter": [
+          4,
+          4
+        ],
+        "key": "A",
+        "scale": "minor",
+        "tempo_points": []
+      },
+      "brief": "Keep the first pass and all drums and keys. Only change the last pickup in the second pass.",
+      "thread": [
+        {
+          "speaker": "musician",
+          "text": "Which bass pickup ends the loop?"
+        },
+        {
+          "speaker": "player",
+          "text": "The final written pickup starts at tick 1810 within the second pass."
+        }
+      ],
+      "prompt": "Remove just that pickup. Let the last beat breathe.",
+      "comments": [],
+      "preferences": [],
+      "evidence": [
+        "written"
+      ],
+      "incomplete": false,
+      "tracks": [
+        {
+          "track_id": "bass",
+          "role": "target",
+          "notes": [
+            { "pitch": 45, "tick": 0, "duration": 170, "vel": 95 },
+            { "pitch": 45, "tick": 240, "duration": 105, "vel": 91 },
+            { "pitch": 52, "tick": 370, "duration": 78, "vel": 75 },
+            { "pitch": 41, "tick": 480, "duration": 170, "vel": 95 },
+            { "pitch": 41, "tick": 720, "duration": 105, "vel": 91 },
+            { "pitch": 48, "tick": 850, "duration": 78, "vel": 75 },
+            { "pitch": 48, "tick": 960, "duration": 170, "vel": 95 },
+            { "pitch": 48, "tick": 1200, "duration": 105, "vel": 91 },
+            { "pitch": 55, "tick": 1330, "duration": 78, "vel": 75 },
+            { "pitch": 43, "tick": 1440, "duration": 170, "vel": 95 },
+            { "pitch": 43, "tick": 1680, "duration": 105, "vel": 91 },
+            { "pitch": 50, "tick": 1810, "duration": 78, "vel": 75 }
+          ]
+        },
+        {
+          "track_id": "drums",
+          "role": "guide",
+          "subset": "kick only",
+          "notes": [
+            { "pitch": 36, "tick": 0, "vel": 108 },
+            { "pitch": 36, "tick": 240, "vel": 100 },
+            { "pitch": 36, "tick": 480, "vel": 108 },
+            { "pitch": 36, "tick": 720, "vel": 102 },
+            { "pitch": 36, "tick": 900, "vel": 72 },
+            { "pitch": 36, "tick": 960, "vel": 108 },
+            { "pitch": 36, "tick": 1200, "vel": 100 },
+            { "pitch": 36, "tick": 1440, "vel": 108 },
+            { "pitch": 36, "tick": 1680, "vel": 102 },
+            { "pitch": 36, "tick": 1860, "vel": 72 }
+          ]
+        }
+      ]
+    }
+  },
+  "return": {
+    "v": 1,
+    "session_id": "s-demo",
+    "cue_id": "c-demo",
+    "lease_id": "l-demo",
+    "operation_id": "op-return-demo",
+    "body": {
+      "kind": "proposal",
+      "text": "I left the final pickup out of the second bass pass. Does the return to bar 1 feel clearer?",
+      "parts": [
+        {
+          "track_id": "bass",
+          "notes": [
+            { "pitch": 45, "tick": 0, "duration": 170, "vel": 95 },
+            { "pitch": 45, "tick": 240, "duration": 105, "vel": 91 },
+            { "pitch": 52, "tick": 370, "duration": 78, "vel": 75 },
+            { "pitch": 41, "tick": 480, "duration": 170, "vel": 95 },
+            { "pitch": 41, "tick": 720, "duration": 105, "vel": 91 },
+            { "pitch": 48, "tick": 850, "duration": 78, "vel": 75 },
+            { "pitch": 48, "tick": 960, "duration": 170, "vel": 95 },
+            { "pitch": 48, "tick": 1200, "duration": 105, "vel": 91 },
+            { "pitch": 55, "tick": 1330, "duration": 78, "vel": 75 },
+            { "pitch": 43, "tick": 1440, "duration": 170, "vel": 95 },
+            { "pitch": 43, "tick": 1680, "duration": 105, "vel": 91 }
+          ]
+        }
+      ],
+      "mix": []
+    }
+  },
+  "keep": {
+    "cue_id": "c-demo",
+    "draft_id": "d-demo",
+    "comparison_id": "ab-demo",
+    "expected_document_generation": 7,
+    "expected_revision": 12,
+    "operation_id": "op-keep-demo"
+  },
+  "expected": {
+    "target": "bass",
+    "display_bars": [
+      5,
+      8
+    ],
+    "original_revision": 12,
+    "after_reply": 12,
+    "after_keep": 13,
+    "after_retry": 13,
+    "after_undo": 14,
+    "removed_note_absolute_tick": 3730,
+    "first_pass_notes": 12,
+    "second_pass_notes": 11
+  }
+}

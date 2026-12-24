@@ -5,7 +5,7 @@
 //! - Only explicit listener responses (`A` or `B`) produce active preferences.
 //!   `Tie`, `Neither`, `NoResponse`, silence, export, replay, and take acceptance
 //!   NEVER create a preference.
-//! - Project-scoped entries live in `<project_dir>/preferences/project-<hash>.json`
+//! - Project-scoped entries live in `<project_dir>/preferences/project-<song>.json`
 //!   (strictly isolated when multiple songs share a directory).
 //! - Private style/personal profiles live outside shared project files (in
 //!   `private_profile_dir`, never inside `.daw.json`).
@@ -42,7 +42,7 @@ pub enum PreferenceScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreferenceEntry {
     pub id: String,
-    pub project_hash: String,
+    pub song_key: String,
     pub project_name: String,
     /// Role isolation (SR9): e.g. `"player:drums"`, `"player:bass"`, `"producer"`, `"engineer"`.
     pub role: String,
@@ -106,12 +106,10 @@ fn load_ledger(path: &Path) -> Result<PreferenceLedger> {
     }
 }
 
-fn project_ledger_path(project_dir: &Path, project_hash: &str) -> PathBuf {
-    let short: String = project_hash
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(16)
-        .collect();
+/// `song_key` names the song across edits (its file name), so it must not be
+/// the project's content hash.
+fn project_ledger_path(project_dir: &Path, song_key: &str) -> PathBuf {
+    let short: String = daw_core::project::format::digest(song_key.as_bytes()).chars().take(16).collect();
     project_dir
         .join("preferences")
         .join(format!("project-{short}.json"))
@@ -151,7 +149,7 @@ fn now_ms() -> u64 {
 pub fn record_explicit_choice(
     project_dir: &Path,
     choice_id: &str,
-    project_hash: &str,
+    song_key: &str,
     project_name: &str,
     role: &str,
     passage_bars: [u32; 2],
@@ -163,7 +161,7 @@ pub fn record_explicit_choice(
     opt_in: bool,
 ) -> Result<Option<PreferenceEntry>> {
     ensure!(!choice_id.trim().is_empty(), "choice_id must not be empty");
-    ensure!(!project_hash.trim().is_empty(), "incomplete report: missing project_hash");
+    ensure!(!song_key.trim().is_empty(), "incomplete report: missing song_key");
     ensure!(!question.trim().is_empty(), "incomplete report: missing listening question");
     ensure!(
         !render_a_id.trim().is_empty() && !render_b_id.trim().is_empty() && render_a_id != render_b_id,
@@ -179,7 +177,7 @@ pub fn record_explicit_choice(
         return Ok(None);
     }
 
-    let path = project_ledger_path(project_dir, project_hash);
+    let path = project_ledger_path(project_dir, song_key);
     let mut ledger = load_ledger(&path)?;
     if ledger.forgotten_ids.iter().any(|id| id == choice_id) {
         bail!("choice '{choice_id}' was explicitly forgotten and cannot be re-recorded");
@@ -198,7 +196,7 @@ pub fn record_explicit_choice(
 
     let entry = PreferenceEntry {
         id: choice_id.to_string(),
-        project_hash: project_hash.to_string(),
+        song_key: song_key.to_string(),
         project_name: project_name.to_string(),
         role: role.trim().to_ascii_lowercase(),
         passage_bars,
@@ -221,9 +219,9 @@ pub fn record_explicit_choice(
 pub fn inspect_preferences(
     project_dir: &Path,
     private_dir: &Path,
-    project_hash: &str,
+    song_key: &str,
 ) -> Result<serde_json::Value> {
-    let proj = load_ledger(&project_ledger_path(project_dir, project_hash))?;
+    let proj = load_ledger(&project_ledger_path(project_dir, song_key))?;
     let priv_l = load_ledger(&private_ledger_path(private_dir))?;
     let check_missing = |e: &PreferenceEntry| -> Vec<String> {
         let mut missing = Vec::new();
@@ -261,14 +259,14 @@ pub fn inspect_preferences(
 pub fn edit_preference(
     project_dir: &Path,
     private_dir: &Path,
-    project_hash: &str,
+    song_key: &str,
     choice_id: &str,
     new_summary: &str,
 ) -> Result<PreferenceEntry> {
     ensure!(!new_summary.trim().is_empty(), "new_summary must not be empty");
     let mut updated = None;
     for path in [
-        project_ledger_path(project_dir, project_hash),
+        project_ledger_path(project_dir, song_key),
         private_ledger_path(private_dir),
     ] {
         let mut ledger = load_ledger(&path)?;
@@ -293,7 +291,7 @@ pub fn edit_preference(
 pub fn promote_preference(
     project_dir: &Path,
     private_dir: &Path,
-    project_hash: &str,
+    song_key: &str,
     choice_id: &str,
     target_scope: PreferenceScope,
 ) -> Result<PreferenceEntry> {
@@ -301,7 +299,7 @@ pub fn promote_preference(
         !matches!(target_scope, PreferenceScope::Project),
         "promote_preference requires Style or Personal scope (use demote_preference to remove promotion)"
     );
-    let proj_path = project_ledger_path(project_dir, project_hash);
+    let proj_path = project_ledger_path(project_dir, song_key);
     let proj_ledger = load_ledger(&proj_path)?;
     let source = proj_ledger
         .entries
@@ -346,12 +344,12 @@ pub fn demote_preference(private_dir: &Path, choice_id: &str) -> Result<usize> {
 pub fn forget_preference(
     project_dir: &Path,
     private_dir: &Path,
-    project_hash: &str,
+    song_key: &str,
     choice_id: &str,
 ) -> Result<bool> {
     let mut removed_any = false;
     for path in [
-        project_ledger_path(project_dir, project_hash),
+        project_ledger_path(project_dir, song_key),
         private_ledger_path(private_dir),
     ] {
         let mut ledger = load_ledger(&path)?;
@@ -369,8 +367,9 @@ pub fn forget_preference(
 
 #[derive(Clone, Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct PreferenceQuery {
-    /// Current project hash (strictly isolates songs by default).
-    pub project_hash: Option<String>,
+    /// The open song, filled in by the server so songs stay isolated.
+    #[serde(skip)]
+    pub song_key: String,
     /// Explicitly selected style profile to consult (optional).
     pub style: Option<String>,
     /// Strict role filter (SR9: e.g. `"engineer"`, `"producer"`, `"player:drums"`).
@@ -433,14 +432,10 @@ pub fn get_preferences(
     let mut candidates: Vec<(u8, String, PreferenceEntry)> = Vec::new();
     let mut forgotten: HashSet<String> = HashSet::new();
 
-    if let Some(ph) = query.project_hash.as_deref().filter(|s| !s.is_empty()) {
-        let proj = load_ledger(&project_ledger_path(project_dir, ph))?;
+    if !query.song_key.is_empty() {
+        let proj = load_ledger(&project_ledger_path(project_dir, &query.song_key))?;
         forgotten.extend(proj.forgotten_ids);
-        for e in proj.entries {
-            if e.project_hash == ph {
-                candidates.push((1, "project".into(), e));
-            }
-        }
+        candidates.extend(proj.entries.into_iter().map(|e| (1, "project".into(), e)));
     }
 
     let priv_l = load_ledger(&private_ledger_path(private_dir))?;
@@ -576,7 +571,7 @@ mod tests {
 
         // Song Two in the SAME directory does NOT see Song One's loose-drums preference!
         let song2_res = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_2".into()),
+            song_key: "hash_song_2".into(),
             role: Some("player:drums".into()),
             ..Default::default()
         }).unwrap();
@@ -584,7 +579,7 @@ mod tests {
 
         // Song One sees ONLY ch-1 (not tie/neither) and current_brief ("tight quantization") flags override!
         let song1_res = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_1".into()),
+            song_key: "hash_song_1".into(),
             role: Some("player:drums".into()),
             current_brief: Some("tight quantization on chorus drums".into()),
             ..Default::default()
@@ -596,7 +591,7 @@ mod tests {
 
         // Opt-out returns empty!
         let opted_out = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_1".into()),
+            song_key: "hash_song_1".into(),
             opt_out: true,
             ..Default::default()
         }).unwrap();
@@ -608,13 +603,13 @@ mod tests {
             "room sound width", "re1", "re2", ChoiceOutcome::B, "warm plate room send", true,
         ).unwrap();
         let prod_view = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_1".into()),
+            song_key: "hash_song_1".into(),
             role: Some("producer".into()),
             ..Default::default()
         }).unwrap();
         assert!(prod_view["preferences"].as_array().unwrap().is_empty(), "engineer pref must not leak to producer");
         let eng_view = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_1".into()),
+            song_key: "hash_song_1".into(),
             role: Some("engineer".into()),
             ..Default::default()
         }).unwrap();
@@ -628,7 +623,7 @@ mod tests {
         edit_preference(&proj_dir, &priv_dir, "hash_song_1", "ch-eng", "subtle warm room").unwrap();
         // Song Two with explicitly selected style "indie" sees promoted engineer preference (survives restart via disk).
         let style_hit = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_2".into()),
+            song_key: "hash_song_2".into(),
             style: Some("indie".into()),
             role: Some("engineer".into()),
             ..Default::default()
@@ -639,7 +634,7 @@ mod tests {
         // Forget permanently purges BOTH project & private copies and prevents relearning on reopen!
         assert!(forget_preference(&proj_dir, &priv_dir, "hash_song_1", "ch-eng").unwrap());
         let after_forget = get_preferences(&proj_dir, &priv_dir, &PreferenceQuery {
-            project_hash: Some("hash_song_1".into()),
+            song_key: "hash_song_1".into(),
             style: Some("indie".into()),
             role: Some("engineer".into()),
             ..Default::default()

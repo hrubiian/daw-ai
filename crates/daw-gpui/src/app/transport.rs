@@ -155,6 +155,8 @@ impl DawView {
             // each pass's notes layer into the pattern, nothing is cleared.
             if let daw_core::project::Pattern::PianoRoll(pr) = &mut self.st.project.patterns[idx] {
                 pr.notes.clear();
+                pr.cc_events.clear();
+                pr.pitch_bends.clear();
             }
         }
         self.push_live();
@@ -404,6 +406,27 @@ mod tests {
         assert_eq!(playhead_time(14_399, 120.), "00:59.996");
         assert_eq!(playhead_time(14_400, 120.), "01:00.000");
         assert_eq!(playhead_time(864_000, 120.), "01:00:00.000");
+    }
+
+    #[gpui::test]
+    fn recording_midi_again_replaces_pedal_and_bends_too(cx: &mut gpui::TestAppContext) {
+        use daw_core::project::{CcPoint, Pattern, PitchBendPoint, Project};
+        let (host, _commands, _audio) = daw_io::Host::headless();
+        let mut project = Project::default_project();
+        let pattern = project.patterns.iter().position(|p| matches!(p, Pattern::PianoRoll(_))).unwrap();
+        let id = project.patterns[pattern].id().to_owned();
+        project.set_pattern_cc(&id, vec![CcPoint { tick: 0, cc: 64, value: 127 }]).unwrap();
+        project.set_pattern_pitch_bends(&id, vec![PitchBendPoint { tick: 0, cents: 100.0 }]).unwrap();
+        let track = project.tracks.iter().find(|t| t.patterns.contains(&id)).unwrap().id.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| super::super::DawView::new(host, project, None, String::new(), cx));
+        view.update(cx, |v, _| {
+            v.st.select_track(&track);
+            v.st.select_pattern(&id);
+            v.toggle_midi_record();
+            assert!(v.midi_recording, "{}", v.st.status);
+            let Pattern::PianoRoll(pr) = &v.st.project.patterns[pattern] else { unreachable!() };
+            assert!(pr.notes.is_empty() && pr.cc_events.is_empty() && pr.pitch_bends.is_empty());
+        });
     }
 
     #[gpui::test]

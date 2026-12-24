@@ -313,15 +313,13 @@ impl DawTools {
 
         let lock_to_clock = args.lock_to_guitar_clock.unwrap_or(true);
         let clock = state.live_clock.as_ref().filter(|c| c.locked);
-        let locked_to_clock = lock_to_clock && clock.is_some();
         let effective_bpm = args
             .bpm
             .or_else(|| clock.filter(|_| lock_to_clock).and_then(|c| c.bpm));
-        let target_device_frame = if locked_to_clock {
-            clock.and_then(|c| c.next_downbeat_frame)
-        } else {
-            None
-        };
+        let target_device_frame = clock
+            .filter(|_| lock_to_clock)
+            .and_then(|c| c.next_downbeat_frame);
+        let locked_to_clock = target_device_frame.is_some();
         let count_in_bars = if target_device_frame.is_some() {
             0
         } else {

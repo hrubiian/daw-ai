@@ -8,7 +8,8 @@ use crate::{
         ArrangementSlot, Note, Pattern, PianoRollPattern, Project, TrackType,
     },
     sequencer::engine::{
-        arranged_track_patterns, humanize_velocity, pattern_length_ticks, PatternEventIndex,
+        arranged_track_patterns, humanize_velocity, pattern_length_ticks, swung_step_tick,
+        PatternEventIndex,
     },
     session::Edit,
 };
@@ -403,8 +404,13 @@ fn next_pattern_id(song: &Project) -> String {
         .unwrap()
 }
 
+/// Copy `[rel_start, rel_end)` of a (looping) pattern into a piano roll that
+/// sounds the same. Step swing is baked into the note ticks, because piano rolls
+/// do not follow the song swing.
+#[allow(clippy::too_many_arguments)]
 fn slice_pattern_to_piano_roll(
     pat: &Pattern,
+    project_swing: f32,
     id: String,
     name: String,
     tpb: u32,
@@ -420,7 +426,7 @@ fn slice_pattern_to_piano_roll(
     while origin < rel_end {
         match pat {
             Pattern::PianoRoll(pr) => {
-                for n in &pr.notes {
+                for n in pr.active_notes() {
                     let abs_t = origin.saturating_add(n.tick);
                     if abs_t >= rel_start && abs_t < rel_end {
                         let dur = n.duration.min(rel_end - abs_t).max(1);
@@ -452,22 +458,22 @@ fn slice_pattern_to_piano_roll(
             Pattern::Step(sp) => {
                 let steps = sp.steps.max(1) as u32;
                 let step_len = (pat_len / steps).max(1);
+                let swing = sp.swing.unwrap_or(project_swing);
                 let dur = ((step_len as f32) * sp.gate.clamp(0.05, 1.0))
                     .round()
                     .max(1.0) as u32;
                 for row in &sp.rows {
-                    for (i, &hit) in row.steps.iter().take(steps as usize).enumerate() {
-                        if hit == 0 {
+                    for i in 0..steps {
+                        let Some(vel) = row.step_velocity(i as usize) else {
                             continue;
-                        }
-                        let local_t = ((i as u64 * pat_len as u64) / steps as u64) as u32;
-                        let abs_t = origin.saturating_add(local_t);
+                        };
+                        let abs_t = origin.saturating_add(swung_step_tick(i, swing));
                         if abs_t >= rel_start && abs_t < rel_end {
                             notes.push(Note {
                                 pitch: row.pitch,
                                 tick: abs_t - rel_start,
                                 duration: dur.min(rel_end - abs_t).max(1),
-                                vel: row.vel,
+                                vel,
                             });
                         }
                     }
@@ -491,7 +497,7 @@ fn slice_pattern_to_piano_roll(
             legato_max_gap_ticks: pr.legato_max_gap_ticks,
             swing: pr.swing,
         },
-        Pattern::Step(sp) => PianoRollPattern {
+        Pattern::Step(_) => PianoRollPattern {
             id,
             name,
             bars,
@@ -502,7 +508,7 @@ fn slice_pattern_to_piano_roll(
             pitch_bends: Vec::new(),
             legato_overlap_ticks: 0,
             legato_max_gap_ticks: None,
-            swing: sp.swing,
+            swing: None,
         },
     }
 }
@@ -586,6 +592,7 @@ fn place_horizon(
                 let pid = alloc_id(&song.patterns, &pending_patterns);
                 let sliced = slice_pattern_to_piano_roll(
                     pat,
+                    song.project.swing,
                     pid.clone(),
                     format!("{} • trim", part.track),
                     ticks,
@@ -624,6 +631,7 @@ fn place_horizon(
                 let pid = alloc_id(&song.patterns, &pending_patterns);
                 let sliced = slice_pattern_to_piano_roll(
                     pat,
+                    song.project.swing,
                     pid.clone(),
                     format!("{} • tail", part.track),
                     ticks,
@@ -796,6 +804,34 @@ mod tests {
             panic!()
         };
         &p.notes
+    }
+
+    #[test]
+    fn horizon_edit_keeps_the_drum_feel_of_the_bars_around_it() {
+        use crate::project::phrase::{capture_track_scheduled_events, ScheduledEventTuple};
+        let mut song = Project::default_project();
+        song.project.swing = 0.6;
+        song.patterns.push(serde_json::from_value(serde_json::json!({
+            "type": "step", "id": "hats", "name": "Hats", "bars": 1, "steps": 16, "rows": [
+                {"name": "hh", "pitch": 42, "vel": 100, "steps": [40,0,1,1,40,0,1,1,40,0,1,1,40,0,1,1]}]
+        })).unwrap());
+        song.tracks[0].patterns = vec!["hats".into()];
+        song.arrangement = vec![ArrangementSlot {
+            track: "t1".into(), pattern: "hats".into(), bar: 0, offset_ticks: 240, len_bars: Some(3), gain: 1.0,
+        }];
+        // Bar 2 is replaced; the half bar before it and everything after it stay.
+        let kept = |song: &Project| -> Vec<(u32, u8, u8)> {
+            capture_track_scheduled_events(song, "t1", 480 * 4).into_iter().filter_map(|e| match e {
+                ScheduledEventTuple::NoteOn { tick, pitch, velocity, .. } if !(480..960).contains(&tick) => Some((tick, pitch, velocity)),
+                _ => None,
+            }).collect()
+        };
+        let before = kept(&song);
+        assert!(before.iter().any(|n| n.2 == 40) && before.iter().any(|n| n.0 % 30 != 0));
+        let part: Part = serde_json::from_value(serde_json::json!({"track": "t1", "mini": "bd*4", "replace": true})).unwrap();
+        apply_staged_horizon(&mut song, [2, 2], &[part]).unwrap();
+        song.validate().unwrap();
+        assert_eq!(kept(&song), before);
     }
 
     #[test]

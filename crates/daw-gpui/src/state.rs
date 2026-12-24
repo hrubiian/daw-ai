@@ -156,6 +156,8 @@ pub struct HeadlessState {
     pub snap_grid: SnapGrid,
     /// Currently selected audio clip index in `project.audio_clips`.
     pub selected_audio_clip: Option<usize>,
+    /// The selected clip and the clip count before the project may be replaced.
+    remembered_clip: Option<(daw_core::project::AudioClip, usize)>,
     /// Audio clip clipboard for Cut / Copy / Paste (`Ctrl+X` / `Ctrl+C` / `Ctrl+V`).
     pub audio_clipboard: Option<daw_core::project::AudioClip>,
     /// Full-window Arrange mode: arrangement fills the window below the header.
@@ -378,6 +380,7 @@ impl HeadlessState {
             track_header_w: 460.0,
             snap_grid: SnapGrid::Quarter,
             selected_audio_clip: None,
+            remembered_clip: None,
             audio_clipboard: None,
             arrange_full: false,
             arrange_zoom: 1.0,
@@ -488,6 +491,28 @@ impl HeadlessState {
         self.soloed.retain(|id| ids.contains(id.as_str()));
         self.track_heights.retain(|id, _| ids.contains(id.as_str()));
         if self.renaming.is_some() { self.renaming = None; }
+        self.selected_audio_clip = self.selected_audio_clip.and_then(|i| self.surviving_audio_clip(i));
+        self.remember_audio_clip();
+    }
+
+    /// Note which clip is selected, before undo or an agent's edit replaces the
+    /// project: a list position alone could point at a different clip after it.
+    pub fn remember_audio_clip(&mut self) {
+        let clips = &self.project.audio_clips;
+        self.remembered_clip = self.selected_audio_clip.and_then(|i| clips.get(i)).map(|c| (c.clone(), clips.len()));
+    }
+
+    fn surviving_audio_clip(&self, index: usize) -> Option<usize> {
+        let (old, count) = self.remembered_clip.as_ref()?;
+        let clips = &self.project.audio_clips;
+        let source = |c: &daw_core::project::AudioClip| c.track == old.track && c.path == old.path;
+        let placed = |c: &daw_core::project::AudioClip| source(c) && c.start_sec == old.start_sec && c.offset_sec == old.offset_sec;
+        if clips.get(index).is_some_and(placed) {
+            return Some(index);
+        }
+        clips.iter().position(placed)
+            // Moved or cropped in place: nothing was added or removed.
+            .or_else(|| (clips.len() == *count && clips.get(index).is_some_and(source)).then_some(index))
     }
 
     pub fn select_pattern(&mut self, id: &str) {
@@ -599,6 +624,31 @@ mod tests {
         assert_eq!(st.selected_track.as_deref(), Some(first.as_str()));
         assert_eq!(st.selected_pattern, st.project.tracks[0].patterns.first().cloned());
         assert!(st.soloed.is_empty(), "solo of a removed track must not silence the rest");
+    }
+
+    #[test]
+    fn selected_audio_clip_survives_edits_to_other_clips_and_never_moves_to_another() {
+        let mut st = HeadlessState::from_project(Project::default_project(), None);
+        let track = st.project.add_track(daw_core::project::TrackType::Audio);
+        for (i, path) in ["a.wav", "b.wav", "c.wav"].into_iter().enumerate() {
+            st.project.add_audio_clip(&track, path, i as f64 * 4.0, 4.0);
+        }
+        let selected = |st: &HeadlessState| st.selected_audio_clip.map(|i| st.project.audio_clips[i].path.clone());
+        st.selected_audio_clip = Some(1);
+        st.remember_audio_clip();
+        // An agent removes the first clip: the selection follows "b".
+        st.project.remove_audio_clip(0);
+        st.reconcile_selection();
+        assert_eq!(selected(&st).as_deref(), Some("b.wav"));
+        // A changed gain or an undone move keeps it.
+        st.project.audio_clips[0].start_sec = 9.0;
+        st.reconcile_selection();
+        assert_eq!(selected(&st).as_deref(), Some("b.wav"));
+        // Removing "b" itself must not leave "c" selected.
+        st.remember_audio_clip();
+        st.project.remove_audio_clip(0);
+        st.reconcile_selection();
+        assert_eq!(st.selected_audio_clip, None);
     }
 
     fn st_with_clip(start_sec: f64) -> HeadlessState {

@@ -552,23 +552,10 @@ fn sr13_and_scripted_l8_full_rehearsal_qualification_matrix() {
     disconnected_store.live_socket = Some(dir.join("dead-agent.sock"));
     let disconnected_tools = DawTools::with_store(disconnected_store);
     assert!(
-        disconnected_tools
-            .schedule_band_entry(ScheduledProposal {
-                id: "prop-after-disc".into(),
-                client_id: "band-agent".into(),
-                label: "Should fail".into(),
-                document_id: "rehearsal-doc".into(),
-                document_generation: 1,
-                base_revision: 1,
-                transport_generation: 1,
-                eligible_boundaries: vec![1440],
-                requires_pause: false,
-                payload_hash: "h4".into(),
-                variation_id: None,
-            })
-            .is_err(),
+        disconnected_tools.set_tempo(90.0).is_err(),
         "disconnected live session must never fall back to file writes or emit false ack"
     );
+    assert_eq!(project_revision(&load(&song_path).unwrap()).unwrap(), saved_rev);
 
     // ── PHASE 5: REOPEN & EXPORT (verify all source takes + export WAV + telemetry separation) ──
     let reopened = load(&song_path).unwrap();

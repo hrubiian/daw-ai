@@ -733,14 +733,16 @@ impl RecordingController {
     }
 
     /// Drain buffered off-RT guitar analysis samples into `LiveClockEstimator`
-    /// and return the latest live tempo/downbeat estimate (when armed).
-    pub fn poll_live_clock(&self) -> Option<LiveClockSnapshot> {
+    /// and return the latest live tempo/downbeat estimate (when armed) for a
+    /// song in `time_signature`.
+    pub fn poll_live_clock(&self, time_signature: [u8; 2]) -> Option<LiveClockSnapshot> {
         let mut guard = self
             .state
             .live_clock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tracker = guard.as_mut()?;
+        tracker.estimator.set_time_signature(time_signature);
         loop {
             let n = tracker.tap.pop_aligned_frames(&mut tracker.buf, &mut []);
             let cur_consumed = tracker.tap.frames_consumed.load(Ordering::Acquire);
@@ -832,6 +834,17 @@ impl RecordingController {
             device_name: inner.remote.as_ref().map(|r| r.device_name.clone()),
             status: inner.status.clone(),
         }
+    }
+
+    /// Refuse a remote start that no input would capture.
+    pub(crate) fn check_input_armed(&self) -> Result<(), daw_core::session::SessionError> {
+        if self.is_armed() {
+            return Ok(());
+        }
+        Err(daw_core::session::SessionError {
+            code: "input_not_armed".into(),
+            message: "No audio input is armed, so nothing would be recorded. Ask the musician to select the audio track and press ⏺ Rec once, then retry.".into(),
+        })
     }
 
     pub fn is_armed(&self) -> bool {
@@ -1361,7 +1374,7 @@ mod tests {
             Arc::new(AtomicU32::new(48_000)),
             None,
         );
-        assert!(recording.poll_live_clock().is_none());
+        assert!(recording.poll_live_clock([4, 4]).is_none());
 
         let (capture, mut feeder) = CaptureStream::synthetic_with_writer(
             48_000,
@@ -1383,13 +1396,13 @@ mod tests {
         }
         for chunk in buf.chunks(2048 * 2) {
             feeder.push_interleaved(chunk);
-            let _ = recording.poll_live_clock();
+            let _ = recording.poll_live_clock([4, 4]);
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut snap = recording.poll_live_clock();
+        let mut snap = recording.poll_live_clock([4, 4]);
         while snap.as_ref().is_none_or(|s| !s.locked) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            snap = recording.poll_live_clock();
+            snap = recording.poll_live_clock([4, 4]);
         }
         let snap = snap.expect("live clock snapshot present while armed");
         assert_eq!(snap.sample_rate, 48_000);
@@ -1423,7 +1436,7 @@ mod tests {
 
         drop(handle);
         recording.disarm();
-        assert!(recording.poll_live_clock().is_none());
+        assert!(recording.poll_live_clock([4, 4]).is_none());
         drop(capture);
     }
 }

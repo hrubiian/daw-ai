@@ -303,7 +303,7 @@ impl Project {
             range("audio start", c.start_sec, 0., 86400.)?;
             range("audio offset", c.offset_sec, 0., 86400.)?;
             range("audio length", c.len_sec, MIN_CLIP_SEC, 86400.)?;
-            range("audio gain", c.gain as f64, 0., 2.)?;
+            range("audio gain", c.gain as f64, 0., f64::from(super::MAX_AUDIO_CLIP_GAIN))?;
         }
         let r = &self.returns;
         for v in [r.reverb.gain, r.delay.gain] {

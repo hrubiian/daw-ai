@@ -4,6 +4,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use daw_core::sequencer::SequencerCommand;
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
+    let quit_save_failed = std::mem::take(&mut app.quit_save_failed);
+    if quit_save_failed && key.modifiers == KeyModifiers::CONTROL {
+        match key.code {
+            KeyCode::Char('d') => { app.discard_and_quit(); return; }
+            KeyCode::Char('q') => { app.ask_where_to_save_before_quitting(); return; }
+            _ => {}
+        }
+    }
     // Dialog mode (Save As / Export WAV): text input, Enter confirms, Esc cancels
     if app.dialog_mode != DialogMode::None {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -16,6 +24,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             {
                 app.discard_and_quit();
             }
+            // Most terminals cannot tell Ctrl+Shift+Q from Ctrl+Q.
+            KeyCode::Char('d') if ctrl && app.pending_quit => app.discard_and_quit(),
             KeyCode::Enter => {
                 match app.dialog_mode.clone() {
                     DialogMode::SaveAs    => app.confirm_save_as(),

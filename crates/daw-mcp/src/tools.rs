@@ -73,9 +73,6 @@ pub struct DawTools {
     /// Offline operation-id ledger (`operation_id -> (payload_digest, cached_reply)`) for H5/H6 idempotency.
     pub applied_op_ids:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, String)>>>,
-    /// L1 / SR12 · Phrase-boundary scheduler for timed band entries, Hold band, and Keep last pass.
-    pub phrase_scheduler:
-        std::sync::Arc<std::sync::Mutex<daw_core::sequencer::engine::PhraseBoundaryScheduler>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
@@ -360,9 +357,6 @@ impl DawTools {
             applied_op_ids: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            phrase_scheduler: std::sync::Arc::new(std::sync::Mutex::new(
-                daw_core::sequencer::engine::PhraseBoundaryScheduler::default(),
-            )),
         }
     }
 
@@ -375,12 +369,23 @@ impl DawTools {
             history: std::sync::Arc::clone(&self.history),
             variations: std::sync::Arc::clone(&self.variations),
             applied_op_ids: std::sync::Arc::clone(&self.applied_op_ids),
-            phrase_scheduler: std::sync::Arc::clone(&self.phrase_scheduler),
         }
     }
 
     /// Snapshot the current document identity, revision, project, and hash without
     /// modifying the song, file bytes, or undo stack.
+    /// The open song and a name for it that survives edits: its file name, or
+    /// the title of a live song that has not been saved yet.
+    fn song_with_key(&self) -> Result<(Project, String), String> {
+        if self.store.live_socket.is_some() {
+            let state = self.store.inspect_live()?;
+            let key = state.project_file.unwrap_or_else(|| format!("unsaved {}", state.project.project.name));
+            return Ok((state.project, key));
+        }
+        let key = self.store.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((self.store.load()?, key))
+    }
+
     pub(crate) fn current_document_snapshot(
         &self,
     ) -> Result<(String, Option<u64>, Option<u64>, Project, String), String> {
@@ -2089,16 +2094,14 @@ impl DawTools {
         opt_in: bool,
     ) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
-        let project = self.store.load()?;
-        let proj_hash =
-            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+        let (project, song_key) = self.song_with_key()?;
         let cid = choice_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("pref-{}", daw_io::session::operation_id()));
         let saved = crate::preferences::record_explicit_choice(
             &base_dir,
             &cid,
-            &proj_hash,
+            &song_key,
             &project.project.name,
             &role,
             passage_bars,
@@ -2120,10 +2123,8 @@ impl DawTools {
     pub fn inspect_preferences(&self) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
         let priv_dir = crate::preferences::default_private_profile_dir();
-        let project = self.store.load()?;
-        let proj_hash =
-            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
-        let val = crate::preferences::inspect_preferences(&base_dir, &priv_dir, &proj_hash)
+        let (_, song_key) = self.song_with_key()?;
+        let val = crate::preferences::inspect_preferences(&base_dir, &priv_dir, &song_key)
             .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
     }
@@ -2131,13 +2132,11 @@ impl DawTools {
     pub fn edit_preference(&self, choice_id: String, new_summary: String) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
         let priv_dir = crate::preferences::default_private_profile_dir();
-        let project = self.store.load()?;
-        let proj_hash =
-            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+        let (_, song_key) = self.song_with_key()?;
         let updated = crate::preferences::edit_preference(
             &base_dir,
             &priv_dir,
-            &proj_hash,
+            &song_key,
             &choice_id,
             &new_summary,
         )
@@ -2152,13 +2151,11 @@ impl DawTools {
     ) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
         let priv_dir = crate::preferences::default_private_profile_dir();
-        let project = self.store.load()?;
-        let proj_hash =
-            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+        let (_, song_key) = self.song_with_key()?;
         let promoted = crate::preferences::promote_preference(
             &base_dir,
             &priv_dir,
-            &proj_hash,
+            &song_key,
             &choice_id,
             target_scope,
         )
@@ -2169,13 +2166,11 @@ impl DawTools {
     pub fn forget_preference(&self, choice_id: String) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
         let priv_dir = crate::preferences::default_private_profile_dir();
-        let project = self.store.load()?;
-        let proj_hash =
-            daw_core::project::format::project_revision(&project).map_err(|e| e.to_string())?;
+        let (_, song_key) = self.song_with_key()?;
         let removed = crate::preferences::forget_preference(
             &base_dir,
             &priv_dir,
-            &proj_hash,
+            &song_key,
             &choice_id,
         )
         .map_err(|e| e.to_string())?;
@@ -2193,13 +2188,7 @@ impl DawTools {
     ) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
         let priv_dir = crate::preferences::default_private_profile_dir();
-        if query.project_hash.is_none() {
-            let project = self.store.load()?;
-            query.project_hash = Some(
-                daw_core::project::format::project_revision(&project)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
+        query.song_key = self.song_with_key()?.1;
         let val = crate::preferences::get_preferences(&base_dir, &priv_dir, &query)
             .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
@@ -2246,12 +2235,12 @@ impl DawTools {
             base_dir.join(p)
         };
         let opts = daw_core::audio::transcribe::TranscribeOptions {
-            clip_start_sec: clip.start_sec,
             base_bpm: project.project.bpm,
             tempo_changes: project.tempo_changes.clone(),
             ..Default::default()
         };
-        let result = daw_core::audio::transcribe::transcribe_audio_file(
+        let result = daw_core::audio::transcribe::transcribe_audio_clip(
+            clip,
             &resolved,
             sample_rate.unwrap_or(44_100),
             &opts,
@@ -2426,7 +2415,7 @@ impl DawTools {
         .map_err(|e| e.to_string())
     }
 
-    // ── L1 / L2 / L3 / L5 / SR12 (0.3.1) Freeze, Sidechain & Phrase Scheduling ──
+    // ── L1 / L2 / L3 / L5 / SR12 (0.3.1) Freeze & Sidechain ──
 
     pub fn freeze_track(&self, track_id: String, tail_sec: Option<f64>) -> Result<String, String> {
         let base_dir = self.project_base_dir()?;
@@ -2441,8 +2430,7 @@ impl DawTools {
             &ctrl,
         )
         .map_err(|e| e.to_string())?;
-        let freeze_dir = base_dir.join(".daw-freeze");
-        let wav_path = freeze_dir.join(format!("{track_id}-{}.wav", &rendered.source_hash[..12.min(rendered.source_hash.len())]));
+        let wav_path = daw_core::audio::export::freeze_wav_path(&base_dir, &track_id, &rendered.source_hash);
         let state = daw_core::audio::export::publish_freeze_render_atomic(&wav_path, &rendered)
             .map_err(|e| e.to_string())?;
         let state_clone = state.clone();
@@ -2496,88 +2484,6 @@ impl DawTools {
         .map_err(|e| e.to_string())
     }
 
-    pub fn schedule_band_entry(
-        &self,
-        proposal: daw_core::sequencer::engine::ScheduledProposal,
-    ) -> Result<String, String> {
-        // L1: Never fall back to a file write on disconnect when live session is configured.
-        if self.store.live_socket.is_some() {
-            let _ = self.store.inspect_live()?;
-        }
-        let mut sched = self
-            .phrase_scheduler
-            .lock()
-            .map_err(|_| "scheduler lock poisoned".to_string())?;
-        if sched.document_id.is_empty() {
-            sched.document_id = proposal.document_id.clone();
-            sched.document_generation = proposal.document_generation;
-            sched.current_revision = proposal.base_revision;
-            sched.transport_generation = proposal.transport_generation;
-        }
-        let id = proposal.id.clone();
-        sched.enqueue(proposal)?;
-        serde_json::to_string_pretty(&serde_json::json!({
-            "scheduled": true,
-            "proposal_id": id,
-            "pending": sched.pending_count(),
-            "hold_band": sched.hold_band,
-        }))
-        .map_err(|e| e.to_string())
-    }
-
-    pub fn set_hold_band(&self, hold: bool) -> Result<String, String> {
-        let mut sched = self
-            .phrase_scheduler
-            .lock()
-            .map_err(|_| "scheduler lock poisoned".to_string())?;
-        sched.hold_band = hold;
-        serde_json::to_string_pretty(&serde_json::json!({
-            "hold_band": sched.hold_band,
-            "pending": sched.pending_count(),
-        }))
-        .map_err(|e| e.to_string())
-    }
-
-    pub fn keep_last_heard_pass(&self, operation_id: Option<String>) -> Result<String, String> {
-        let (proposal_id, variation_id, boundary_tick) = {
-            let sched = self
-                .phrase_scheduler
-                .lock()
-                .map_err(|_| "scheduler lock poisoned".to_string())?;
-            let Some((prop, tick)) = sched.last_heard() else {
-                return Err("no heard band pass available to keep".into());
-            };
-            (prop.id.clone(), prop.variation_id.clone(), tick)
-        };
-        let Some(var_id) = variation_id else {
-            return Err(format!("heard proposal '{proposal_id}' has no linked variation_id to commit"));
-        };
-        let (base_hash, draft_hash, base_rev) = {
-            let store = self
-                .variations
-                .lock()
-                .map_err(|_| "variation store lock poisoned".to_string())?;
-            let draft = store
-                .get(&var_id)
-                .ok_or_else(|| format!("unknown variation '{var_id}'"))?;
-            (
-                draft.binding.base_hash.clone(),
-                draft.draft_hash.clone(),
-                draft.binding.base_revision,
-            )
-        };
-        let op_id = operation_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("keep-{proposal_id}"));
-        let applied = self.apply_revision(var_id.clone(), base_hash, draft_hash, base_rev, op_id)?;
-        serde_json::to_string_pretty(&serde_json::json!({
-            "kept_proposal_id": proposal_id,
-            "variation_id": var_id,
-            "heard_at_boundary_tick": boundary_tick,
-            "apply_result": applied,
-        }))
-        .map_err(|e| e.to_string())
-    }
     /// renderer needs them: relative to the project file, falling back to
     /// the working directory for older repo-relative assets. Every tool that
     /// renders must go through this, not the raw stored project.
@@ -4293,7 +4199,7 @@ mod tests {
         p.tracks[0].instrument = daw_core::project::Instrument::Sampler {
             pads: vec![serde_json::from_value(serde_json::json!({"pitch": 36, "path": "samples/kick.wav"})).unwrap()],
         };
-        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default(), phrase_scheduler: Default::default() };
+        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default() };
         t.store.save(&p).unwrap();
         t.analyze_mix(None, None, None).expect("analyze_mix finds project-relative samples");
         t.analyze_arrangement().expect("analyze_arrangement finds project-relative samples");
@@ -4304,6 +4210,24 @@ mod tests {
     }
 
     #[test]
+    fn preferences_stay_with_the_song_after_edits() {
+        let (t, path) = tools("prefs_after_edit");
+        t.set_tempo(118.0).unwrap();
+        t.record_preference_choice(Some("loose".into()), "player:drums".into(), [0, 4], "pocket".into(), "r1".into(),
+            "r2".into(), crate::preferences::ChoiceOutcome::A, "looser hats".into(), true).unwrap();
+        t.set_tempo(121.0).unwrap();
+        let listed = |t: &DawTools| -> usize {
+            let v: serde_json::Value = serde_json::from_str(&t.inspect_preferences().unwrap()).unwrap();
+            v["project_entries"].as_array().unwrap().len()
+        };
+        assert_eq!(listed(&t), 1);
+        let other = DawTools::with_store(crate::store::ProjectStore::new(path.with_file_name("another-song.daw.json")));
+        assert_eq!(listed(&other), 0, "songs in one folder stay separate");
+        std::fs::remove_dir_all(path.with_file_name("preferences")).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn auto_balance_tool_applies_volumes() {
         let sf2 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/GeneralUser.sf2");
         if !sf2.exists() {
@@ -4311,7 +4235,7 @@ mod tests {
             return;
         }
         let (_, path) = tools("balance");
-        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default(), phrase_scheduler: Default::default() };
+        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default() };
         t.set_track("t1".into(), Some(0.2), None, None, None, None, None, None).unwrap();
         let out = t.auto_balance().unwrap();
         assert!(out.contains("balanced:"), "{out}");
@@ -4327,7 +4251,7 @@ mod tests {
             return;
         }
         let (_, path) = tools("listen");
-        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default(), phrase_scheduler: Default::default() };
+        let t = DawTools { store: crate::store::ProjectStore::new(path.clone()), sf2_path: sf2, history: Default::default(), variations: Default::default(), applied_op_ids: Default::default() };
         let report = t.listen(None, None, None).unwrap();
         assert!(report.contains("peak"), "{report}");
         assert!(report.contains("per-bar RMS"));

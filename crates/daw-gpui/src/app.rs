@@ -209,6 +209,8 @@ pub struct DawView {
     /// Result of a background ⚖ auto-balance run; drained in pump().
     balance_result: BalanceResultSlot,
     balance_running: bool,
+    /// Audio clip transcription running on a worker, with the project hash it started from.
+    transcription: Option<(String, mpsc::Receiver<Result<daw_core::audio::transcribe::TranscriptionResult, String>>)>,
     /// SR3 · Active "Cue this player" modal composer.
     cue_composer: Option<studio_room::CueComposer>,
     cue_focus: FocusHandle,
@@ -309,6 +311,7 @@ impl DawView {
             rename_focus: cx.focus_handle(),
             balance_result: Default::default(),
             balance_running: false,
+            transcription: None,
             clap_scan: Default::default(),
             clap_scanning: Default::default(),
             plugin_import: None,
@@ -398,7 +401,7 @@ impl DawView {
         if let Some(session) = &self.host.session {
             match session.reconcile(&mut self.st.project) {
                 Ok(backup) => {
-                    self.st.reconcile_selection();
+                    self.reconcile_selection();
                     self.sync_midi_strip();
                     self.st.peaks_cache.clear();
                     self.st.peaks_dur_cache.clear();
@@ -603,7 +606,8 @@ impl DawView {
             return;
         };
         let cur_db = 20.0 * clip.gain.max(1e-4).log10();
-        let next_db = (cur_db + delta_db).clamp(-36.0, 12.0);
+        let max_db = 20.0 * daw_core::project::MAX_AUDIO_CLIP_GAIN.log10();
+        let next_db = (cur_db + delta_db).clamp(-36.0, max_db);
         let next_gain = 10.0_f32.powf(next_db / 20.0);
         let before = self.st.project.clone();
         self.st.project.set_audio_clip_gain(idx, next_gain);
@@ -976,12 +980,21 @@ impl DawView {
         self.push_live();
     }
 
+    /// Repair selections after the project was replaced. The clip menu belongs to
+    /// the selected clip, so it closes with it.
+    fn reconcile_selection(&mut self) {
+        self.st.reconcile_selection();
+        self.clip_context_menu = self.clip_context_menu.take()
+            .and_then(|(_, at)| self.st.selected_audio_clip.map(|i| (i, at)));
+    }
+
     fn undo(&mut self) {
         self.cancel_mix_gesture();
+        self.st.remember_audio_clip();
         if let Some(session) = &self.host.session {
             let result = session.history(false, &mut self.st.project);
             self.validate_track_monitor();
-            self.st.reconcile_selection();
+            self.reconcile_selection();
             self.sync_midi_strip();
             self.st.set_status(match result { Ok(()) => "undo: shared session".into(), Err(e) => e.to_string() });
             return;
@@ -989,7 +1002,7 @@ impl DawView {
         match self.undo.undo(self.st.project.clone()) {
             Some((label, snap)) => {
                 self.st.project = snap;
-                self.st.reconcile_selection();
+                self.reconcile_selection();
                 self.sync_midi_strip();
                 self.push_live();
                 self.st.set_status(format!("undid: {label}"));
@@ -1000,10 +1013,11 @@ impl DawView {
 
     fn redo(&mut self) {
         self.cancel_mix_gesture();
+        self.st.remember_audio_clip();
         if let Some(session) = &self.host.session {
             let result = session.history(true, &mut self.st.project);
             self.validate_track_monitor();
-            self.st.reconcile_selection();
+            self.reconcile_selection();
             self.sync_midi_strip();
             self.st.set_status(match result { Ok(()) => "redo: shared session".into(), Err(e) => e.to_string() });
             return;
@@ -1011,7 +1025,7 @@ impl DawView {
         match self.undo.redo(self.st.project.clone()) {
             Some((label, snap)) => {
                 self.st.project = snap;
-                self.st.reconcile_selection();
+                self.reconcile_selection();
                 self.sync_midi_strip();
                 self.push_live();
                 self.st.set_status(format!("redid: {label}"));
@@ -1819,7 +1833,8 @@ impl DawView {
         let project = self.host.session.as_ref().map(|s| s.runtime_project(&self.st.project)).unwrap_or_else(|| self.st.project.clone());
         let sf2 = std::path::PathBuf::from(&self.sf2_path);
         let base = self.host.session.as_ref().map(|s| s.project_directory()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let out = base.join("renders").join(daw_io::session::operation_id()).join(format!("export.{}", format.extension()));
+        let renders = self.config.exports_dir.as_ref().map(PathBuf::from).unwrap_or_else(|| base.join("renders"));
+        let out = renders.join(daw_io::session::operation_id()).join(format!("export.{}", format.extension()));
         let result = self.export_result.clone();
         let control = std::sync::Arc::new(daw_core::render_control::RenderControl::default());
         self.export_control = Some(control.clone());
@@ -1862,10 +1877,20 @@ impl DawView {
         });
     }
 
+    /// A file picker that opens in the assets folder chosen in Settings.
+    fn asset_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        match self.config.assets_dir.as_deref().filter(|dir| std::path::Path::new(dir).is_dir()) {
+            Some(dir) => dialog.set_directory(dir),
+            None => dialog,
+        }
+    }
+
     fn load_pad_variant_dialog(&mut self, tid: String, pitch: u8, min: u8, max: u8) {
         let slot = self.pad_load_result.clone();
+        let dialog = self.asset_dialog();
         std::thread::spawn(move || {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Audio samples", &["wav", "mp3"]).pick_file() {
+            if let Some(path) = dialog.add_filter("Audio samples", &["wav", "mp3"]).pick_file() {
                 *slot.lock().unwrap() = Some((tid, pitch, path, Some((min, max))));
             }
         });
@@ -1882,8 +1907,9 @@ impl DawView {
             start_sec: self.st.playhead_seconds(),
             result,
         });
+        let dialog = self.asset_dialog();
         std::thread::spawn(move || {
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(path) = dialog
                 .add_filter("Audio samples", &["wav", "mp3"])
                 .pick_file()
             {
@@ -1937,8 +1963,9 @@ impl DawView {
     /// `track_id`. The pick is drained in `pump()` and applied via `set_sampler_pad`.
     fn load_pad_dialog(&self, track_id: String, pitch: u8) {
         let slot = self.pad_load_result.clone();
+        let dialog = self.asset_dialog();
         std::thread::spawn(move || {
-            if let Some(f) = rfd::FileDialog::new()
+            if let Some(f) = dialog
                 .add_filter("Audio samples", &["wav", "mp3"])
                 .pick_file()
             {
@@ -2027,7 +2054,9 @@ impl DawView {
     /// stays responsive without forcing a redraw. Returns `true` when something
     /// changed that the view should be repainted to reflect.
     fn pump(&mut self) -> bool {
+        self.st.remember_audio_clip();
         let mut changed = self.pump_ampforge();
+        changed |= self.finish_transcription();
         changed |= self.jam_hud.poll_session(self.host.session.as_ref());
         if let Some(gesture) = &self.active_mix_gesture {
             if gesture.last_input.elapsed() >= std::time::Duration::from_millis(180) {
@@ -2067,7 +2096,7 @@ impl DawView {
                         changed |= updated;
                         // An agent's edit must not yank the musician's selection
                         // back to the first track; only repair what vanished.
-                        if updated { self.validate_track_monitor(); self.st.reconcile_selection(); self.sync_midi_strip(); }
+                        if updated { self.validate_track_monitor(); self.reconcile_selection(); self.sync_midi_strip(); }
                     }
                     Err(e) => {
                         let text = format!("{e} — press Sync session to accept the shared version");
@@ -2323,7 +2352,7 @@ impl DawView {
                                         // External edits (LLM/scripts) are undoable in-app.
                                         self.undo.record("JAM reload", &self.st.project);
                                         self.st.project = p;
-                                        self.st.reconcile_selection();
+                                        self.reconcile_selection();
                                         self.sync_midi_strip();
                                         self.push_live();
                                         self.st.set_status(format!("JAM reloaded {}", path.display()));
@@ -3156,6 +3185,16 @@ impl Render for DawView {
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
                 if !this.close_confirmation && this.cue_composer.is_some() {
                     this.handle_cue_key(ev, w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // Only while the field is on screen, or hidden text would swallow every key.
+                if !this.close_confirmation && this.ab_overlay.note_draft.is_some()
+                    && this.ab_overlay.preferences_open
+                    && this.st.workspace_view == WorkspaceView::StudioRoom
+                {
+                    this.handle_note_key(ev, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;

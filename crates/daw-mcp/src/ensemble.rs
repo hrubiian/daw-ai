@@ -1190,12 +1190,11 @@ pub fn follow_audio_take_project(
     let source_sha256 = daw_core::project::format::digest(&raw_bytes);
 
     let opts = daw_core::audio::transcribe::TranscribeOptions {
-        clip_start_sec: clip.start_sec,
         base_bpm: base.project.bpm,
         tempo_changes: base.tempo_changes.clone(),
         ..Default::default()
     };
-    let tr = daw_core::audio::transcribe::transcribe_audio_file(&resolved, 44_100, &opts, None)?;
+    let tr = daw_core::audio::transcribe::transcribe_audio_clip(clip, &resolved, 44_100, &opts, None)?;
 
     let tpb = base.ticks_per_bar().max(1);
     let sel_start = req.start_bar.saturating_mul(tpb);

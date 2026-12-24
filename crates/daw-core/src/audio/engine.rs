@@ -460,6 +460,8 @@ pub struct AudioEngine {
     open_params: StreamOpenParams,
     strip_meters: Vec<Arc<StripMeter>>,
     recovery_specs: Option<Vec<super::mixer::StripSpec>>,
+    recovered: bool,
+    last_fx_bypass: bool,
     last_tempo: f64,
     last_returns: Option<crate::project::Returns>,
     // Declared last: stream teardown stops the producer before worker shutdown.
@@ -632,7 +634,9 @@ impl AudioEngine {
         let callback_clock = Arc::clone(&clock);
 
         let mut scheduled = super::scheduling::EventQueue::new(4096);
-        let mut device_frame = 0u64;
+        // A reopened stream continues the shared clock. Restarting at 0 would leave
+        // the sequencer waiting for the clock to catch up with its next event.
+        let mut device_frame = clock.frame.load(std::sync::atomic::Ordering::Acquire);
         let stream_epoch = std::time::Instant::now();
         let cb_diag = Arc::clone(&stream_diag);
         let err_diag = Arc::clone(&stream_diag);
@@ -737,6 +741,8 @@ impl AudioEngine {
             open_params: open_params.clone(),
             strip_meters: Vec::new(),
             recovery_specs: None,
+            recovered: false,
+            last_fx_bypass: false,
             last_tempo: 120.0,
             last_returns: None,
         })
@@ -754,6 +760,12 @@ impl AudioEngine {
         let now_us = self.stream_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let thr_us = threshold.as_micros().min(u64::MAX as u128) as u64;
         self.stream_diag.is_stalled(now_us, thr_us)
+    }
+
+    /// True once after a recovery. The new mixer has its strips back, but the
+    /// caller owns the audio clips and CLAP plugins and must send them again.
+    pub fn take_recovered(&mut self) -> bool {
+        std::mem::take(&mut self.recovered)
     }
 
     fn clear_tracked_strip_keys(&self) {
@@ -819,6 +831,13 @@ impl AudioEngine {
             );
         }
 
+        let _ = enqueue_with_reserve(
+            &mut self.producer,
+            AudioEvent::SetFxBypass { bypassed: self.last_fx_bypass },
+            RING_CRITICAL_RESERVE,
+            Some(&self.stream_diag.dropped_events),
+        );
+        self.recovered = true;
         AUDIO_STREAM_RECOVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.stream_diag
             .stream_recoveries
@@ -864,7 +883,14 @@ impl AudioEngine {
             AudioEvent::SetReturns { returns } => {
                 self.last_returns = Some(returns.clone());
             }
-            _ => {}
+            AudioEvent::SetFxBypass { bypassed } => {
+                self.last_fx_bypass = *bypassed;
+            }
+            other => {
+                if let Some(specs) = &mut self.recovery_specs {
+                    keep_recovery_specs_current(specs, other);
+                }
+            }
         }
 
         // Silent-stall protection: if the host audio stream stopped firing callbacks
@@ -898,10 +924,46 @@ impl AudioEngine {
     }
 }
 
+/// Mix edits reach the strips directly, without a rebuild. Track them so a
+/// reopened device does not go back to the levels of the last rebuild.
+fn keep_recovery_specs_current(specs: &mut [super::mixer::StripSpec], event: &AudioEvent) {
+    let strip = match event {
+        AudioEvent::SetStripGain { strip, .. }
+        | AudioEvent::SetStripPan { strip, .. }
+        | AudioEvent::SetStripMute { strip, .. }
+        | AudioEvent::SetStripEffects { strip, .. } => usize::from(*strip),
+        _ => return,
+    };
+    let Some(spec) = specs.get_mut(strip) else { return };
+    match event {
+        AudioEvent::SetStripGain { gain, .. } => spec.gain = *gain,
+        AudioEvent::SetStripPan { pan, .. } => spec.pan = *pan,
+        AudioEvent::SetStripMute { muted, .. } => spec.muted = *muted,
+        AudioEvent::SetStripEffects { effects, .. } => spec.effects = effects.clone(),
+        _ => {}
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_keeps_mix_edits_made_after_the_strips_were_built() {
+        use super::*;
+        let mut specs = crate::audio::mixer::StripSpec::from_project(&crate::project::Project::default_project());
+        for event in [
+            AudioEvent::SetStripGain { strip: 1, gain: 0.25 },
+            AudioEvent::SetStripPan { strip: 1, pan: -0.5 },
+            AudioEvent::SetStripMute { strip: 1, muted: true },
+            AudioEvent::SetStripGain { strip: 200, gain: 0.1 },
+        ] {
+            keep_recovery_specs_current(&mut specs, &event);
+        }
+        assert_eq!((specs[1].gain, specs[1].pan, specs[1].muted), (0.25, -0.5, true));
+        assert!(!specs[0].muted);
+    }
+
     #[test]
     fn queue_saturation_is_measured() {
         use super::*;

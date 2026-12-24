@@ -143,7 +143,7 @@ fn main() -> Result<()> {
     ensure_asset_cwd();
 
     // Resolve assets the same way for the frontends, diagnostics and exports.
-    let sf2_path = PathBuf::from("assets/GeneralUser.sf2");
+    let sf2_path = daw_io::config::UserConfig::load().soundfont();
     let sf2_str = sf2_path.to_string_lossy().into_owned();
     let runtime_project = project_fmt::resolve_assets(
         &project,

@@ -135,6 +135,8 @@ struct AsyncClipCoordinator {
     sample_rate: u32,
     pending_gen: Option<u64>,
     deferred_ack: Option<(u64, Option<(u64, u64)>, AudioEvent)>,
+    /// The latest submitted set, to refill a reopened audio device.
+    specs: Vec<(u32, String)>,
 }
 
 impl AsyncClipCoordinator {
@@ -196,6 +198,7 @@ impl AsyncClipCoordinator {
             sample_rate,
             pending_gen: None,
             deferred_ack: None,
+            specs: Vec::new(),
         }
     }
 
@@ -214,6 +217,7 @@ impl AsyncClipCoordinator {
         let gen = self.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         // Any ack deferred for an older superseded load is now obsolete.
         self.deferred_ack = None;
+        self.specs.clone_from(&specs);
         if specs.is_empty() {
             self.pending_gen = None;
             return Some(AudioEvent::SetAudioClips { clips: Vec::new() });
@@ -229,6 +233,18 @@ impl AsyncClipCoordinator {
             sample_rate: self.sample_rate,
         });
         None
+    }
+
+    /// Decode the current set again for a reopened device, whose mixer starts
+    /// without clips. An ack still waiting for this set keeps waiting.
+    fn resubmit(&mut self, document_generation: u64, revision: u64, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+        if self.specs.is_empty() {
+            return;
+        }
+        let waiting = self.deferred_ack.take();
+        let _ = self.submit(document_generation, revision, self.specs.clone());
+        self.deferred_ack = waiting.zip(self.pending_gen).map(|((_, at, ack), gen)| (gen, at, ack));
     }
 
     /// Hold `AudioEvent::Applied` while an async clip load is pending so the
@@ -335,43 +351,43 @@ impl Host {
             let return_meters_engine = [Arc::clone(&return_meters[0]), Arc::clone(&return_meters[1])];
             let errors = engine_error.clone();
             let clock = audio_clock.clone();
+            let clip_clock = audio_clock.clone();
             thread::spawn(move || {
                 match daw_core::audio::AudioEngine::new_with_buffer(
                     &sf2_clone, Some(vis_buf_audio), Some((tap_target_audio, tap_buf_audio)),
                     master_meter_engine, return_meters_engine, clap_garbage_tx, clock, audio_buffer_frames,
                 ) {
                     Ok(mut engine) => {
-                        let out_sr = engine.sample_rate;
+                        let mut out_sr = engine.sample_rate;
                         sample_rate_clone.store(out_sr, Ordering::Relaxed);
                         let _ = audio_ready_tx.send(());
                         let mut relay = ClapRelayState::default();
                         let mut clip_loader = AsyncClipCoordinator::spawn(out_sr);
                         let mut doc_gen = 1u64;
                         let mut clip_rev = 0u64;
+                        let mut next_recovery = std::time::Instant::now();
                         loop {
-                            let first_ev = if relay.handles.is_empty() && !clip_loader.has_pending() {
-                                audio_ev_rx.recv().ok()
-                            } else {
-                                let wait = if relay.editor_host.has_open_editors()
-                                    || clip_loader.has_pending()
-                                {
-                                    Duration::from_millis(16)
-                                } else {
-                                    Duration::from_millis(100)
-                                };
-                                match audio_ev_rx.recv_timeout(wait) {
-                                    Ok(ev) => Some(ev),
-                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                                }
-                            };
-                            if relay.handles.is_empty()
-                                && !clip_loader.has_pending()
-                                && first_ev.is_none()
+                            // Always wake up: a stalled device stops the clock, so the
+                            // sequencer goes quiet and no event would run the watchdog.
+                            let wait = if relay.editor_host.has_open_editors()
+                                || clip_loader.has_pending()
                             {
-                                break;
+                                Duration::from_millis(16)
+                            } else {
+                                Duration::from_millis(100)
+                            };
+                            let first_ev = match audio_ev_rx.recv_timeout(wait) {
+                                Ok(ev) => Some(ev),
+                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                            };
+                            let now = std::time::Instant::now();
+                            if now >= next_recovery
+                                && engine.recover_if_stalled(Duration::from_millis(750)).is_err()
+                            {
+                                // An unplugged device cannot reopen yet; probe it calmly.
+                                next_recovery = now + Duration::from_secs(2);
                             }
-                            let _ = engine.recover_if_stalled(Duration::from_millis(750));
                             let mut batch = Vec::new();
                             if let Some(ev) = first_ev {
                                 batch.push(ev);
@@ -453,11 +469,25 @@ impl Host {
                                     other => engine.send(other),
                                 }
                             }
+                            // Recovery can also happen inside `engine.send`, so check after
+                            // the batch. The new mixer has no clips or plugins yet.
+                            if engine.take_recovered() {
+                                engine.schedule_at = None;
+                                out_sr = engine.sample_rate;
+                                sample_rate_clone.store(out_sr, Ordering::Relaxed);
+                                clip_rev = clip_rev.wrapping_add(1);
+                                clip_loader.resubmit(doc_gen, clip_rev, out_sr);
+                                relay.reload_all(out_sr, &mut engine, &errors, &clap_meta_tx, &clap_gui_update_tx);
+                            }
                             clip_loader.drain_ready(
                                 doc_gen,
                                 |sched, ev| {
+                                    let clips = matches!(ev, AudioEvent::SetAudioClips { .. });
                                     engine.schedule_at = sched;
                                     engine.send(ev);
+                                    if clips {
+                                        clip_clock.clip_sets.fetch_add(1, Ordering::AcqRel);
+                                    }
                                 },
                                 |err| {
                                     *errors.lock().unwrap() = Some(err);
@@ -1009,6 +1039,8 @@ struct ClapRelayState {
     trackers: std::collections::HashMap<String, ClapSyncTracker>,
     retiring: Retiring<daw_core::audio::clap::ClapHandle>,
     editor_host: crate::clap_window::ClapEditorHost,
+    /// The latest requested slots, to refill a reopened audio device.
+    specs: Vec<daw_core::audio::clap::ClapSlotSpec>,
 }
 
 impl ClapRelayState {
@@ -1041,6 +1073,32 @@ impl ClapRelayState {
         }
     }
 
+    /// Build every plugin again after the audio device was reopened: their
+    /// processors were dropped together with the old stream's mixer.
+    fn reload_all(
+        &mut self,
+        out_sr: u32,
+        engine: &mut daw_core::audio::AudioEngine,
+        errors: &Arc<Mutex<Option<String>>>,
+        clap_meta_tx: &Sender<daw_core::audio::clap::ClapSlotMeta>,
+        clap_gui_update_tx: &Sender<daw_core::audio::clap::ClapGuiUpdate>,
+    ) {
+        let uids: Vec<String> = self.handles.keys().cloned().collect();
+        for uid in uids {
+            self.sync_slot(&uid, clap_gui_update_tx);
+        }
+        self.editor_host.close_all(&mut self.handles);
+        self.handles.clear();
+        self.retiring = Retiring::default();
+        self.fps.clear();
+        self.params.clear();
+        self.trackers.clear();
+        let specs = std::mem::take(&mut self.specs);
+        if !specs.is_empty() {
+            self.load_instances(specs, out_sr, engine, errors, clap_meta_tx);
+        }
+    }
+
     fn load_instances(
         &mut self,
         specs: Vec<daw_core::audio::clap::ClapSlotSpec>,
@@ -1055,6 +1113,7 @@ impl ClapRelayState {
                 *error = None;
             }
         }
+        self.specs.clone_from(&specs);
         let now = std::time::Instant::now();
         let desired: std::collections::HashMap<String, daw_core::audio::clap::SlotFingerprint> = specs
             .iter()
@@ -1425,6 +1484,33 @@ mod clap_sync_tests {
         tracker.record_dirty(t0 + Duration::from_millis(700));
         assert!(!tracker.should_sync(t0 + Duration::from_millis(1200), true, true, false));
         assert!(tracker.should_sync(t0 + Duration::from_millis(1700), true, true, false));
+    }
+
+    #[test]
+    fn reopened_device_gets_its_clips_again_and_keeps_the_waiting_ack() {
+        let dir = std::env::temp_dir().join(format!("daw_io_resubmit_{}", crate::session::operation_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 24_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..240 { w.write_sample(1000i16).unwrap(); }
+        w.finalize().unwrap();
+
+        let mut coord = AsyncClipCoordinator::spawn(24_000);
+        assert!(coord.submit(1, 1, vec![(0, wav.to_string_lossy().into_owned())]).is_none());
+        let ack = AudioEvent::Applied { revision: 7, ack: Arc::new(AtomicU64::new(0)) };
+        assert!(coord.defer_or_forward_ack(None, ack).is_none());
+        coord.resubmit(1, 2, 48_000);
+
+        let mut adopted = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while coord.has_pending() && std::time::Instant::now() < deadline {
+            coord.drain_ready(1, |_, ev| adopted.push(ev), |e| panic!("{e}"));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(&adopted[..], [AudioEvent::SetAudioClips { clips }, AudioEvent::Applied { revision: 7, .. }]
+            if clips.len() == 1 && clips[0].1.len() > 400), "decoded once, at the new rate: {adopted:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

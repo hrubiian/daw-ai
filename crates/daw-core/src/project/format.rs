@@ -221,6 +221,9 @@ pub fn resolve_assets(project: &Project, base: &Path, legacy_root: &Path) -> Pro
         for c in &mut t.clap_fx {
             resolve(&mut c.path);
         }
+        if let Some(freeze) = &mut t.freeze {
+            resolve(&mut freeze.audio_path);
+        }
     }
     for c in &mut p.audio_clips {
         resolve(&mut c.path);

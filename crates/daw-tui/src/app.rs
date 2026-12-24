@@ -70,6 +70,8 @@ pub struct App {
     pub seq_tx:        Sender<SequencerCommand>,
     pub should_quit:   bool,
     pub pending_quit:  bool,
+    /// The last key was a Ctrl+Q whose save failed; the next one may discard.
+    pub quit_save_failed: bool,
     pub active_track:  usize,
     pub seq_row:       usize,
     pub seq_col:       usize,
@@ -177,6 +179,7 @@ impl App {
             seq_tx,
             should_quit: false,
             pending_quit: false,
+            quit_save_failed: false,
             active_track: 0,
             seq_row: 0,
             seq_col: 0,
@@ -734,16 +737,22 @@ impl App {
                 Err(e) => {
                     self.should_quit = false;
                     self.dialog_status = format!(
-                        "Save error: {e} (Ctrl+Shift+S Save As, Ctrl+Shift+Q discard)"
+                        "Save error: {e} (Ctrl+Q again: save as a new file, Ctrl+D: quit without saving)"
                     );
+                    self.quit_save_failed = true;
                 }
             }
         } else {
-            self.pending_quit = true;
-            self.should_quit = false;
-            self.dialog_buf = "project.daw.json".into();
-            self.dialog_mode = DialogMode::SaveAs;
+            self.ask_where_to_save_before_quitting();
         }
+    }
+
+    /// Open Save As and quit once it succeeds.
+    pub fn ask_where_to_save_before_quitting(&mut self) {
+        self.pending_quit = true;
+        self.should_quit = false;
+        self.dialog_buf = "project.daw.json".into();
+        self.dialog_mode = DialogMode::SaveAs;
     }
 
     /// Explicitly discard unsaved local edits and exit without saving.
@@ -1083,7 +1092,7 @@ impl App {
         } else {
             std::path::PathBuf::from(format!("{raw}.wav"))
         };
-        let sf2 = std::path::PathBuf::from("assets/GeneralUser.sf2");
+        let sf2 = daw_io::config::UserConfig::load().soundfont();
         if self.export_control.is_some() { return; }
         let project = self.session.as_ref().map(|s| s.runtime_project(&self.project)).unwrap_or_else(|| self.project.clone());
         let control = std::sync::Arc::new(daw_core::render_control::RenderControl::default());
@@ -1603,6 +1612,35 @@ mod tests {
         assert!(!app.pending_quit);
         assert_eq!(app.dialog_mode, DialogMode::None);
         assert!(app.project_path.is_none());
+    }
+
+    #[test]
+    fn quitting_without_saving_works_with_keys_every_terminal_sends() {
+        // Most terminals send Ctrl+Shift+Q as plain Ctrl+Q; Ctrl+D always arrives.
+        let mut untitled = make_app(Project::default_project().tracks);
+        untitled.project.project.bpm = 145.0;
+        crate::event::handle_key(&mut untitled, ctrl_key('q'));
+        crate::event::handle_key(&mut untitled, ctrl_key('d'));
+        assert!(untitled.should_quit && untitled.project_path.is_none());
+
+        // After a save conflict: Ctrl+D leaves, a second Ctrl+Q saves elsewhere.
+        for second in ['d', 'q'] {
+            let dir = TempDir::new(&format!("quit_{second}"));
+            let path = dir.path().join("song.daw.json");
+            let mut app = make_named_app(&path);
+            app.project.project.bpm = 140.0;
+            let mut external = daw_core::project::format::load(&path).unwrap();
+            external.project.bpm = 88.0;
+            daw_core::project::format::save(&external, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let tracks = app.project.tracks.len();
+            crate::event::handle_key(&mut app, ctrl_key('q'));
+            assert!(!app.should_quit);
+            crate::event::handle_key(&mut app, ctrl_key(second));
+            assert_eq!((app.should_quit, app.dialog_mode == DialogMode::SaveAs), (second == 'd', second == 'q'));
+            assert_eq!(app.project.tracks.len(), tracks);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

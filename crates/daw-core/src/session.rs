@@ -864,6 +864,9 @@ pub struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Project>,
     pub project_directory: Option<std::path::PathBuf>,
+    /// File name of the open song, once it has been saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_generation: Option<u64>,
     pub engine_status: String,
@@ -924,6 +927,7 @@ impl CachedReceipt {
             recent_edit: self.recent_edit.clone(),
             preview: self.preview.as_deref().cloned(),
             project_directory: self.project_directory.clone(),
+            project_file: None,
             document_generation: None,
             engine_status: self.engine_status.clone(),
             loading_audio_resources: self.loading_audio_resources,
@@ -1028,6 +1032,7 @@ impl Session {
             recent_edit: self.recent_edit.clone(),
             preview: None,
             project_directory: self.project_directory.clone(),
+            project_file: None,
             document_generation: None,
             engine_status: "pending".into(),
             loading_audio_resources: false,
@@ -2000,7 +2005,7 @@ mod tests {
     fn quickstart_cue_changes_only_the_second_bass_pass() {
         use crate::project::phrase::{capture_track_scheduled_events, ScheduledEventTuple};
         let p: Project = serde_json::from_str(include_str!("../../../examples/quickstart.daw.json")).unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../docs/studio-chat/rehearsal.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/rehearsal.json")).unwrap();
         let notes: Vec<Note> = serde_json::from_value(fixture["return"]["body"]["parts"][0]["notes"].clone()).unwrap();
         let cue = CueRequest {
             id: "b".into(), document_generation: Some(1), base_revision: 0, base_hash: String::new(),

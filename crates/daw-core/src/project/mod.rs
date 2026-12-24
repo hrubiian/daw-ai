@@ -929,6 +929,8 @@ impl StepRow {
     }
 }
 
+/// Loudest audio clip gain (linear), just above +12 dB.
+pub const MAX_AUDIO_CLIP_GAIN: f32 = 4.0;
 pub const MAX_CC_EVENTS: usize = 4096;
 pub const MAX_PITCH_BEND_EVENTS: usize = 4096;
 
@@ -2026,10 +2028,10 @@ impl Project {
         self.audio_clips.len() - 1
     }
 
-    /// Set a clip's linear gain (clamped 0..=4).
+    /// Set a clip's linear gain, clamped to 0..=[`MAX_AUDIO_CLIP_GAIN`].
     pub fn set_audio_clip_gain(&mut self, idx: usize, gain: f32) {
         if let Some(c) = self.audio_clips.get_mut(idx) {
-            c.gain = gain.clamp(0.0, 4.0);
+            c.gain = gain.clamp(0.0, MAX_AUDIO_CLIP_GAIN);
         }
     }
 
@@ -3138,6 +3140,16 @@ mod tests {
         assert_eq!(p.audio_clips[0].len_sec, 3.0);
         p.crop_audio_clip_end(0, 0.0);
         assert_eq!(p.audio_clips[0].len_sec, MIN_CLIP_SEC);
+    }
+
+    #[test]
+    fn loudest_settable_clip_gain_is_a_valid_project() {
+        let mut p = Project::default_project();
+        let track = p.add_track(TrackType::Audio);
+        let clip = p.add_audio_clip(&track, "take.wav", 0.0, 4.0);
+        p.set_audio_clip_gain(clip, 9.0);
+        assert!(p.audio_clips[clip].gain > 3.9, "+12 dB is reachable");
+        p.validate().unwrap();
     }
 
     #[test]

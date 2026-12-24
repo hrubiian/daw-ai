@@ -1197,32 +1197,6 @@ struct SetTrackSidechainArgs {
     source_track_id: Option<String>,
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-struct ScheduleBandEntryArgs {
-    id: String,
-    client_id: String,
-    label: String,
-    document_id: String,
-    document_generation: u64,
-    base_revision: u64,
-    transport_generation: u64,
-    eligible_boundaries: Vec<u32>,
-    #[serde(default)]
-    requires_pause: bool,
-    payload_hash: String,
-    variation_id: Option<String>,
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-struct SetHoldBandArgs {
-    hold: bool,
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-struct KeepLastHeardPassArgs {
-    operation_id: Option<String>,
-}
-
 fn convert_phrase_transform(arg: PhraseTransformArg) -> daw_core::project::phrase::PhraseTransform {
     match arg {
         PhraseTransformArg::ReplaceNotes { notes } => {
@@ -1856,34 +1830,6 @@ impl DawServer {
     #[tool(description = "Route or clear a track's sidechain compressor key source (L5), validating source existence and rejecting cycles.")]
     fn set_track_sidechain(&self, Parameters(a): Parameters<SetTrackSidechainArgs>) -> Result<CallToolResult, McpError> {
         reply(self.tools.set_track_sidechain(a.track_id, a.source_track_id))
-    }
-
-    #[tool(description = "Schedule a prepared band response for future eligible phrase boundaries (L1/SR12), bound to document generation, base revision, and transport generation. Never falls back to a file write on disconnect.")]
-    fn schedule_band_entry(&self, Parameters(a): Parameters<ScheduleBandEntryArgs>) -> Result<CallToolResult, McpError> {
-        let prop = daw_core::sequencer::engine::ScheduledProposal {
-            id: a.id,
-            client_id: a.client_id,
-            label: a.label,
-            document_id: a.document_id,
-            document_generation: a.document_generation,
-            base_revision: a.base_revision,
-            transport_generation: a.transport_generation,
-            eligible_boundaries: a.eligible_boundaries,
-            requires_pause: a.requires_pause,
-            payload_hash: a.payload_hash,
-            variation_id: a.variation_id,
-        };
-        reply(self.tools.schedule_band_entry(prop))
-    }
-
-    #[tool(description = "Toggle Studio Room Hold Band mode (SR12) to suspend future scheduled band entries without stopping playback.")]
-    fn set_hold_band(&self, Parameters(a): Parameters<SetHoldBandArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.set_hold_band(a.hold))
-    }
-
-    #[tool(description = "Commit the exact scheduled band pass last heard by the musician (SR12 Keep last pass) as one checked undoable edit.")]
-    fn keep_last_heard_pass(&self, Parameters(a): Parameters<KeepLastHeardPassArgs>) -> Result<CallToolResult, McpError> {
-        reply(self.tools.keep_last_heard_pass(a.operation_id))
     }
 
     #[tool(description = "List paginated musician choices (choice-*.json) and ratings (rating-*.json) scoped strictly to the current project or explicit render_ids, isolating multiple songs that share a directory and reporting malformed files without hiding valid entries.")]

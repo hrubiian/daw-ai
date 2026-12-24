@@ -680,6 +680,7 @@ fn changes_playback_resources(current: &Project, next: &Project) -> bool {
             a.id != b.id
                 || a.track_type != b.track_type
                 || a.tuning_cents != b.tuning_cents
+                || a.freeze != b.freeze
                 || !same_instrument
                 || a.clap_fx.len() != b.clap_fx.len()
                 || a.clap_fx
@@ -937,6 +938,7 @@ impl Service {
         }
         response.project_directory = Some(self.base.lock().unwrap().clone());
         response.document_generation = Some(document_generation);
+        response.project_file = self.project_file.lock().unwrap().clone();
         response.applied_revision = self.ack.load(Ordering::Acquire);
         response.loading_audio_resources =
             response.applied_revision < self.resources_pending_at.load(Ordering::Relaxed);
@@ -961,7 +963,7 @@ impl Service {
             }
             .to_owned(),
         );
-        response.live_clock = self.recording.poll_live_clock();
+        response.live_clock = self.recording.poll_live_clock(response.project.project.time_signature);
         if matches!(
             command,
             Command::Inspect | Command::ListCues | Command::Batch { .. } | Command::Undo | Command::Redo
@@ -1372,7 +1374,7 @@ impl Service {
                     self.populate_host_fields(&mut response, &request.command, current_gen);
                     return Ok((response, false));
                 }
-                if let Err(err) = self.check_audio_ready() {
+                if let Err(err) = self.check_audio_ready().and_then(|()| self.recording.check_input_armed()) {
                     response.error = Some(err);
                     self.populate_host_fields(&mut response, &request.command, current_gen);
                     return Ok((response, false));
@@ -1448,7 +1450,7 @@ impl Service {
                     self.populate_host_fields(&mut response, &request.command, current_gen);
                     return Ok((response, false));
                 }
-                if let Err(err) = self.check_audio_ready() {
+                if let Err(err) = self.check_audio_ready().and_then(|()| self.recording.check_input_armed()) {
                     let mut response = session.snapshot(&request.operation_id);
                     response.error = Some(err);
                     self.populate_host_fields(&mut response, &request.command, current_gen);
@@ -2136,7 +2138,8 @@ impl LiveSession {
 
     /// Poll and return the latest live guitar clock estimate from the armed audio input.
     pub fn live_clock(&self) -> Option<daw_core::session::LiveClockSnapshot> {
-        self.service.recording.poll_live_clock()
+        let time_signature = self.service.session.lock().ok()?.project.project.time_signature;
+        self.service.recording.poll_live_clock(time_signature)
     }
     pub fn inspect(&self) -> Result<Response> {
         self.service.execute(&Request {
@@ -3058,7 +3061,7 @@ mod tests {
     fn studio_rehearsal_requires_owner_and_matching_playback_before_keep() {
         use daw_core::project::phrase::{capture_track_scheduled_events, ScheduledEventTuple};
         let base: Project = serde_json::from_str(include_str!("../../../examples/quickstart.daw.json")).unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../docs/studio-chat/rehearsal.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../daw-core/tests/fixtures/rehearsal.json")).unwrap();
         let notes = serde_json::from_value(fixture["return"]["body"]["parts"][0]["notes"].clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("demo.json");
@@ -4618,6 +4621,11 @@ mod tests {
         let mut project = Project::default_project();
         let guitar_id = project.add_track(daw_core::project::TrackType::Audio);
         let (live, rx) = LiveSession::start_headless(project, None, socket.clone()).unwrap();
+        let (capture, _take_tx) = daw_core::audio::input::CaptureStream::synthetic(
+            48_000,
+            daw_core::audio::input::InputChannels::Mono(0),
+        );
+        live.recording().attach_synthetic_remote_for_test(capture.remote());
 
         let sched = call(
             &socket,
@@ -4933,6 +4941,39 @@ mod tests {
         assert_ne!(fe2_rev, fe_rev);
 
         drop(live);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_recording_without_an_armed_input_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("unarmed.sock");
+        let mut project = Project::default_project();
+        let track_id = project.add_track(daw_core::project::TrackType::Audio);
+        let (live, rx) = LiveSession::start_headless(project, None, socket.clone()).unwrap();
+        while rx.try_recv().is_ok() {}
+        let commands = [
+            Command::StartRecording { track_id: track_id.clone(), count_in_bars: 1 },
+            Command::ScheduledStartRecording {
+                edits: vec![Edit::Tempo { bpm: 144.0 }],
+                track_id,
+                target_device_frame: None,
+                count_in_bars: 0,
+            },
+        ];
+        for (i, command) in commands.into_iter().enumerate() {
+            let reply = call(&socket, &Request {
+                version: 1,
+                operation_id: format!("unarmed-{i}"),
+                expected_revision: Some(0),
+                expected_document_generation: Some(1),
+                command,
+            }).unwrap();
+            assert_eq!(reply.error.map(|e| e.code).as_deref(), Some("input_not_armed"));
+        }
+        assert!(rx.try_recv().is_err(), "the transport must not roll");
+        assert_eq!(live.inspect().unwrap().revision, 0, "backing edits must not be applied");
+        assert!(!live.recording().status().take_active);
     }
 
     #[cfg(unix)]

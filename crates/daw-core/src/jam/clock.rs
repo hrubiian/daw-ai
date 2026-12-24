@@ -74,6 +74,8 @@ pub struct LiveClockEstimator {
     onsets: VecDeque<Onset>,
     latest_frame: u64,
     hop_index: u64,
+    /// Quarter-note beats per bar of the song being played.
+    beats_per_bar: f64,
 }
 
 impl LiveClockEstimator {
@@ -94,7 +96,13 @@ impl LiveClockEstimator {
             onsets: VecDeque::with_capacity(64),
             latest_frame: 0,
             hop_index: 0,
+            beats_per_bar: 4.0,
         }
+    }
+
+    /// Set the song's meter, which decides how many beats lie between downbeats.
+    pub fn set_time_signature(&mut self, [numerator, denominator]: [u8; 2]) {
+        self.beats_per_bar = f64::from(numerator.max(1)) * 4.0 / f64::from(denominator.max(1));
     }
 
     pub fn push_samples(&mut self, samples: &[f32], start_frame: u64) {
@@ -142,7 +150,7 @@ impl LiveClockEstimator {
         ) else {
             return None;
         };
-        let bar_frames = period * 4.0;
+        let bar_frames = period * self.beats_per_bar;
         let k = ((now_frame as f64 - anchor) / bar_frames).ceil();
         let pred = anchor + k * bar_frames;
         Some(pred.max(0.0).round() as u64)
@@ -515,11 +523,14 @@ impl LiveClockEstimator {
             approx_anchor
         };
 
-        // Pick downbeat residue class mod 4 by mean accent energy; require a clear
+        // Bars like 7/8 end between quarter-note beats, so no beat class marks the downbeat.
+        let whole_beats = (self.beats_per_bar.fract() == 0.0).then_some(self.beats_per_bar as usize);
+        let bar_beats = whole_beats.unwrap_or(1).max(1);
+        // Pick the downbeat's place in the bar by mean accent energy; require a clear
         // accent margin over the earliest beat so hop-phase jitter on equal strums
         // stays anchored to beat 0.
-        let mut bar_accent_sum = [0.0f64; 4];
-        let mut bar_accent_count = [0usize; 4];
+        let mut bar_accent_sum = vec![0.0f64; bar_beats];
+        let mut bar_accent_count = vec![0usize; bar_beats];
         let mut near_e = 0usize;
         let mut near_and = 0usize;
         let mut near_swing = 0usize;
@@ -529,7 +540,7 @@ impl LiveClockEstimator {
             let d_q = f.min(1.0 - f);
             if d_q <= 0.14 {
                 let slot = u.round() as i64;
-                let r = slot.rem_euclid(4) as usize;
+                let r = slot.rem_euclid(bar_beats as i64) as usize;
                 bar_accent_sum[r] += o.strength as f64;
                 bar_accent_count[r] += 1;
             } else {
@@ -554,7 +565,7 @@ impl LiveClockEstimator {
         };
         let mut best_r = 0usize;
         let mut best_accent = mean_accent(0);
-        for r in 1..4 {
+        for r in 1..bar_beats {
             let acc = mean_accent(r);
             if acc > best_accent * 1.15 {
                 best_r = r;
@@ -590,7 +601,7 @@ impl LiveClockEstimator {
                 feel,
                 beat_count: best_beat_count,
             },
-            downbeat_anchor: Some(downbeat_anchor),
+            downbeat_anchor: whole_beats.map(|_| downbeat_anchor),
             period_frames: Some(sr * 60.0 / locked_bpm),
         }
     }
@@ -651,6 +662,27 @@ mod tests {
             beat += 1;
         }
         buf
+    }
+
+    #[test]
+    fn downbeat_follows_the_song_meter() {
+        let (sr, bpm) = (48_000u32, 120.0f64);
+        let beat = 24_000usize;
+        let first = 4_800usize;
+        let mut signal = vec![0.0f32; first + beat * 13];
+        for b in 0..12 {
+            add_strum(&mut signal, first + b * beat, sr, if b % 3 == 0 { 0.9 } else { 0.35 }, &[110.0, 220.0]);
+        }
+        let mut est = LiveClockEstimator::new(sr);
+        for (i, chunk) in signal.chunks(512).enumerate() { est.push_samples(chunk, (i * 512) as u64); }
+        assert!((est.estimate().bpm.unwrap() - bpm).abs() <= 1.0);
+        est.set_time_signature([3, 4]);
+        let now = (first + beat * 10) as u64;
+        let next = est.predict_next_downbeat_frame(now).unwrap();
+        assert!(next.abs_diff((first + beat * 12) as u64) < 2_400, "bar 5 starts at beat 12, got {next}");
+        // 7/8 bars do not line up with quarter-note beats: no guess is better.
+        est.set_time_signature([7, 8]);
+        assert_eq!(est.predict_next_downbeat_frame(now), None);
     }
 
     #[test]

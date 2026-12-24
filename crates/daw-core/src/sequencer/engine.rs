@@ -456,6 +456,8 @@ struct TrackState {
     mod_jobs: Vec<(u8, f32, Modulator)>,
     tuning_cents: f32,
     pitch_bend_range_semitones: u8,
+    /// Plays its freeze render as a clip. The slots only keep the song length.
+    frozen: bool,
 }
 
 /// Static base value (0..1) a modulator oscillates around, read from the track.
@@ -529,6 +531,8 @@ pub struct Sequencer {
     strip_state: Vec<(String, StripSpec)>,
     clap_state: Vec<ClapSlotSpec>,
     clip_state: Vec<(u32, String)>,
+    /// `AudioClock::clip_sets` at the last time clips were armed.
+    clip_sets_seen: u64,
 }
 
 impl Sequencer {
@@ -573,6 +577,7 @@ impl Sequencer {
             strip_state: Vec::new(),
             clap_state: Vec::new(),
             clip_state: Vec::new(),
+            clip_sets_seen: 0,
         }
     }
 
@@ -647,6 +652,7 @@ impl Sequencer {
             let frame = clock.horizon();
             self.next_sample = Some(frame as f64);
             self.event_frame = Some(frame);
+            self.clip_sets_seen = clock.clip_sets.load(Ordering::Acquire);
         }
     }
 
@@ -929,7 +935,7 @@ impl Sequencer {
             let slots = self.cue_preview.as_ref()
                 .filter(|p| p.started && p.track == *id)
                 .map_or(&ts.slots, |p| &p.slots);
-            if ts.muted { continue; }
+            if ts.muted || ts.frozen { continue; }
             let strip = ts.strip;
 
             // Release sustain pedal if a pattern clip using CC64 just ended.
@@ -1146,14 +1152,18 @@ impl Sequencer {
 
     /// Update scheduling while retaining voices/tails for unchanged instruments.
     /// Structural changes still rebuild strips because strip indices route audio.
-    fn apply_project(&mut self, project: Project, reset_tick: bool) {
+    fn apply_project(&mut self, mut project: Project, reset_tick: bool) {
         self.clear_cue_preview();
+        crate::audio::export::drop_unusable_freezes(&mut project);
         let specs = StripSpec::from_project(&project);
         let reusable = !reset_tick && self.strip_state.len() == specs.len()
             && self.strip_state.iter().zip(project.tracks.iter().zip(&specs)).all(|((id, old), (track, new))| {
                 id == &track.id && old.kind == new.kind && old.audio_track == new.audio_track
                     && old.clap_instrument == new.clap_instrument && old.clap_fx == new.clap_fx
                     && old.tuning_cents == new.tuning_cents
+                    && old.is_frozen == new.is_frozen
+                    && old.sidechain_source == new.sidechain_source
+                    && old.is_sidechain_source == new.is_sidechain_source
                     && new.clip_voice_capacity <= old.clip_voice_capacity
             });
         if reset_tick {
@@ -1211,6 +1221,17 @@ impl Sequencer {
         // is cheap when nothing plugin-related changed.
         self.load_clap_specs(slot_specs(&project));
 
+        // Compute the longest first-pattern length across all tracks (used for auto-loop mode)
+        let auto_loop_len: u32 = project.tracks.iter()
+            .flat_map(|t| t.patterns.first())
+            .filter_map(|pid| project.patterns.iter().find(|p| p.id() == pid))
+            .map(pattern_length_ticks)
+            .max()
+            .unwrap_or(self.ticks_per_bar);
+
+        // Determine arrangement mode
+        let has_arrangement = !project.arrangement.is_empty();
+
         let old_audio_jobs = std::mem::take(&mut self.audio_jobs);
         let mut clip_specs: Vec<(u32, String)> = Vec::new();
         for (ci, clip) in project.audio_clips.iter().enumerate() {
@@ -1218,6 +1239,7 @@ impl Sequencer {
             let start_tick = crate::musical_time::seconds_to_tick(self.bpm, &self.tempo_changes, clip.start_sec);
             let end_tick   = crate::musical_time::seconds_to_tick(self.bpm, &self.tempo_changes, clip.start_sec + clip.len_sec);
             let clip_id = ci as u32;
+            if project.tracks.get(usize::from(strip)).is_some_and(|t| t.freeze.is_some()) { continue; }
             self.audio_jobs.push(AudioClipJob {
                 clip_id, strip, start_tick, end_tick,
                 offset_sec: clip.offset_sec as f32,
@@ -1236,6 +1258,35 @@ impl Sequencer {
         // An audio track's whole-file `AudioFile` source plays once from t=0
         // through its strip — an implicit clip, exactly as the exporter does.
         for (i, track) in project.tracks.iter().enumerate() {
+            if let Some(fz) = &track.freeze {
+                // A freeze render plays the same way. Its effect tail outlasts the
+                // music, so the track's own content still sets the song length.
+                let skip = (fz.warmup_samples + fz.latency_samples) as f64 / f64::from(fz.sample_rate.max(1));
+                let len_sec = crate::audio::wav_duration_sec(std::path::Path::new(&fz.audio_path)).unwrap_or(0.0) - skip;
+                if len_sec <= 0.0 { continue; }
+                let whole_file = match &track.instrument {
+                    Instrument::AudioFile { path } if !path.is_empty() =>
+                        crate::audio::wav_duration_sec(std::path::Path::new(path)).ok(),
+                    _ => None,
+                };
+                let audio_end = project.audio_clips.iter().filter(|c| c.track == track.id)
+                    .map(|c| c.start_sec + c.len_sec)
+                    .chain(whole_file)
+                    .map(|sec| crate::musical_time::seconds_to_tick(self.bpm, &self.tempo_changes, sec))
+                    .max().unwrap_or(0);
+                let pattern_end = if has_arrangement {
+                    arranged_track_patterns(&project, &track.id).iter().map(|c| c.end).max().unwrap_or(0)
+                } else if track.patterns.is_empty() { 0 } else { auto_loop_len };
+                let clip_id = (project.audio_clips.len() + i) as u32;
+                self.audio_jobs.push(AudioClipJob {
+                    clip_id, strip: i as u8, start_tick: 0,
+                    end_tick: audio_end.max(pattern_end),
+                    offset_sec: skip as f32, len_sec: len_sec as f32, gain: 1.0,
+                    params: Default::default(),
+                });
+                clip_specs.push((clip_id, fz.audio_path.clone()));
+                continue;
+            }
             let Instrument::AudioFile { path } = &track.instrument else { continue };
             if path.is_empty() { continue; }
             let Ok(len_sec) = crate::audio::wav_duration_sec(std::path::Path::new(path)) else { continue };
@@ -1256,16 +1307,6 @@ impl Sequencer {
             self.arm_audio_clips_at_playhead();
         }
 
-        // Compute the longest first-pattern length across all tracks (used for auto-loop mode)
-        let auto_loop_len: u32 = project.tracks.iter()
-            .flat_map(|t| t.patterns.first())
-            .filter_map(|pid| project.patterns.iter().find(|p| p.id() == pid))
-            .map(pattern_length_ticks)
-            .max()
-            .unwrap_or(self.ticks_per_bar);
-
-        // Determine arrangement mode
-        let has_arrangement = !project.arrangement.is_empty();
         // Share read-only pattern indices across repeated placements on the same strip.
         let mut index_cache: std::collections::HashMap<(String, u8), Arc<PatternEventIndex>> =
             std::collections::HashMap::new();
@@ -1285,9 +1326,11 @@ impl Sequencer {
                     is_sampler: false,
                     gated: Vec::new(),
                     // Audio strips have no synth: only mixer-level destinations apply.
-                    mod_jobs: mixer_mod_jobs(track),
+                    // A freeze render already contains its track's modulation.
+                    mod_jobs: if track.freeze.is_some() { Vec::new() } else { mixer_mod_jobs(track) },
                     tuning_cents: track.tuning_cents,
                     pitch_bend_range_semitones: track.pitch_bend_range_semitones,
+                    frozen: track.freeze.is_some(),
                 }));
                 continue;
             }
@@ -1344,7 +1387,9 @@ impl Sequencer {
             // Synth-less strips (sampler, CLAP, SFZ) take mixer-level
             // destinations; SoundFont strips also take resonance as a CC.
             let synthless = is_sampler || matches!(track.instrument, Instrument::Clap(_) | Instrument::Sfz { .. });
-            let mod_jobs = if synthless {
+            let mod_jobs = if track.freeze.is_some() {
+                Vec::new()
+            } else if synthless {
                 mixer_mod_jobs(track)
             } else {
                 track.modulators.iter()
@@ -1366,6 +1411,7 @@ impl Sequencer {
                 mod_jobs,
                 tuning_cents: track.tuning_cents,
                 pitch_bend_range_semitones: track.pitch_bend_range_semitones,
+                frozen: track.freeze.is_some(),
             }));
         }
 
@@ -1404,6 +1450,16 @@ impl Sequencer {
                 if sample_rate > 0 {
                     let horizon = clock.horizon();
                     let mut frame = self.next_sample.unwrap_or(horizon as f64);
+                    // Clip audio decodes in the background. Clips triggered before
+                    // it arrived were silent, so start them again at the playhead.
+                    let clip_sets = clock.clip_sets.load(Ordering::Acquire);
+                    if clip_sets != self.clip_sets_seen {
+                        self.clip_sets_seen = clip_sets;
+                        if self.count_in == 0 {
+                            self.event_frame = Some(frame.round() as u64);
+                            self.arm_audio_clips_at_playhead();
+                        }
+                    }
                     // Bound catch-up work so commands remain responsive on overload.
                     for _ in 0..64 {
                         if frame.round() as u64 > horizon { break; }
@@ -1724,6 +1780,102 @@ mod tests {
             AudioEvent::TriggerAudioClip { strip: s, offset_sec, .. } if s == strip && offset_sec == 0.0)),
             "starts at tick 0 on the track's strip");
         std::fs::remove_file(&wav).ok();
+    }
+
+    fn frozen_project(dir: &std::path::Path) -> Project {
+        let wav = dir.join("frozen.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 8000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..8000 * 2 * 10 { w.write_sample(1000i16).unwrap(); }
+        w.finalize().unwrap();
+        let mut p = Project::default_project();
+        let id = p.tracks[0].id.clone();
+        p.tracks[0].freeze = Some(crate::project::TrackFreezeState {
+            audio_path: wav.to_string_lossy().into_owned(),
+            audio_sha256: String::new(),
+            source_hash: crate::audio::export::compute_track_freeze_source_hash(&p, &id).unwrap(),
+            asset_fingerprints: Vec::new(),
+            sample_rate: 8000, warmup_samples: 0, tail_samples: 0, latency_samples: 0, total_frames: 80_000,
+        });
+        p
+    }
+
+    #[test]
+    fn frozen_track_plays_its_render_and_keeps_the_song_length() {
+        let dir = std::env::temp_dir().join(format!("daw_seq_frozen_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frozen = frozen_project(&dir);
+        let mut thawed = frozen.clone();
+        thawed.tracks[0].freeze = None;
+
+        let (mut plain, _, _plain_rx) = make_sequencer();
+        plain.load_project(thawed);
+        let (mut seq, _, rx) = make_sequencer();
+        seq.load_project(frozen.clone());
+        let path = frozen.tracks[0].freeze.as_ref().unwrap().audio_path.clone();
+        assert!(rx.try_iter().any(|e| matches!(e, AudioEvent::LoadAudioClips { specs }
+            if specs.iter().any(|(_, p)| *p == path))), "the frozen WAV is loaded");
+        seq.fire_tick();
+        let fired: Vec<_> = rx.try_iter().collect();
+        assert!(fired.iter().any(|e| matches!(e, AudioEvent::TriggerAudioClip { strip: 0, .. })), "{fired:?}");
+        assert!(!fired.iter().any(|e| matches!(e,
+            AudioEvent::NoteOn { strip: 0, .. } | AudioEvent::TriggerSample { strip: 0, .. })),
+            "the render replaces the notes");
+        // The 10 s render outlasts the song; its tail must not move the loop point.
+        assert_eq!(seq.song_length_ticks(), plain.song_length_ticks());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn outdated_freeze_plays_the_edited_track_instead() {
+        let dir = std::env::temp_dir().join(format!("daw_seq_stale_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = frozen_project(&dir);
+        project.tracks[0].effects.drive = 0.7;
+        let (mut seq, _, rx) = make_sequencer();
+        seq.load_project(project);
+        assert!(rx.try_iter().any(|e| matches!(e, AudioEvent::LoadStrips { specs } if !specs[0].is_frozen)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn changing_a_sidechain_rebuilds_the_strips() {
+        let (mut seq, _, rx) = make_sequencer();
+        let mut project = Project::default_project();
+        seq.load_project(project.clone());
+        rx.try_iter().for_each(drop);
+        let (key, target) = (project.tracks[0].id.clone(), project.tracks[1].id.clone());
+        for source in [Some(key), None] {
+            let want = source.is_some().then_some(0);
+            project.set_track_sidechain(&target, source).unwrap();
+            seq.apply_project(project.clone(), false);
+            assert!(rx.try_iter().any(|e| matches!(e, AudioEvent::LoadStrips { specs }
+                if specs[1].sidechain_source == want && specs[0].is_sidechain_source == want.is_some())));
+        }
+    }
+
+    #[test]
+    fn newly_loaded_clips_start_mid_clip_while_playing() {
+        let (mut seq, _, rx) = make_sequencer();
+        let clock = Arc::new(crate::audio::scheduling::AudioClock::default());
+        clock.sample_rate.store(48_000, Ordering::Release);
+        seq.audio_clock = Some(clock.clone());
+        let mut project = Project::default_project();
+        let track = project.add_track(TrackType::Audio);
+        project.add_audio_clip(&track, "fixture.wav", 0., 8.);
+        seq.load_project(project);
+        seq.playing = true;
+        seq.tick = 200;
+        seq.advance_audio_clock();
+        rx.try_iter().for_each(drop);
+        // The relay finished decoding (or refilled a reopened device).
+        clock.clip_sets.fetch_add(1, Ordering::AcqRel);
+        seq.advance_audio_clock();
+        let armed = |rx: &crossbeam_channel::Receiver<AudioEvent>| rx.try_iter().filter(|e| matches!(e,
+            AudioEvent::Scheduled(s) if matches!(s.event, AudioEvent::TriggerAudioClip { offset_sec, .. } if offset_sec > 0.4))).count();
+        assert_eq!(armed(&rx), 1);
+        seq.advance_audio_clock();
+        assert_eq!(armed(&rx), 0, "only once per clip set");
     }
 
     #[test]

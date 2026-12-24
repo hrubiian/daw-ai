@@ -122,6 +122,16 @@ pub fn config_path() -> PathBuf {
 }
 
 impl UserConfig {
+    /// The SoundFont to load at startup: the one chosen in Settings while its
+    /// file exists, otherwise the bundled default.
+    pub fn soundfont(&self) -> PathBuf {
+        self.soundfont_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("assets/GeneralUser.sf2"))
+    }
+
     pub fn guitar_input(&self) -> GuitarInput {
         self.guitar.input.clone().unwrap_or_else(|| GuitarInput {
             device: self.input_device.clone(),
@@ -158,6 +168,18 @@ impl UserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chosen_soundfont_is_used_while_it_exists() {
+        let file = std::env::temp_dir().join(format!("daw_font_{}.sf2", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let mut cfg = UserConfig::default();
+        assert_eq!(cfg.soundfont(), PathBuf::from("assets/GeneralUser.sf2"));
+        cfg.soundfont_path = Some(file.to_string_lossy().into_owned());
+        assert_eq!(cfg.soundfont(), file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(cfg.soundfont(), PathBuf::from("assets/GeneralUser.sf2"), "a moved font must not silence the app");
+    }
 
     #[test]
     fn round_trip_and_missing_file_defaults() {

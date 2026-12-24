@@ -693,9 +693,12 @@ impl VolumeAutomationRecorder {
             if rec.is_empty() {
                 continue;
             }
+            // A track armed after the pass started has no snapshot; its curve
+            // has not changed since, because gestures only commit here.
             let existing = self
                 .pre_pass_curves
                 .get(&tid)
+                .or_else(|| project.tracks.iter().find(|t| t.id == tid).map(|t| &t.volume_automation))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let merged = Self::build_merged_curve(existing, rec, self.punch_window)?;
@@ -946,6 +949,22 @@ mod tests {
             "loop seam must emit center pitch-bend reset: {:?}",
             t2.pitch_bends
         );
+    }
+
+    #[test]
+    fn arming_a_track_during_a_pass_keeps_its_existing_curve() {
+        let mut p = Project::default_project();
+        let curve = vec![VolumePoint { tick: 0, gain: 0.2 }, VolumePoint { tick: 9600, gain: 0.9 }];
+        p.set_volume_automation("t2", curve.clone()).unwrap();
+        let mut rec = VolumeAutomationRecorder::new();
+        rec.arm("t1");
+        rec.start_pass(&p, None);
+        rec.arm("t2");
+        assert!(rec.record_fader("t2", 1000, 0.5));
+        rec.commit_pass(&mut p).unwrap();
+        let points = &p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation;
+        assert_eq!((points.first(), points.last()), (curve.first(), curve.last()), "{points:?}");
+        assert!(points.iter().any(|pt| pt.tick == 1000 && pt.gain == 0.5));
     }
 
     #[test]

@@ -13,6 +13,9 @@ pub struct AudioClock {
     pub sample_rate: AtomicU32,
     pub quantum: AtomicU32,
     pub generation: AtomicU64,
+    /// Counts clip sets handed to the mixer. Decoding is asynchronous, so the
+    /// sequencer starts clips under the playhead again once their audio exists.
+    pub clip_sets: AtomicU64,
 }
 impl AudioClock {
     pub fn horizon(&self) -> u64 {

@@ -26,7 +26,7 @@ project files.
 | `^Shift+S` | Save As — always prompt for filename |
 | `^E` | Export mix to WAV (prompts for output filename) |
 | `^R` | Start / stop audio recording on selected track |
-| `^Q` | Quit (auto-saves) |
+| `^Q` | Quit (auto-saves). An unsaved song asks for a filename first; `^D` there quits without saving |
 
 ### Tracks tab (`1`)
 

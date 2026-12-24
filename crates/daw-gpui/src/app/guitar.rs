@@ -173,8 +173,9 @@ impl DawView {
 
     fn pick_cabinet_ir_for(&mut self, secondary: bool) {
         let slot = self.ir_pick.clone();
+        let dialog = self.asset_dialog();
         std::thread::spawn(move || {
-            if let Some(f) = rfd::FileDialog::new()
+            if let Some(f) = dialog
                 .add_filter("Impulse response (WAV)", &["wav"])
                 .pick_file()
             {

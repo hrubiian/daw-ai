@@ -924,7 +924,7 @@ impl SettingsWindow {
                     .config
                     .soundfont_path
                     .clone()
-                    .unwrap_or_else(|| owner.sf2_path.clone()),
+                    .unwrap_or_else(|| "assets/GeneralUser.sf2 (bundled default)".into()),
                 owner
                     .config
                     .assets_dir
@@ -972,10 +972,9 @@ impl SettingsWindow {
                                 {
                                     let path_str = file.display().to_string();
                                     this.update_owner(cx, |owner, _| {
-                                        owner.config.soundfont_path = Some(path_str.clone());
-                                        owner.sf2_path = path_str;
+                                        owner.config.soundfont_path = Some(path_str);
                                         let _ = owner.config.save();
-                                        owner.st.set_status("Default SoundFont updated (takes effect on restart or new tracks)");
+                                        owner.st.set_status("Default SoundFont saved. Restart daw-ai to use it.");
                                     });
                                 }
                             })),
@@ -986,8 +985,8 @@ impl SettingsWindow {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.update_owner(cx, |owner, _| {
                                     owner.config.soundfont_path = None;
-                                    owner.sf2_path = "assets/GeneralUser.sf2".into();
                                     let _ = owner.config.save();
+                                    owner.st.set_status("Default SoundFont reset. Restart daw-ai to use it.");
                                 });
                             })),
                     ),

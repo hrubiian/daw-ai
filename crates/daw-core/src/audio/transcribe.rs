@@ -7,7 +7,7 @@
 
 use crate::audio::sample_file::load_sample_stereo;
 use crate::musical_time::{seconds_to_tick_f64, TempoPoint};
-use crate::project::{ArrangementSlot, Note, Pattern, PianoRollPattern, Project, TrackType};
+use crate::project::{ArrangementSlot, AudioClip, Note, Pattern, PianoRollPattern, Project, TrackType};
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -38,7 +38,7 @@ pub struct UncertainRegion {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptionResult {
     pub notes: Vec<TranscribedNote>,
-    /// Detected attack times in seconds relative to buffer start (used by SR11 rhythm-only mode).
+    /// Detected attack times in timeline seconds from the clip start (used by SR11 rhythm-only mode).
     pub onsets_sec: Vec<f64>,
     pub uncertain_regions: Vec<UncertainRegion>,
     /// Aggregate monophonic pitch reliability (`0.0..=1.0`).
@@ -60,6 +60,8 @@ pub struct TranscribeOptions {
     pub max_pitch: u8,
     /// RMS silence threshold in linear amplitude (default ~ -40 dBFS = 0.01).
     pub silence_rms: f32,
+    /// Timeline seconds per second of audio (below 1 for a sped-up clip).
+    pub time_scale: f64,
 }
 
 impl Default for TranscribeOptions {
@@ -71,6 +73,7 @@ impl Default for TranscribeOptions {
             min_pitch: 36,
             max_pitch: 96,
             silence_rms: 0.01,
+            time_scale: 1.0,
         }
     }
 }
@@ -95,6 +98,45 @@ pub fn transcribe_audio_file(
     let (l, r) = load_sample_stereo(path, sample_rate)?;
     let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
     transcribe_mono_samples(&mono, sample_rate, opts, cancel)
+}
+
+/// Transcribe the part of `clip` that is audible on the timeline: its crop,
+/// speed and direction are applied, and notes land where the clip plays them.
+pub fn transcribe_audio_clip(
+    clip: &AudioClip,
+    path: &Path,
+    sample_rate: u32,
+    opts: &TranscribeOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<TranscriptionResult> {
+    let (l, r) = load_sample_stereo(path, sample_rate)?;
+    let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
+    transcribe_clip_samples(clip, &mono, sample_rate, opts, cancel)
+}
+
+fn transcribe_clip_samples(
+    clip: &AudioClip,
+    source: &[f32],
+    sample_rate: u32,
+    opts: &TranscribeOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<TranscriptionResult> {
+    let sr = f64::from(sample_rate);
+    let rate = f64::from(clip.effective_rate());
+    let start = ((clip.offset_sec.max(0.0) * sr) as usize).min(source.len());
+    let span = (clip.len_sec.max(0.0) * rate * sr).round() as usize;
+    let mut heard = source[start..start.saturating_add(span).min(source.len())].to_vec();
+    if clip.reversed {
+        heard.reverse();
+    }
+    let mut opts = TranscribeOptions { clip_start_sec: clip.start_sec, ..opts.clone() };
+    if clip.preserve_pitch {
+        opts.time_scale /= rate;
+        transcribe_mono_samples(&heard, sample_rate, &opts, cancel)
+    } else {
+        // Tape speed changes time and pitch together, like a different sample rate.
+        transcribe_mono_samples(&heard, ((sr * rate).round() as u32).max(8_000), &opts, cancel)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -248,7 +290,7 @@ pub fn transcribe_mono_samples(
         }
         let slice = &samples[pos..pos + win_len];
         let rms = (slice.iter().map(|&s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
-        let time_sec = pos as f64 / sr;
+        let time_sec = pos as f64 / sr * opts.time_scale;
         if rms < opts.silence_rms {
             frames.push(FrameAnalysis {
                 time_sec,
@@ -388,7 +430,7 @@ pub fn transcribe_mono_samples(
         }
         let span_frames = &frames[sp.start_idx..sp.end_idx];
         let start_sec = span_frames.first().unwrap().time_sec;
-        let end_sec = span_frames.last().unwrap().time_sec + (hop_len as f64 / sr);
+        let end_sec = span_frames.last().unwrap().time_sec + (hop_len as f64 / sr * opts.time_scale);
         if end_sec - start_sec < 0.03 {
             continue; // ignore sub-30ms click
         }
@@ -553,6 +595,34 @@ mod tests {
                 amp * env * (TAU * hz * t).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn clip_transcription_hears_what_the_timeline_plays() {
+        let sr = 44_100u32;
+        // 1 s of C5, then 1 s of A4.
+        let mut source = synth_tone(sr, 1.0, 523.25, 0.6);
+        source.extend(synth_tone(sr, 1.0, 440.0, 0.6));
+        let opts = TranscribeOptions::default();
+        let run = |clip: &AudioClip| -> Vec<(u8, f64)> {
+            let result = transcribe_clip_samples(clip, &source, sr, &opts, None).unwrap();
+            result.notes.iter().map(|n| (n.note.pitch, f64::from(n.note.tick) / 240.0)).collect()
+        };
+        let near = |got: &[(u8, f64)], want: &[(u8, f64)]| {
+            assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(g.0 == w.0 && (g.1 - w.1).abs() < 0.08, "{got:?} vs {want:?}");
+            }
+        };
+        let clip = AudioClip { start_sec: 4.0, offset_sec: 1.0, len_sec: 1.0, ..Default::default() };
+        near(&run(&clip), &[(69, 4.0)]);
+        let whole = AudioClip { start_sec: 4.0, len_sec: 2.0, ..Default::default() };
+        near(&run(&whole), &[(72, 4.0), (69, 5.0)]);
+        near(&run(&AudioClip { reversed: true, ..whole.clone() }), &[(69, 4.0), (72, 5.0)]);
+        // Twice as fast: half the time, and an octave up unless pitch is preserved.
+        let fast = AudioClip { len_sec: 1.0, playback_rate: 2.0, preserve_pitch: true, ..whole };
+        near(&run(&fast), &[(72, 4.0), (69, 4.5)]);
+        near(&run(&AudioClip { preserve_pitch: false, ..fast }), &[(84, 4.0), (81, 4.5)]);
     }
 
     #[test]

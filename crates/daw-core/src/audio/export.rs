@@ -181,6 +181,11 @@ where
     project.validate()?;
     control.check()?;
     if let Some((start, end)) = range { anyhow::ensure!(start < end, "render range must have start < end"); }
+    let mut playable = std::borrow::Cow::Borrowed(project);
+    if project.tracks.iter().any(|t| t.freeze.is_some()) {
+        drop_unusable_freezes(playable.to_mut());
+    }
+    let project: &Project = &playable;
     let bpm   = project.project.bpm;
     let ts    = project.project.time_signature;
     let tempo_changes = &project.tempo_changes;
@@ -505,7 +510,8 @@ where
     // ── LFO modulation jobs: (strip, cc, base value 0..1, modulator) ──────────
     let mut mod_jobs: Vec<(u8, u8, f32, crate::project::Modulator)> = Vec::new();
     for (i, track) in project.tracks.iter().enumerate() {
-        if solo.is_some_and(|index| index != i) { continue; }
+        // A freeze render already contains its track's modulation.
+        if solo.is_some_and(|index| index != i) || track.freeze.is_some() { continue; }
         // Same split as the live sequencer: synth-less strips take the
         // mixer-level destinations, SoundFont strips also take resonance.
         let synthless = track.track_type == TrackType::Audio
@@ -1239,6 +1245,69 @@ fn resolve_freeze_path(raw: &str, base_dir: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Where a track's freeze render is written. Track ids come from the project
+/// file, so only filename-safe characters survive. The source hash (which covers
+/// the id) keeps every render in its own file: undo can return to an earlier one.
+pub fn freeze_wav_path(base_dir: &Path, track_id: &str, source_hash: &str) -> std::path::PathBuf {
+    let safe = |s: &str, max: usize| -> String {
+        s.chars()
+            .take(max)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect()
+    };
+    base_dir
+        .join(".daw-freeze")
+        .join(format!("{}-{}.wav", safe(track_id, 64), safe(source_hash, 12)))
+}
+
+/// Keep only the file name of asset paths. Resolving a project for playback
+/// makes its paths absolute, which must not look like an edit; the asset
+/// contents are covered by `asset_fingerprints`.
+fn strip_asset_dirs(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map {
+                match v {
+                    serde_json::Value::String(path) if key == "path" || key == "soundfont" => {
+                        if let Some(name) = Path::new(path.as_str()).file_name() {
+                            *path = name.to_string_lossy().into_owned();
+                        }
+                    }
+                    other => strip_asset_dirs(other),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_asset_dirs),
+        _ => {}
+    }
+}
+
+/// True while a frozen track's render still matches its editable source.
+pub fn freeze_is_current(project: &Project, track: &crate::project::Track) -> bool {
+    track.freeze.as_ref().is_some_and(|fz| {
+        compute_track_freeze_source_hash(project, &track.id).is_ok_and(|hash| hash == fz.source_hash)
+    })
+}
+
+/// On a runtime project (asset paths resolved), clear freezes that cannot be
+/// played: the render is unreadable, or its source was edited afterwards.
+/// Playback and export then use the editable track instead of the old audio.
+pub fn drop_unusable_freezes(project: &mut Project) {
+    let unusable: Vec<usize> = project
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.freeze.as_ref().is_some_and(|fz| super::wav_duration_sec(Path::new(&fz.audio_path)).is_err())
+                || (t.freeze.is_some() && !freeze_is_current(project, t))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for i in unusable {
+        project.tracks[i].freeze = None;
+    }
+}
+
 /// L2/L3/L5 · Compute a deterministic hash of all inputs that affect a track's
 /// pre-fader / post-insert render (instrument, patterns, arrangement, audio clips,
 /// built-in inserts excluding sends/fader/pan, CLAP FX, tempo/swing, and its
@@ -1290,7 +1359,7 @@ fn compute_track_freeze_source_hash_inner(
         None
     };
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "track_id": tr.id,
         "track_type": tr.track_type,
         "instrument": tr.instrument,
@@ -1309,6 +1378,7 @@ fn compute_track_freeze_source_hash_inner(
         "sidechain_source": tr.sidechain_source,
         "sidechain_source_hash": sc_hash,
     });
+    strip_asset_dirs(&mut payload);
     let bytes = serde_json::to_vec(&payload)?;
     Ok(crate::project::format::digest(&bytes))
 }
@@ -1674,6 +1744,22 @@ mod l2_l3_freeze_tests {
         p.tracks[0].effects.reverb = 0.6;
         assert_eq!(check_track_freeze_validity(&p, "t1", &dir), FreezeValidity::Valid);
 
+        // 7b. Resolving paths for playback does not make a freeze look outdated.
+        let mut relative = p.clone();
+        if let crate::project::Instrument::Sampler { pads } = &mut relative.tracks[0].instrument { pads[0].path = "imp.wav".into(); }
+        assert_eq!(compute_track_freeze_source_hash(&relative, "t1").unwrap(), compute_track_freeze_source_hash(&p, "t1").unwrap());
+        let state = relative.tracks[0].freeze.as_mut().unwrap();
+        state.audio_path = "freeze_t1.wav".into();
+        let resolved = crate::project::format::resolve_assets(&relative, &dir, &dir);
+        assert_eq!(resolved.tracks[0].freeze.as_ref().unwrap().audio_path, fz_wav.to_string_lossy());
+
+        // 7c. An edited source exports the edit, not the old render.
+        let mut edited = p.clone();
+        let crate::project::Pattern::PianoRoll(pr) = &mut edited.patterns[0] else { panic!() };
+        pr.notes.clear();
+        let (silent, _) = render_project_samples(&edited, Path::new("/missing.sf2"), false).unwrap();
+        assert!(silent.iter().all(|s| s.abs() < 1e-6), "outdated freeze must not reach the export");
+
         // 8. Save & reopen preserves freeze state + editable source instrument/patterns.
         let song_path = dir.join("frozen_song.daw.json");
         crate::project::format::save(&p, &song_path).unwrap();
@@ -1690,6 +1776,12 @@ mod l2_l3_freeze_tests {
         // 10. Thaw restores full editable track cleanly!
         assert!(thaw_track(&mut reopened, "t1").unwrap());
         assert_eq!(check_track_freeze_validity(&reopened, "t1", &dir), FreezeValidity::NotFrozen);
+
+        // 10b. Render files stay inside the project whatever the track id says, and
+        // a new source gets a new file so undo and the clip loader never see swapped audio.
+        let safe = freeze_wav_path(&dir, "x/../../../escaped", "0123456789abcdef");
+        assert_eq!(safe.parent().unwrap(), dir.join(".daw-freeze"));
+        assert_ne!(safe, freeze_wav_path(&dir, "x/../../../escaped", "fedcba9876543210"));
 
         // 11. L5: Changing a sidechain source invalidates a dependent freeze!
         let mut sc_proj = Project::default_project();
