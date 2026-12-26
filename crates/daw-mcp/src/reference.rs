@@ -29,7 +29,7 @@ pub fn detect_measured_onsets_sec(interleaved: &[f32], sr: u32) -> Vec<f64> {
     let mut energies = Vec::with_capacity(frames / hop);
     for chunk in interleaved.chunks_exact(hop * 2) {
         let mut sum = 0.0f64;
-        for pair in chunk.chunks_exact(2) {
+        for pair in chunk.as_chunks::<2>().0 {
             let m = 0.5 * (f64::from(pair[0]) + f64::from(pair[1]));
             sum += m * m;
         }
@@ -266,7 +266,7 @@ fn split_lr(interleaved: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let n = interleaved.len() / 2;
     let mut l = Vec::with_capacity(n);
     let mut r = Vec::with_capacity(n);
-    for pair in interleaved.chunks_exact(2) {
+    for pair in interleaved.as_chunks::<2>().0 {
         l.push(pair[0]);
         r.push(pair[1]);
     }

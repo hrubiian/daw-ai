@@ -364,14 +364,12 @@ fn parse_mix_command(norm: &str, state: &JamShadowState) -> Option<Tier0Action> 
         .or_else(|| norm.strip_prefix("turn up "))
     {
         (true, t)
-    } else if let Some(t) = norm
-        .strip_prefix("quieter ")
-        .or_else(|| norm.strip_prefix("softer ")
-        .or_else(|| norm.strip_prefix("turn down ")))
-    {
-        (false, t)
     } else {
-        return None;
+        let t = norm
+            .strip_prefix("quieter ")
+            .or_else(|| norm.strip_prefix("softer "))
+            .or_else(|| norm.strip_prefix("turn down "))?;
+        (false, t)
     };
     let (id, cur_vol) = resolve_role(target, state)?;
     let next_vol = if up {

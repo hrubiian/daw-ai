@@ -62,7 +62,7 @@ without a Rust toolchain, build a package:
 
 ```bash
 packaging/build-deb.sh
-sudo apt install ./target/debian/daw-ai_0.2.4_amd64.deb
+sudo apt install ./target/debian/daw-ai_0.2.5_amd64.deb
 ```
 
 The package is about 8 MB (27 MB installed). It provides the same launcher,

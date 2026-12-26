@@ -2338,7 +2338,7 @@ mod tests {
         assert_eq!(cons.occupied_len(), 15);
         let mut drained = vec![0.0f32; 15];
         assert_eq!(cons.pop_slice(&mut drained), 15);
-        for frame in drained.chunks_exact(3) {
+        for frame in drained.as_chunks::<3>().0 {
             assert_eq!(frame, &[0.1, 0.2, 0.3], "channels must never swap on chunking or drop");
         }
 
@@ -2361,7 +2361,7 @@ mod tests {
         assert_eq!(shared.dropped_frames.load(Ordering::Acquire), 3);
         let mut drained2 = vec![0.0f32; 12];
         assert_eq!(cons.pop_slice(&mut drained2), 12);
-        for frame in drained2.chunks_exact(3) {
+        for frame in drained2.as_chunks::<3>().0 {
             assert_eq!(frame, &[0.4, 0.5, 0.6], "channels must never swap on ring wrap");
         }
     }
