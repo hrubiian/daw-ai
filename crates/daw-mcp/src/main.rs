@@ -1160,6 +1160,8 @@ struct ExtractGrooveArgs {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct TranscribeAudioClipArgs {
     audio_track_id: String,
+    /// Which recording on the track, counting from 0. Needed when it has several.
+    clip_index: Option<usize>,
     sample_rate: Option<u32>,
     /// Optional name for a materialized separate MIDI track variation draft.
     materialize_name: Option<String>,
@@ -1802,7 +1804,7 @@ impl DawServer {
     #[tool(description = "Transcribe an isolated monophonic audio clip offline into editable MIDI notes with per-note confidence and uncertain regions, optionally materializing a separate MIDI variation draft while preserving the source audio recording.")]
     async fn transcribe_audio_clip(&self, Parameters(a): Parameters<TranscribeAudioClipArgs>) -> Result<CallToolResult, McpError> {
         let tools = self.tools.clone();
-        blocking(move || tools.transcribe_audio_clip(a.audio_track_id, a.sample_rate, a.materialize_name)).await
+        blocking(move || tools.transcribe_audio_clip(a.audio_track_id, a.clip_index, a.sample_rate, a.materialize_name)).await
     }
 
     #[tool(description = "Follow a recorded MIDI performance as a protected guide (kick accents, bass following kick, groove transfer, or melodic answer) with independent timing and velocity strengths without altering the guide.")]

@@ -1089,6 +1089,9 @@ pub fn follow_midi_pass_project(
 /// SR11 · Follow a finalized recorded guitar or acoustic piano audio take.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FollowAudioRequest {
+    /// Which recording on the track, counting from 0. Needed when it has several.
+    #[serde(default)]
+    pub clip_index: Option<usize>,
     pub audio_track_id: String,
     pub target_track_id: String,
     pub start_bar: u32,
@@ -1131,6 +1134,45 @@ pub struct FollowAudioReport {
     pub source_sha256: String,
 }
 
+/// The recording on `track_id` an agent asked for. A track with several needs an
+/// explicit choice, so nobody follows or transcribes the wrong one unnoticed.
+pub(crate) fn select_take<'a>(
+    song: &'a Project,
+    track_id: &str,
+    index: Option<usize>,
+) -> Result<&'a daw_core::project::AudioClip> {
+    let takes: Vec<_> = song
+        .audio_clips
+        .iter()
+        .filter(|c| c.track == track_id && !c.path.trim().is_empty())
+        .collect();
+    let list = || {
+        takes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let name = Path::new(&c.path).file_name().unwrap_or_default().to_string_lossy();
+                format!("{i}: {name} at {:.2} s{}", c.start_sec, if c.gain == 0.0 { ", silenced" } else { "" })
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match (index, takes.as_slice()) {
+        (_, []) => anyhow::bail!(
+            "no finalized audio take found on track '{track_id}'; wait for take finalization first"
+        ),
+        (None, [only]) => Ok(only),
+        (None, _) => anyhow::bail!(
+            "track '{track_id}' has {} recordings. Choose one with clip_index: {}",
+            takes.len(),
+            list()
+        ),
+        (Some(i), _) => takes.get(i).copied().ok_or_else(|| {
+            anyhow::anyhow!("track '{track_id}' has no recording {i}. Choose one of: {}", list())
+        }),
+    }
+}
+
 /// SR11 · Analyze a finalized audio take on `audio_track_id`, fall back to
 /// rhythm-only when monophonic pitch is unreliable (ringing chords / muted strums),
 /// honor downbeat/pickup/pulse/octave overrides, keep project tempo unchanged
@@ -1158,16 +1200,7 @@ pub fn follow_audio_take_project(
         req.pulse_scale
     );
 
-    let clip = base
-        .audio_clips
-        .iter()
-        .find(|c| c.track == req.audio_track_id && !c.path.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no finalized audio take found on track '{}'; wait for take finalization first",
-                req.audio_track_id
-            )
-        })?;
+    let clip = select_take(base, &req.audio_track_id, req.clip_index)?;
     let resolved = {
         let p = Path::new(&clip.path);
         if p.is_absolute() {
@@ -1508,6 +1541,7 @@ mod sr10_sr11_tests {
             &song_chord,
             &dir,
             &FollowAudioRequest {
+                clip_index: None,
                 audio_track_id: aud_c,
                 target_track_id: "t2".into(),
                 start_bar: 0,
@@ -1533,6 +1567,7 @@ mod sr10_sr11_tests {
             &song_mono,
             &dir,
             &FollowAudioRequest {
+                clip_index: None,
                 audio_track_id: aud_m,
                 target_track_id: "t2".into(),
                 start_bar: 0,
@@ -1551,12 +1586,41 @@ mod sr10_sr11_tests {
         let events = phrase::capture_track_scheduled_events(&after_m, "t2", 960);
         assert!(events.iter().any(|e| matches!(e, phrase::ScheduledEventTuple::NoteOn { pitch: 57, .. })));
 
+        // With two takes on the track, the caller has to say which one.
+        let mut two_takes = song_mono.clone();
+        two_takes.audio_clips.insert(0, {
+            let mut first = song_mono.audio_clips[0].clone();
+            first.path = silent_wav.to_string_lossy().into_owned();
+            first
+        });
+        let mut request = FollowAudioRequest {
+            clip_index: None,
+            audio_track_id: two_takes.audio_clips[0].track.clone(),
+            target_track_id: "t2".into(),
+            start_bar: 0,
+            end_bar: 2,
+            prefer_melodic: true,
+            downbeat_shift_ticks: 0,
+            pickup_ticks: 0,
+            pulse_scale: 1.0,
+            octave_override: None,
+            approve_tempo_map: false,
+            protected_track_ids: vec![],
+        };
+        let asked = follow_audio_take_project(&two_takes, &dir, &request).unwrap_err().to_string();
+        assert!(asked.contains("0: silent_take.wav") && asked.contains("1: mono_take.wav"), "{asked}");
+        request.clip_index = Some(1);
+        assert!(follow_audio_take_project(&two_takes, &dir, &request).unwrap().1.generated_notes > 0);
+        request.clip_index = Some(2);
+        assert!(follow_audio_take_project(&two_takes, &dir, &request).is_err());
+
         // Silence -> 0 generated notes cleanly.
         let (song_sil, aud_s) = make_song(&silent_wav);
         let (_, rep_s) = follow_audio_take_project(
             &song_sil,
             &dir,
             &FollowAudioRequest {
+                clip_index: None,
                 audio_track_id: aud_s,
                 target_track_id: "t2".into(),
                 start_bar: 0,

@@ -2173,10 +2173,7 @@ impl LiveSession {
     /// Replace the open document (New, Open, or Save As) and advance the
     /// transient document generation so connected agents must reinspect first.
     pub fn replace_document(&self, project: &Project, path: Option<&Path>) -> Result<()> {
-        self.submit_at(project, path.and_then(Path::parent), true)?;
-        *self.service.project_file.lock().unwrap() = path
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().into_owned());
+        self.submit_at(project, path, true)?;
         *self.service.expected_disk_hash.lock().unwrap() =
             path.and_then(|p| format::revision(p).ok().flatten());
         Ok(())
@@ -2245,15 +2242,18 @@ impl LiveSession {
 
     /// H6 · Load a durable named version read-only for preview without mutating the open song.
     pub fn preview_named_version(&self, id: &str) -> Result<format::LoadedNamedVersion> {
-        format::load_named_version(&self.project_directory(), &self.service.legacy, id)
+        let song = self.project_file_name();
+        format::load_project_version(&self.project_directory(), &self.service.legacy, id, song.as_deref())
     }
 
     /// H6 · Restore a durable named version as one checked undoable batch edit,
     /// preserving the current song untouched on any load/validation/revision error.
     pub fn restore_named_version(&self, id: &str) -> Result<Response> {
-        let loaded = self.preview_named_version(id)?;
+        // Pin the open song first: opening another one while the version loads
+        // must fail the restore, not redirect it.
         let seen = self.seen.lock().unwrap().clone();
         let doc_gen = self.document_generation();
+        let loaded = self.preview_named_version(id)?;
         let resp = self.service.execute(&Request {
             version: 1,
             operation_id: operation_id(),
@@ -2698,16 +2698,24 @@ impl LiveSession {
     fn submit_at(
         &self,
         project: &Project,
-        base: Option<&Path>,
+        path: Option<&Path>,
         replace_document: bool,
     ) -> Result<()> {
         self.service.hash_count.fetch_add(1, Ordering::Relaxed);
         let hash = format::project_revision(project)?;
         let mut seen = self.seen.lock().unwrap();
-        if hash == seen.1 && base.is_none() && !replace_document {
+        if hash == seen.1 && path.is_none() && !replace_document {
             return Ok(());
         }
-        let r = self.service.execute_at(
+        // The file name says which saved versions belong to the song, so it changes
+        // under the same lock as the song itself.
+        let mut session = self
+            .service
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+        let (r, _) = self.service.execute_locked(
+            &mut session,
             &Request {
                 version: 1,
                 operation_id: operation_id(),
@@ -2724,13 +2732,20 @@ impl LiveSession {
                     }],
                 },
             },
-            base,
+            path.and_then(Path::parent),
             false,
             replace_document,
+            None,
         )?;
         if let Some(e) = r.error {
             anyhow::bail!("{}: {}", e.code, e.message);
         }
+        if replace_document {
+            *self.service.project_file.lock().unwrap() = path
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned());
+        }
+        drop(session);
         *seen = (r.revision, r.project_hash);
         *self.synced_generation.lock().unwrap() = None;
         Ok(())
@@ -4382,6 +4397,13 @@ mod tests {
         let (b_list, _) = live.list_named_versions().unwrap();
         assert_eq!(b_list.len(), 1);
         assert_eq!(b_list[0].manifest.id, "v-b1");
+        // Asking for A's version by name leaves B untouched.
+        let before = live.inspect().unwrap();
+        assert!(live.preview_named_version("v-a1").is_err());
+        let refused = live.restore_named_version("v-a1").unwrap_err().to_string();
+        assert!(refused.contains("song_a.daw.json"), "{refused}");
+        let after = live.inspect().unwrap();
+        assert_eq!((after.revision, after.project_hash), (before.revision, before.project_hash));
 
         // Open song in dir_b -> dir_b gains ZERO version files!
         live.replace_document(&song_b, Some(&song_other_path)).unwrap();

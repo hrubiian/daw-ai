@@ -398,6 +398,13 @@ pub fn save_named_version(
     project.validate()?;
 
     let root = versions_dir(base_dir);
+    if let Some(pid) = parent_id {
+        if let Ok(bytes) = std::fs::read(root.join(pid).join("manifest.json")) {
+            let parent: NamedVersionManifest = serde_json::from_slice(&bytes)
+                .with_context(|| format!("corrupt manifest for version '{pid}'"))?;
+            ensure_version_belongs(&parent, source_project_file)?;
+        }
+    }
     std::fs::create_dir_all(&root)?;
     let final_dir = root.join(id);
     ensure!(
@@ -640,23 +647,64 @@ pub fn load_named_version(
     })
 }
 
-/// H6 · List published durable named versions in `<base_dir>/versions`, optionally
-/// filtered to a single project file when two songs share one directory. Legacy
-/// versions without `source_project_file` remain visible to any song in that directory.
+/// What daw-ai 0.2.4 and older recorded for versions an agent saved through the
+/// open app, whatever the song was called.
+const UNKNOWN_LIVE_SONG: &str = "live.daw.json";
+
+/// File name of the song a version was saved from, when it was recorded.
+fn version_owner(manifest: &NamedVersionManifest) -> Option<&str> {
+    manifest
+        .source_project_file
+        .as_deref()
+        .filter(|owner| !owner.trim().is_empty() && *owner != UNKNOWN_LIVE_SONG)
+}
+
+/// Songs in one folder share its `versions` directory. A version of unknown
+/// origin stays available to all of them, so older saves are not lost.
+fn version_belongs(manifest: &NamedVersionManifest, song_file: Option<&str>) -> bool {
+    version_owner(manifest).is_none_or(|owner| song_file == Some(owner))
+}
+
+fn ensure_version_belongs(manifest: &NamedVersionManifest, song_file: Option<&str>) -> Result<()> {
+    ensure!(
+        version_belongs(manifest, song_file),
+        "version '{id}' was saved from another song, {owner}. Open that song to use it, \
+         or open versions/{id}/project.json as a song of its own",
+        id = manifest.id,
+        owner = version_owner(manifest).unwrap_or_default(),
+    );
+    Ok(())
+}
+
+/// H6 · Load a version for the open song `song_file` (`None` while it is unsaved),
+/// refusing a version that was saved from another song in the same folder.
+pub fn load_project_version(
+    base_dir: &Path,
+    legacy_root: &Path,
+    id: &str,
+    song_file: Option<&str>,
+) -> Result<LoadedNamedVersion> {
+    let mut loaded = load_named_version(base_dir, legacy_root, id)?;
+    ensure_version_belongs(&loaded.manifest, song_file)?;
+    if version_owner(&loaded.manifest).is_none() {
+        loaded.warnings.push(format!(
+            "version '{id}' does not record which song it was saved from; check it before restoring"
+        ));
+    }
+    Ok(loaded)
+}
+
+/// H6 · List the versions in `<base_dir>/versions` that belong to one song. Two
+/// songs in one directory never see each other's versions; `None` is a song that
+/// has not been saved yet.
 pub fn list_named_versions_for_project(
     base_dir: &Path,
     source_project_file: Option<&str>,
 ) -> Result<(Vec<NamedVersionSummary>, Vec<String>)> {
     let (all, errors) = list_named_versions(base_dir)?;
-    let Some(wanted) = source_project_file.filter(|s| !s.trim().is_empty()) else {
-        return Ok((all, errors));
-    };
     let filtered: Vec<_> = all
         .into_iter()
-        .filter(|s| match s.manifest.source_project_file.as_deref() {
-            None => true,
-            Some(owner) => owner == wanted,
-        })
+        .filter(|s| version_belongs(&s.manifest, source_project_file))
         .collect();
     let visible_ids: std::collections::HashSet<String> =
         filtered.iter().map(|s| s.manifest.id.clone()).collect();
@@ -688,10 +736,10 @@ pub fn copy_named_versions(from_base_dir: &Path, to_base_dir: &Path) -> Result<u
     copy_named_versions_for_project(from_base_dir, to_base_dir, None, None)
 }
 
-/// H6 · Copy only the named versions owned by `source_project_file` (or legacy
-/// unowned versions when `source_project_file` is `Some`), optionally updating
-/// `source_project_file` on copied manifests to `dest_project_file` during Save As.
+/// H6 · Copy the versions that belong to `source_project_file` (`None` while the
+/// song is unsaved) and record `dest_project_file` as their song during Save As.
 /// When two songs share one directory, copying A into C never leaks B's versions.
+/// With neither name given, every version in the directory is copied.
 pub fn copy_named_versions_for_project(
     from_base_dir: &Path,
     to_base_dir: &Path,
@@ -726,12 +774,9 @@ pub fn copy_named_versions_for_project(
         let man_bytes = std::fs::read(&src_man)?;
         let mut manifest: NamedVersionManifest = serde_json::from_slice(&man_bytes)
             .with_context(|| format!("parsing {}", src_man.display()))?;
-        if let Some(wanted) = source_project_file.filter(|s| !s.trim().is_empty()) {
-            if let Some(owner) = manifest.source_project_file.as_deref() {
-                if owner != wanted {
-                    continue;
-                }
-            }
+        let one_song = source_project_file.is_some() || dest_project_file.is_some();
+        if one_song && !version_belongs(&manifest, source_project_file) {
+            continue;
         }
         let dst_name = if from_base_dir == to_base_dir {
             // Same-directory Save As under a new song filename needs a distinct ID
@@ -1197,6 +1242,21 @@ mod sampler_variant_asset_tests {
             Some("song_a_copy.daw.json")
         );
         assert!(!versions_dir(&export_dir).join("b-v1").exists());
+
+        // The first save of a song without a file must not claim the versions of its neighbours.
+        let first_save = root.join("first_save");
+        std::fs::create_dir_all(&first_save).unwrap();
+        assert_eq!(
+            copy_named_versions_for_project(&shared_dir, &first_save, None, Some("new.daw.json")).unwrap(),
+            0
+        );
+        // An unsaved song does not see them either.
+        assert!(list_named_versions_for_project(&shared_dir, None).unwrap().0.is_empty());
+        // A version cannot descend from another song's version.
+        assert!(save_named_version(
+            &shared_dir, &shared_dir, &song_b, "b-v2", "B2", "", Some("a-v1"), None, Some("song_b.daw.json"),
+        )
+        .is_err());
 
         // Copy error when destination `versions` path is blocked by a regular file is reported!
         let blocked_dir = root.join("blocked");

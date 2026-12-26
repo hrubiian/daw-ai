@@ -769,6 +769,18 @@ fn apply_staged_inner(
         } else {
             place(song, part, first - 1, bars, notes)?;
         }
+        if part.follow.is_some() {
+            // The guide's attacks already carry its feel. Swing left on a reused
+            // pattern would move the follower off them again.
+            let id = song
+                .arrangement
+                .iter()
+                .find(|c| c.track == part.track && c.start_tick_in(ticks) == start)
+                .context("missing composed clip")?
+                .pattern
+                .clone();
+            song.set_pattern_swing(&id, None).map_err(anyhow::Error::msg)?;
+        }
     }
     Ok(())
 }
@@ -903,6 +915,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes(&one, "t2", 2).len(), 4);
+    }
+
+    #[test]
+    fn a_follower_keeps_the_guide_timing_when_its_pattern_had_swing() {
+        let input = parts(json!([{"track":"t1","mini":"bd*8","replace":true},
+                                 {"track":"t2","follow":"kick","replace":true}]));
+        let mut song = compose(Project::default_project(), [1, 2], &input).unwrap();
+        let id = song.arrangement.iter().find(|c| c.track == "t2" && c.bar == 0).unwrap().pattern.clone();
+        song.set_pattern_swing(&id, Some(0.6)).unwrap();
+        for part in [json!([{"track":"t2","follow":"kick","replace":true}]),
+                     json!([{"track":"t2","rhythm":"11111111","follow":"kick","replace":true}])] {
+            let next = compose(song.clone(), [1, 2], &parts(part)).unwrap();
+            assert_eq!(
+                guide_hits(&next, "t2", false, 0, 960).unwrap(),
+                guide_hits(&next, "t1", true, 0, 960).unwrap(),
+            );
+        }
+        // Without a guide the pattern keeps the swing the musician gave it.
+        let next = compose(song, [1, 2], &parts(json!([{"track":"t2","rhythm":"11111111","replace":true}]))).unwrap();
+        let Some(Pattern::PianoRoll(p)) = next.patterns.iter().find(|p| p.id() == id) else { panic!() };
+        assert_eq!(p.swing, Some(0.6));
     }
 
     #[test]

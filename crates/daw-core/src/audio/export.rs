@@ -1310,7 +1310,7 @@ pub fn drop_unusable_freezes(project: &mut Project) {
 
 /// L2/L3/L5 · Compute a deterministic hash of all inputs that affect a track's
 /// pre-fader / post-insert render (instrument, patterns, arrangement, audio clips,
-/// built-in inserts excluding sends/fader/pan, CLAP FX, tempo/swing, and its
+/// built-in inserts excluding sends/fader/pan, CLAP FX, tempo/swing/timing/humanize, and its
 /// sidechain source track's hash so changing a sidechain input invalidates freeze).
 pub fn compute_track_freeze_source_hash(project: &Project, track_id: &str) -> Result<String> {
     let mut visited = std::collections::HashSet::new();
@@ -1378,6 +1378,13 @@ fn compute_track_freeze_source_hash_inner(
         "sidechain_source": tr.sidechain_source,
         "sidechain_source_hash": sc_hash,
     });
+    // Timing and velocity variation are seeded with the track's position. Only add
+    // them when they do something, so freezes made without them stay valid.
+    let (timing, humanize) = (project.project.timing, project.project.humanize);
+    if tr.track_type != TrackType::Audio && (timing > 0.0 || humanize > 0.0) {
+        let position = project.tracks.iter().position(|t| t.id == tr.id);
+        payload["note_feel"] = serde_json::json!([timing, humanize, position]);
+    }
     strip_asset_dirs(&mut payload);
     let bytes = serde_json::to_vec(&payload)?;
     Ok(crate::project::format::digest(&bytes))
@@ -1804,5 +1811,32 @@ mod l2_l3_freeze_tests {
         assert_ne!(h_before, h_after, "sidechain input edit must invalidate dependent freeze source hash");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_freeze_goes_stale_when_note_feel_changes() {
+        let base = crate::project::Project::default_project();
+        let mut p = base.clone();
+        p.project.timing = 0.0;
+        p.project.humanize = 0.0;
+        let hash = |p: &crate::project::Project, id: &str| compute_track_freeze_source_hash(p, id).unwrap();
+        let (drums, straight) = (p.tracks[0].id.clone(), hash(&p, "t1"));
+        let mut timed = p.clone();
+        timed.project.timing = 0.5;
+        assert_ne!(hash(&timed, &drums), straight, "timing");
+        let mut human = p.clone();
+        human.project.humanize = 0.5;
+        assert_ne!(hash(&human, &drums), straight, "humanize");
+        // The feel depends on the track's position; without it, moving a track is harmless.
+        p.tracks.swap(0, 1);
+        assert_eq!(hash(&p, &drums), straight);
+        let before = hash(&timed, &drums);
+        timed.tracks.swap(0, 1);
+        assert_ne!(hash(&timed, &drums), before, "position");
+        // Recorded audio has no notes to vary.
+        let audio = human.add_track(crate::project::TrackType::Audio);
+        let recorded = hash(&human, &audio);
+        human.project.humanize = 0.9;
+        assert_eq!(hash(&human, &audio), recorded);
     }
 }

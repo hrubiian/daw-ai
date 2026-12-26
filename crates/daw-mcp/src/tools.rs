@@ -337,6 +337,15 @@ pub fn default_sf2(project: &std::path::Path, cwd: &std::path::Path) -> std::pat
     project.ancestors().skip(1).map(|dir| dir.join(REL)).find(|p| p.exists()).unwrap_or(in_cwd)
 }
 
+struct VersionSong {
+    dir: std::path::PathBuf,
+    /// `None` while the song has not been saved.
+    file: Option<String>,
+    /// Which document is open in the app; `None` when working on a file.
+    generation: Option<u64>,
+    project: Project,
+}
+
 impl DawTools {
     pub fn new(path: std::path::PathBuf) -> Self {
         Self::with_store(ProjectStore::new(path))
@@ -1414,6 +1423,25 @@ impl DawTools {
 
     // ── H6: Durable Named Versions ───────────────────────────────────────────
 
+    /// The open song as saved versions see it, read in one step.
+    fn version_song(&self) -> Result<VersionSong, String> {
+        if self.store.live_socket.is_some() {
+            let state = self.store.inspect_live()?;
+            return Ok(VersionSong {
+                dir: state.project_directory.unwrap_or_else(|| std::path::PathBuf::from(".")),
+                file: state.project_file,
+                generation: state.document_generation,
+                project: state.project,
+            });
+        }
+        Ok(VersionSong {
+            dir: self.project_base_dir()?,
+            file: self.store.path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            generation: None,
+            project: self.store.load()?,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn save_version(
         &self,
@@ -1424,7 +1452,7 @@ impl DawTools {
         source_range: Option<[u32; 2]>,
         variation_id: Option<String>,
     ) -> Result<String, String> {
-        let base_dir = self.project_base_dir()?;
+        let song = self.version_song()?;
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let ver_id = id
             .filter(|s| !s.trim().is_empty())
@@ -1438,22 +1466,19 @@ impl DawTools {
             let draft = store
                 .get(&vid)
                 .ok_or_else(|| format!("unknown variation '{vid}'"))?;
+            if draft.binding.document_generation != song.generation {
+                return Err(format!("variation '{vid}' was made for a song that is no longer open"));
+            }
             (
                 draft.draft_project.clone(),
                 source_range.or(Some([draft.binding.start_bar, draft.binding.end_bar])),
             )
         } else {
-            (self.store.load()?, source_range)
+            (song.project, source_range)
         };
 
-        let source_file = self
-            .store
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_string);
         let manifest = daw_core::project::format::save_named_version(
-            &base_dir,
+            &song.dir,
             &cwd,
             &project,
             &ver_id,
@@ -1461,16 +1486,19 @@ impl DawTools {
             &notes,
             parent_id.as_deref(),
             eff_range,
-            source_file.as_deref(),
+            song.file.as_deref(),
         )
         .map_err(|e| e.to_string())?;
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())
     }
 
     pub fn list_versions(&self) -> Result<String, String> {
-        let base_dir = self.project_base_dir()?;
-        let (versions, errors) =
-            daw_core::project::format::list_named_versions(&base_dir).map_err(|e| e.to_string())?;
+        let song = self.version_song()?;
+        let (versions, errors) = daw_core::project::format::list_named_versions_for_project(
+            &song.dir,
+            song.file.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         let payload = serde_json::json!({
             "versions": versions,
             "errors": errors,
@@ -1480,12 +1508,11 @@ impl DawTools {
 
     /// H6 · Read-only preview of a durable named version without mutating the open song.
     pub fn preview_version(&self, id: String) -> Result<String, String> {
-        let base_dir = self.project_base_dir()?;
+        let song = self.version_song()?;
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let loaded = daw_core::project::format::load_named_version(&base_dir, &cwd, &id)
+        let loaded = daw_core::project::format::load_project_version(&song.dir, &cwd, &id, song.file.as_deref())
             .map_err(|e| e.to_string())?;
-        let current = self.store.load()?;
-        let diff_vs_current = crate::diff::diff_projects(&current, &loaded.project);
+        let diff_vs_current = crate::diff::diff_projects(&song.project, &loaded.project);
         let payload = serde_json::json!({
             "manifest": loaded.manifest,
             "parent_missing": loaded.parent_missing,
@@ -1507,9 +1534,9 @@ impl DawTools {
         expected_revision: Option<u64>,
         operation_id: String,
     ) -> Result<String, String> {
-        let base_dir = self.project_base_dir()?;
+        let song = self.version_song()?;
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let loaded = daw_core::project::format::load_named_version(&base_dir, &cwd, &id)
+        let loaded = daw_core::project::format::load_project_version(&song.dir, &cwd, &id, song.file.as_deref())
             .map_err(|e| {
                 serde_json::json!({
                     "error_code": "version_load_failed",
@@ -1525,7 +1552,7 @@ impl DawTools {
             format!("Restore version: {}", loaded.manifest.name),
             &expected_base_hash,
             expected_revision,
-            None,
+            song.generation,
             &operation_id,
             &payload_digest,
             &loaded.project,
@@ -2218,15 +2245,14 @@ impl DawTools {
     pub fn transcribe_audio_clip(
         &self,
         audio_track_id: String,
+        clip_index: Option<usize>,
         sample_rate: Option<u32>,
         materialize_name: Option<String>,
     ) -> Result<String, String> {
-        let project = self.store.load()?;
-        let clip = project
-            .audio_clips
-            .iter()
-            .find(|c| c.track == audio_track_id && !c.path.trim().is_empty())
-            .ok_or_else(|| format!("no finalized audio clip found on track '{audio_track_id}'"))?;
+        // One snapshot for the notes and the draft, so an edit meanwhile cannot mix songs.
+        let (doc_id, doc_gen, rev, project, cur_hash) = self.current_document_snapshot()?;
+        let clip = crate::ensemble::select_take(&project, &audio_track_id, clip_index)
+            .map_err(|e| e.to_string())?;
         let base_dir = self.project_base_dir()?;
         let p = std::path::Path::new(&clip.path);
         let resolved = if p.is_absolute() {
@@ -2250,8 +2276,7 @@ impl DawTools {
 
         let mut created_track: Option<(String, String)> = None;
         if let Some(name) = materialize_name.filter(|s| !s.trim().is_empty()) {
-            let (doc_id, doc_gen, rev, cur_proj, cur_hash) = self.current_document_snapshot()?;
-            let mut next = cur_proj.clone();
+            let mut next = project.clone();
             let pair = daw_core::audio::transcribe::materialize_transcribed_midi(
                 &mut next, &name, &result,
             )
@@ -2277,7 +2302,7 @@ impl DawTools {
                         preserve_outside_range: true,
                     },
                 },
-                base_project: std::sync::Arc::new(cur_proj),
+                base_project: std::sync::Arc::new(project),
                 draft_project: next,
                 draft_hash,
                 isolated_patterns: Vec::new(),
@@ -5305,6 +5330,76 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn two_songs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let (a, b) = (dir.join("alpha.daw.json"), dir.join("beta.daw.json"));
+        let mut song = Project::default_project();
+        song.project.name = "Alpha".into();
+        daw_core::project::format::save(&song, &a).unwrap();
+        song.project.name = "Beta".into();
+        song.project.bpm = 77.0;
+        daw_core::project::format::save(&song, &b).unwrap();
+        (a, b)
+    }
+
+    fn listed_versions(tools: &DawTools) -> Vec<String> {
+        let list: serde_json::Value = serde_json::from_str(&tools.list_versions().unwrap()).unwrap();
+        list["versions"].as_array().unwrap().iter()
+            .map(|v| v["manifest"]["id"].as_str().or(v["id"].as_str()).unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn versions_stay_with_their_song_in_a_shared_folder() {
+        let dir = std::env::temp_dir().join(format!("daw-mcp-versions-{}", daw_io::session::operation_id()));
+        let (a, b) = two_songs(&dir);
+        let alpha = DawTools::new(a);
+        alpha.save_version(Some("a1".into()), "Alpha take".into(), String::new(), None, None, None).unwrap();
+        assert_eq!(listed_versions(&alpha), ["a1"]);
+
+        let beta = DawTools::new(b.clone());
+        let bytes = std::fs::read(&b).unwrap();
+        let hash = daw_core::project::format::project_revision(&beta.store.load().unwrap()).unwrap();
+        assert!(listed_versions(&beta).is_empty());
+        assert!(beta.preview_version("a1".into()).is_err());
+        let refused = beta.restore_version("a1".into(), hash.clone(), None, "r1".into()).unwrap_err();
+        assert!(refused.contains("alpha.daw.json"), "{refused}");
+        assert_eq!(std::fs::read(&b).unwrap(), bytes);
+
+        // Older releases saved some versions without the song's file name. They stay usable.
+        let manifest = dir.join("versions/a1/manifest.json");
+        for owner in [serde_json::Value::Null, serde_json::json!("live.daw.json")] {
+            let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+            json["source_project_file"] = owner;
+            std::fs::write(&manifest, json.to_string()).unwrap();
+            assert_eq!(listed_versions(&beta), ["a1"]);
+            assert!(beta.preview_version("a1".into()).unwrap().contains("does not record which song"));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_versions_record_the_open_song_and_stay_with_it() {
+        let dir = std::env::temp_dir().join(format!("daw-mcp-lv-{}", daw_io::session::operation_id()));
+        let (a, b) = two_songs(&dir);
+        let load = |p: &std::path::Path| daw_core::project::format::load(p).unwrap();
+        let sock = dir.join("s.sock");
+        let (live, _rx) = daw_io::session::LiveSession::start_headless(load(&a), Some(&a), sock.clone()).unwrap();
+        let tools = DawTools::with_store(crate::store::ProjectStore::live(sock.clone()).unwrap());
+        let saved = tools.save_version(Some("a1".into()), "Alpha take".into(), String::new(), None, None, None).unwrap();
+        assert!(saved.contains("alpha.daw.json"), "{saved}");
+        assert_eq!(live.list_named_versions().unwrap().0.len(), 1, "the app sees it too");
+
+        live.replace_document(&load(&b), Some(&b)).unwrap();
+        let tools = DawTools::with_store(crate::store::ProjectStore::live(sock).unwrap());
+        assert!(listed_versions(&tools).is_empty());
+        let open = live.inspect().unwrap();
+        assert!(tools.restore_version("a1".into(), open.project_hash.clone(), Some(open.revision), "r1".into()).is_err());
+        assert_eq!(live.inspect().unwrap().project_hash, open.project_hash);
+        drop(live);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

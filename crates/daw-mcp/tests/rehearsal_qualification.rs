@@ -327,6 +327,7 @@ fn sr13_and_scripted_l8_full_rehearsal_qualification_matrix() {
         &after_drums,
         &dir,
         &FollowAudioRequest {
+            clip_index: None,
             audio_track_id: guitar_tid.clone(),
             target_track_id: "t2".into(),
             start_bar: 0,
