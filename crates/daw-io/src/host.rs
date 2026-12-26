@@ -1083,8 +1083,10 @@ impl ClapRelayState {
         clap_meta_tx: &Sender<daw_core::audio::clap::ClapSlotMeta>,
         clap_gui_update_tx: &Sender<daw_core::audio::clap::ClapGuiUpdate>,
     ) {
-        let uids: Vec<String> = self.handles.keys().cloned().collect();
-        for uid in uids {
+        // Keep unsaved changes from open editors. Other plugins match the song, and
+        // syncing them would write every parameter into it as an edit.
+        let edited: Vec<String> = self.handles.keys().filter(|uid| self.editor_host.is_open(uid)).cloned().collect();
+        for uid in edited {
             self.sync_slot(&uid, clap_gui_update_tx);
         }
         self.editor_host.close_all(&mut self.handles);

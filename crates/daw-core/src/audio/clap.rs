@@ -536,7 +536,8 @@ pub struct ClapHandle {
 
 /// RT half: drives audio. `Send`; owned by the Mixer while live.
 pub struct ClapProcessor {
-    started: clack_host::process::StartedPluginAudioProcessor<DawClapHost>,
+    /// `Some` until the processor is stopped or dropped.
+    started: Option<clack_host::process::StartedPluginAudioProcessor<DawClapHost>>,
     events_in: EventBuffer,
     ports_in: AudioPorts,
     ports_out: AudioPorts,
@@ -551,6 +552,18 @@ pub struct ClapProcessor {
     time_signature: [u8; 2],
     sample_rate: f64,
     pub process_failed: bool,
+}
+
+/// A processor can be dropped without `deactivate`, together with the mixer of a
+/// stalled audio stream. Stop it here: plugins expect that on the audio thread,
+/// and the handle would otherwise do it later on the main thread.
+impl Drop for ClapProcessor {
+    fn drop(&mut self) {
+        if let Some(started) = self.started.take() {
+            let _audio_thread = AudioThreadGuard::enter();
+            drop(started.stop_processing());
+        }
+    }
 }
 
 impl std::fmt::Debug for ClapProcessor {
@@ -660,7 +673,7 @@ impl ClapInstance {
         Ok(ClapInstance {
             handle: ClapHandle { instance, name, param_infos, gui_created: false },
             processor: Some(ClapProcessor {
-                started,
+                started: Some(started),
                 events_in: EventBuffer::with_capacity(MAX_INPUT_EVENTS as usize),
                 ports_in: AudioPorts::with_capacity(2, 1),
                 ports_out: AudioPorts::with_capacity(2, 1),
@@ -704,12 +717,23 @@ impl ClapInstance {
                 return Err(format!("clap {}: state load failed: {e}", spec.uid));
             }
         }
-        if let Some(p) = inst.processor.as_mut() {
-            for (id, v) in &spec.params {
-                p.queue_param(*id, *v);
+        inst.queue_params(&spec.params);
+        Ok(inst)
+    }
+
+    /// Queue saved parameter values. After a session with the plugin's own editor
+    /// the song holds every parameter, often more than the event queue does, but
+    /// the loaded state already contains them. Send only what differs.
+    fn queue_params(&mut self, params: &[(u32, f64)]) {
+        for &(id, value) in params {
+            let current = self.handle.param_value(id);
+            if current.is_some_and(|now| (now - value).abs() <= 1e-6) {
+                continue;
+            }
+            if let Some(p) = self.processor.as_mut() {
+                p.queue_param(id, value);
             }
         }
-        Ok(inst)
     }
 
     /// Stop, deactivate, and drop everything (call on the creating thread).
@@ -952,11 +976,12 @@ impl ClapHandle {
     }
 
     /// Tear down a returned processor (stop → deactivate).
-    pub fn deactivate(&mut self, processor: ClapProcessor) {
+    pub fn deactivate(&mut self, mut processor: ClapProcessor) {
         self.close_editor();
+        let Some(started) = processor.started.take() else { return };
         let stopped = {
             let _audio_thread = AudioThreadGuard::enter();
-            processor.started.stop_processing()
+            started.stop_processing()
         };
         self.instance.deactivate(stopped);
     }
@@ -1152,7 +1177,8 @@ impl ClapProcessor {
                 }
             });
             let _audio_thread = AudioThreadGuard::enter();
-            if self.started.process(
+            let Some(started) = self.started.as_mut() else { return };
+            if started.process(
                 &input_audio,
                 &mut output_audio,
                 &input_events,
@@ -1208,6 +1234,18 @@ mod tests {
         assert!(fxp_chunk(b"CcnK").is_err(), "truncated header");
         assert!(fxp_chunk(&fxp(b"FxCk", 5, b"hello")).is_err(), "parameter preset, not a chunk");
         assert!(fxp_chunk(&fxp(b"FPCh", 9, b"hello")).is_err(), "size past the end");
+    }
+
+    #[test]
+    fn saved_params_the_plugin_already_has_are_not_queued_again() {
+        let Some(p) = testplug("libdaw_clap_testplug_gain.so") else { return };
+        let mut inst = ClapInstance::load(p.to_str().unwrap(), "test.gain", 48_000, 256).unwrap();
+        let (id, current) = (inst.handle.param_infos[0].id, inst.handle.param_infos[0].default);
+        inst.queue_params(&[(id, current)]);
+        assert_eq!(inst.processor.as_ref().unwrap().events_in.len(), 0);
+        inst.queue_params(&[(id, current * 0.5)]);
+        assert_eq!(inst.processor.as_ref().unwrap().events_in.len(), 1);
+        inst.shutdown();
     }
 
     fn testplug(name: &str) -> Option<std::path::PathBuf> {
