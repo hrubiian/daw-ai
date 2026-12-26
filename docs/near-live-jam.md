@@ -8,7 +8,7 @@ No external Whisper binary, no extra sidecar terminal, and no separate LLM API k
 
 - Soundfont at `assets/GeneralUser.sf2` (`./fetch-assets.sh`).
 - FFmpeg with `libmp3lame` on `PATH` for MP3 export.
-- Build the desktop app and MCP server:
+- From source, build the desktop app and MCP server (the Ubuntu package has both):
 
 ```bash
 cargo build --bins -p daw-ai -p daw-mcp

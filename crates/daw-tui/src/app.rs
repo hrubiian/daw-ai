@@ -971,12 +971,20 @@ impl App {
         Ok(())
     }
 
+    /// A plain file name typed into a dialog goes into the song's folder.
+    fn typed_path(&self, name: String) -> std::path::PathBuf {
+        match &self.session {
+            Some(session) => session.project_directory().join(name),
+            None => name.into(),
+        }
+    }
+
     pub fn confirm_save_as(&mut self) {
         let raw = self.dialog_buf.trim().to_string();
         let path = if raw.ends_with(".daw.json") || raw.ends_with(".json") {
-            std::path::PathBuf::from(raw)
+            self.typed_path(raw)
         } else {
-            std::path::PathBuf::from(format!("{raw}.daw.json"))
+            self.typed_path(format!("{raw}.daw.json"))
         };
         let path = match daw_core::project::format::absolute(&path) {
             Ok(path) => path,
@@ -1088,9 +1096,9 @@ impl App {
             daw_core::audio::ExportFormat::Wav
         };
         let path = if format == daw_core::audio::ExportFormat::Mp3 || raw.to_ascii_lowercase().ends_with(".wav") {
-            std::path::PathBuf::from(raw)
+            self.typed_path(raw)
         } else {
-            std::path::PathBuf::from(format!("{raw}.wav"))
+            self.typed_path(format!("{raw}.wav"))
         };
         let sf2 = daw_io::config::UserConfig::load().soundfont();
         if self.export_control.is_some() { return; }
@@ -1596,6 +1604,23 @@ mod tests {
         assert!(!app.is_dirty());
         assert_eq!(daw_core::project::format::load(&fresh).unwrap().project.bpm, 131.0);
         assert_eq!(std::fs::read(&existing).unwrap(), existing_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_name_goes_beside_the_song() {
+        let dir = TempDir::new("typed_name");
+        let song = dir.path().join("song.daw.json");
+        let mut app = make_named_app(&song);
+        let (live, _rx) = daw_io::session::LiveSession::start_headless(
+            app.project.clone(), Some(&song), dir.path().join("tui.sock"),
+        ).unwrap();
+        app.session = Some(live);
+        assert_eq!(app.typed_path("mix.wav".into()), dir.path().join("mix.wav"));
+        assert_eq!(app.typed_path("/other/mix.wav".into()), std::path::Path::new("/other/mix.wav"));
+        app.dialog_buf = "second".into();
+        app.confirm_save_as();
+        assert!(dir.path().join("second.daw.json").is_file(), "{}", app.dialog_status);
     }
 
     #[test]

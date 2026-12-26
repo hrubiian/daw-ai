@@ -316,6 +316,20 @@ pub fn discover() -> Vec<ClapPluginDesc> {
     plugins
 }
 
+/// This computer's copy of a plugin whose saved path does not exist here. Songs
+/// come from computers that keep plugins in other folders.
+pub fn installed_copy(path: &Path) -> Option<PathBuf> {
+    copy_in(path.file_name()?, standard_paths().into_iter().chain(flow::library_dir()))
+}
+
+fn copy_in(name: &std::ffi::OsStr, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    folders.into_iter().find_map(|folder| {
+        // Some makers put their plugins in a folder of their own.
+        let inner = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.path().join(name));
+        std::iter::once(folder.join(name)).chain(inner).find(|path| path.exists())
+    })
+}
+
 pub fn is_available_plugin_path(path: &str) -> bool {
     if flow::is_fmx(Path::new(path)) {
         return flow::library_dir().is_some_and(|root| is_trusted_plugin_path(path, &[root]));
@@ -1215,6 +1229,17 @@ fn port_buffers(channels: &[usize], frames: usize) -> Vec<Vec<Vec<f32>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_is_found_by_name_in_this_computers_folders() {
+        let root = std::env::temp_dir().join(format!("daw-plugin-copy-{}", std::process::id()));
+        for folder in ["one", "two/Maker"] { std::fs::create_dir_all(root.join(folder)).unwrap(); }
+        std::fs::write(root.join("two/Maker/Synth.clap"), "").unwrap();
+        let find = |name: &str| copy_in(name.as_ref(), [root.join("gone"), root.join("one"), root.join("two")].into_iter());
+        assert_eq!(find("Synth.clap"), Some(root.join("two/Maker/Synth.clap")));
+        assert_eq!(find("Other.clap"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn fingerprint_changes_with_state_not_params() {

@@ -9,10 +9,12 @@ The result is saved under the project's `renders/<unique-id>/export.mp3`; the
 status bar shows the full path. An exports folder chosen under **Settings →
 Assets** replaces the project's `renders/`. A project snapshot and a report containing source
 hashes, format, bitrate and gain policy are saved alongside it. Unsaved projects
-use the app's working directory as the base. **Export WAV** remains available.
+use the folder the app runs in, or `daw-ai` in your music folder when that one is
+a system folder, as in the installed app. **Export WAV** remains available.
 
 In the terminal interface, press **Ctrl+E** and enter a filename ending in `.mp3`.
-A `.wav` extension or no extension selects WAV, as before.
+A `.wav` extension or no extension selects WAV, as before. A plain filename goes
+into the song's folder.
 
 For an export without opening either interface:
 

@@ -327,14 +327,16 @@ fn clap_cache() -> std::sync::Arc<Vec<daw_core::audio::clap::ClapPluginDesc>> {
 /// that has one (projects live inside the repo, e.g. `projects/<name>/`), so
 /// the server works no matter where it was started. Falls back to the
 /// working-directory path, which the "soundfont missing" error then names.
-pub fn default_sf2(project: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+pub fn default_sf2(project: &std::path::Path, cwd: &std::path::Path, server: &std::path::Path) -> std::path::PathBuf {
     const REL: &str = "assets/GeneralUser.sf2";
     let in_cwd = cwd.join(REL);
     if in_cwd.exists() {
         return in_cwd;
     }
     let project = if project.is_absolute() { project.to_path_buf() } else { cwd.join(project) };
-    project.ancestors().skip(1).map(|dir| dir.join(REL)).find(|p| p.exists()).unwrap_or(in_cwd)
+    // An installed server keeps the soundfont in the folder above its own.
+    project.ancestors().skip(1).chain(server.ancestors().skip(1))
+        .map(|dir| dir.join(REL)).find(|p| p.exists()).unwrap_or(in_cwd)
 }
 
 struct VersionSong {
@@ -354,7 +356,7 @@ impl DawTools {
     pub fn with_store(store: ProjectStore) -> Self {
         let sf2_path = std::env::var("DAW_SF2").map(std::path::PathBuf::from).unwrap_or_else(|_| {
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            default_sf2(&store.path, &cwd)
+            default_sf2(&store.path, &cwd, &std::env::current_exe().unwrap_or_default())
         });
         Self {
             store,
@@ -4191,14 +4193,17 @@ mod tests {
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
         std::fs::write(root.join("assets/GeneralUser.sf2"), b"").unwrap();
         let song = root.join("projects/x/song.daw.json");
-        assert_eq!(default_sf2(&song, &root.join("elsewhere")), root.join("assets/GeneralUser.sf2"));
+        let none = std::path::Path::new("");
+        assert_eq!(default_sf2(&song, &root.join("elsewhere"), none), root.join("assets/GeneralUser.sf2"));
         // A relative project path resolves against the working directory.
-        assert_eq!(default_sf2(std::path::Path::new("projects/x/song.daw.json"), &root),
+        assert_eq!(default_sf2(std::path::Path::new("projects/x/song.daw.json"), &root, none),
             root.join("assets/GeneralUser.sf2"));
         // Nothing anywhere: the working-directory default (for the error message).
         let bare = std::env::temp_dir().join(format!("daw_mcp_sf2_none_{}", std::process::id()));
         std::fs::create_dir_all(&bare).unwrap();
-        assert_eq!(default_sf2(&bare.join("s.daw.json"), &bare), bare.join("assets/GeneralUser.sf2"));
+        assert_eq!(default_sf2(&bare.join("s.daw.json"), &bare, none), bare.join("assets/GeneralUser.sf2"));
+        // Installed: the soundfont is in the folder above the server's own.
+        assert_eq!(default_sf2(&bare.join("s.daw.json"), &bare, &root.join("bin/daw-mcp")), root.join("assets/GeneralUser.sf2"));
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&bare).ok();
     }

@@ -642,7 +642,7 @@ impl SettingsWindow {
                             .child(if bin_found {
                                 "daw-mcp binary found beside daw-ai"
                             } else {
-                                "⚠ Build `cargo build -p daw-mcp` in the same Cargo profile"
+                                "⚠ daw-mcp is not beside daw-ai. Build it with `cargo build -p daw-mcp`"
                             }),
                     ),
             )

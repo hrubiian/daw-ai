@@ -2687,6 +2687,9 @@ pub fn build_strips_report(specs: &[StripSpec], main_sf2: &std::path::Path, samp
         meters.push(Arc::clone(&strip.meter));
         strips.push(strip);
     }
+    // Tracks often share a file; name each problem once.
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|error| seen.insert(error.clone()));
     (strips, meters, errors)
 }
 

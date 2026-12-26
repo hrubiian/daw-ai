@@ -1231,18 +1231,7 @@ pub enum FreezeValidity {
 }
 
 fn resolve_freeze_path(raw: &str, base_dir: &Path) -> std::path::PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
-    let joined = base_dir.join(p);
-    if joined.is_file() {
-        joined
-    } else if p.is_file() {
-        p.to_path_buf()
-    } else {
-        joined
-    }
+    crate::project::format::resolve_asset_path(raw, base_dir, Path::new(""))
 }
 
 /// Where a track's freeze render is written. Track ids come from the project

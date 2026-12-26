@@ -121,6 +121,31 @@ pub fn config_path() -> PathBuf {
     base.join("daw-ai").join("config.json")
 }
 
+/// The user's music folder, whatever it is called in their language.
+pub fn music_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let home = PathBuf::from(home);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let user_dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    Some(music_folder_in(&home, &user_dirs))
+}
+
+/// Read the music folder from the desktop's `user-dirs.dirs`, where paths are
+/// either absolute or start with `$HOME`.
+fn music_folder_in(home: &Path, user_dirs: &str) -> PathBuf {
+    user_dirs
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("XDG_MUSIC_DIR="))
+        .map(|value| value.trim_matches('"'))
+        .and_then(|value| match value.strip_prefix("$HOME") {
+            Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+            None => Some(PathBuf::from(value)).filter(|path| path.is_absolute()),
+        })
+        .unwrap_or_else(|| home.join("Music"))
+}
+
 impl UserConfig {
     /// The SoundFont to load at startup: the one chosen in Settings while its
     /// file exists, otherwise the bundled default.
@@ -168,6 +193,20 @@ impl UserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_folder_follows_the_desktop_setting() {
+        let home = Path::new("/home/ana");
+        for (setting, folder) in [
+            ("XDG_MUSIC_DIR=\"$HOME/Музика\"\n", "/home/ana/Музика"),
+            ("# note\nXDG_VIDEOS_DIR=\"$HOME/Videos\"\nXDG_MUSIC_DIR=\"/data/songs\"\n", "/data/songs"),
+            ("XDG_VIDEOS_DIR=\"$HOME/Videos\"\n", "/home/ana/Music"),
+            ("XDG_MUSIC_DIR=\"songs\"\n", "/home/ana/Music"),
+            ("", "/home/ana/Music"),
+        ] {
+            assert_eq!(music_folder_in(home, setting), Path::new(folder), "{setting}");
+        }
+    }
 
     #[test]
     fn chosen_soundfont_is_used_while_it_exists() {

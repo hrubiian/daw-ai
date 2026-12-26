@@ -132,13 +132,13 @@ pub fn resolve_asset_path(value: &str, base: &Path, legacy_root: &Path) -> PathB
     if value.is_empty() || Path::new(value).is_absolute() {
         return value.into();
     }
-    let local = base.join(value);
-    let fallback = legacy_root.join(value);
-    if local.exists() || !fallback.exists() {
-        local
-    } else {
-        fallback
-    }
+    // Beside the song, then in the folders above it, so songs can share one
+    // `assets` folder; then where the app keeps its own.
+    base.ancestors()
+        .chain([legacy_root])
+        .map(|folder| folder.join(value))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| base.join(value))
 }
 
 /// Paths referenced by a runtime project, after asset resolution.
@@ -191,6 +191,63 @@ pub fn asset_fingerprints(
     Ok(out)
 }
 
+/// A track whose sounds are not on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSounds {
+    pub track_id: String,
+    pub track: String,
+    /// File names, for the musician to look for.
+    pub files: Vec<String>,
+}
+
+/// Tracks of a runtime project (paths resolved) that name files which do not exist.
+/// A frozen track plays its render, so it needs nothing else.
+pub fn missing_sounds(project: &Project) -> Vec<MissingSounds> {
+    let clips = |track: &str| -> Vec<&String> {
+        project.audio_clips.iter().filter(|clip| clip.track == track).map(|clip| &clip.path).collect()
+    };
+    project
+        .tracks
+        .iter()
+        .filter(|track| track.freeze.as_ref().is_none_or(|freeze| !Path::new(&freeze.audio_path).exists()))
+        .filter_map(|track| {
+            let mut paths = match &track.instrument {
+                Instrument::Soundfont { soundfont: Some(path), .. } | Instrument::AudioFile { path } | Instrument::Sfz { path } => vec![path],
+                Instrument::Sampler { pads } => {
+                    pads.iter().flat_map(|pad| std::iter::once(&pad.path).chain(pad.variants.iter().map(|v| &v.path))).collect()
+                }
+                Instrument::Clap(slot) => vec![&slot.path],
+                Instrument::Soundfont { soundfont: None, .. } => vec![],
+            };
+            paths.extend(track.clap_fx.iter().map(|slot| &slot.path));
+            paths.extend(clips(&track.id));
+            let mut files: Vec<String> = Vec::new();
+            for path in paths.into_iter().map(Path::new).filter(|path| !path.as_os_str().is_empty() && !path.exists()) {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                if !files.contains(&name) {
+                    files.push(name);
+                }
+            }
+            (!files.is_empty()).then(|| MissingSounds { track_id: track.id.clone(), track: track.name.clone(), files })
+        })
+        .collect()
+}
+
+/// One line that says which tracks cannot find their sounds.
+pub fn missing_sounds_summary(missing: &[MissingSounds]) -> Option<String> {
+    const NAMED: usize = 4;
+    match missing {
+        [] => None,
+        [one] => Some(format!("{} can't find its sound: {}", one.track, one.files.join(", "))),
+        many => {
+            let named: Vec<&str> = many.iter().take(NAMED).map(|m| m.track.as_str()).collect();
+            let rest = many.len().saturating_sub(NAMED);
+            let more = if rest > 0 { format!(" and {rest} more") } else { String::new() };
+            Some(format!("{} tracks can't find their sounds: {}{more}", many.len(), named.join(", ")))
+        }
+    }
+}
+
 /// Resolve resource paths on a runtime clone, never rewriting the saved file.
 /// Repository-relative legacy assets are a fallback only when project-local
 /// resolution fails. This keeps older example projects working.
@@ -200,6 +257,14 @@ pub fn resolve_assets(project: &Project, base: &Path, legacy_root: &Path) -> Pro
         *value = resolve_asset_path(value, base, legacy_root)
             .to_string_lossy()
             .into_owned();
+    };
+    let resolve_plugin = |value: &mut String| {
+        resolve(value);
+        if !Path::new(value.as_str()).exists() {
+            if let Some(path) = crate::audio::clap::installed_copy(Path::new(value.as_str())) {
+                *value = path.to_string_lossy().into_owned();
+            }
+        }
     };
     for t in &mut p.tracks {
         match &mut t.instrument {
@@ -214,12 +279,12 @@ pub fn resolve_assets(project: &Project, base: &Path, legacy_root: &Path) -> Pro
                     for variant in &mut pad.variants { resolve(&mut variant.path); }
                 }
             }
-            Instrument::Clap(c) => resolve(&mut c.path),
+            Instrument::Clap(c) => resolve_plugin(&mut c.path),
             Instrument::Sfz { path } => resolve(path),
             _ => {}
         }
         for c in &mut t.clap_fx {
-            resolve(&mut c.path);
+            resolve_plugin(&mut c.path);
         }
         if let Some(freeze) = &mut t.freeze {
             resolve(&mut freeze.audio_path);
@@ -840,6 +905,53 @@ pub fn copy_named_versions_for_project(
 #[cfg(test)]
 mod tests {
     use crate::project::Project;
+
+    #[test]
+    fn tracks_without_their_sounds_are_named() {
+        use super::super::{Instrument, TrackType};
+        use super::{missing_sounds, missing_sounds_summary};
+        let here = std::env::temp_dir().join(format!("daw-missing-{}.wav", std::process::id()));
+        std::fs::write(&here, "").unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let mut song = Project::default_project();
+        assert!(missing_sounds(&song).is_empty(), "default sounds are not files of the song");
+        song.tracks[1].instrument = Instrument::Sfz { path: "/gone/Harp.sfz".into() };
+        let audio = song.add_track(TrackType::Audio);
+        song.add_audio_clip(&audio, "/gone/solo.wav", 0.0, 1.0);
+        song.add_audio_clip(&audio, "/gone/solo.wav", 2.0, 1.0);
+        song.add_audio_clip(&audio, &here, 4.0, 1.0);
+        let missing = missing_sounds(&song);
+        let found: Vec<_> = missing.iter().map(|m| (m.track.as_str(), m.files.join(","))).collect();
+        assert_eq!(found, [("Bass", "Harp.sfz".into()), (song.tracks[2].name.as_str(), "solo.wav".into())]);
+        assert_eq!(missing_sounds_summary(&missing[..1]).unwrap(), "Bass can't find its sound: Harp.sfz");
+        assert_eq!(missing_sounds_summary(&missing).unwrap(), format!("2 tracks can't find their sounds: Bass, {}", song.tracks[2].name));
+        let many: Vec<_> = (1..=11).map(|n| super::MissingSounds { track: format!("T{n}"), ..missing[0].clone() }).collect();
+        assert_eq!(missing_sounds_summary(&many).unwrap(), "11 tracks can't find their sounds: T1, T2, T3, T4 and 7 more");
+        assert_eq!(missing_sounds_summary(&[]), None);
+        let _ = std::fs::remove_file(here);
+    }
+
+    #[test]
+    fn a_song_finds_sounds_in_the_folders_above_it() {
+        let root = std::env::temp_dir().join(format!("daw-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let song = root.join("projects/harbour");
+        for folder in ["projects/harbour", "projects/assets", "assets", "app/assets"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let app = root.join("app");
+        std::fs::write(root.join("assets/trumpet.sfz"), "").unwrap();
+        std::fs::write(app.join("assets/default.sf2"), "").unwrap();
+        let find = |value: &str| super::resolve_asset_path(value, &song, &app);
+        assert_eq!(find("assets/trumpet.sfz"), root.join("assets/trumpet.sfz"));
+        assert_eq!(find("assets/default.sf2"), app.join("assets/default.sf2"), "the app's own files still work");
+        // The nearest folder wins, starting with the song's own.
+        std::fs::write(root.join("projects/assets/trumpet.sfz"), "").unwrap();
+        assert_eq!(find("assets/trumpet.sfz"), root.join("projects/assets/trumpet.sfz"));
+        // Not found anywhere: named beside the song, where it belongs.
+        assert_eq!(find("assets/gone.wav"), song.join("assets/gone.wav"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stale_writes_and_invalid_projects_preserve_disk_and_backup() {

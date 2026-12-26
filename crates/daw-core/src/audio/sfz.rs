@@ -443,11 +443,13 @@ fn preprocess_sfz(
     path: &Path,
     defines: &mut Vec<(String, String)>,
     out_chunks: &mut Vec<(PathBuf, String)>,
+    files: &mut Vec<PathBuf>,
     depth: usize,
 ) -> Result<()> {
     anyhow::ensure!(depth <= MAX_INCLUDE_DEPTH, "SFZ #include recursion exceeds {MAX_INCLUDE_DEPTH}");
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read SFZ file {}", path.display()))?;
+    files.push(path.to_path_buf());
     let base_dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let mut cur_buf = String::new();
 
@@ -481,7 +483,7 @@ fn preprocess_sfz(
             let rel = apply_defines(rest.trim().trim_matches('"'), defines);
             let rel = normalize_sfz_path(&rel);
             let inc_path = base_dir.join(&rel);
-            preprocess_sfz(&inc_path, defines, out_chunks, depth + 1)?;
+            preprocess_sfz(&inc_path, defines, out_chunks, files, depth + 1)?;
             continue;
         }
         cur_buf.push_str(&apply_defines(line, defines));
@@ -739,6 +741,42 @@ fn load_sample_cached(
     Ok((buf, src_sr))
 }
 
+/// The files behind an SFZ instrument.
+#[derive(Debug, Default)]
+pub struct SfzFiles {
+    /// The instrument, the files it includes and the samples it plays.
+    pub found: Vec<PathBuf>,
+    /// Samples it names that do not exist, or that are tied to one computer by
+    /// an absolute path.
+    pub missing: Vec<String>,
+}
+
+/// List the files an SFZ instrument needs, found the same way as when it is played.
+pub fn files_used(path: &Path) -> Result<SfzFiles> {
+    let parsed = ParsedSfz::read(path)?;
+    let mut files = SfzFiles { found: parsed.files.clone(), missing: Vec::new() };
+    for (props, sample) in parsed.playable() {
+        let fixed = [Some(sample), props.default_path.as_deref()].into_iter().flatten().any(|p| Path::new(p).is_absolute());
+        match resolve_sample_path(&parsed.root_dir, props, sample).filter(|_| !fixed) {
+            Some(found) => files.found.push(found),
+            None => files.missing.push(sample.to_owned()),
+        }
+    }
+    files.found.sort();
+    files.found.dedup();
+    files.missing.sort();
+    files.missing.dedup();
+    Ok(files)
+}
+
+/// An SFZ file and its includes, read but with no samples loaded.
+struct ParsedSfz {
+    root_dir: PathBuf,
+    files: Vec<PathBuf>,
+    initial_cc: [u8; 128],
+    regions: Vec<RegionProps>,
+}
+
 impl SfzInstrument {
     pub fn load(path: &Path, sample_rate: u32) -> Result<Self> {
         let mut cache = HashMap::new();
@@ -750,10 +788,103 @@ impl SfzInstrument {
         sample_rate: u32,
         sample_cache: &mut HashMap<PathBuf, Arc<SampleBuf>>,
     ) -> Result<Self> {
+        let parsed = ParsedSfz::read(path)?;
+        let mut regions = Vec::new();
+        for (props, sample_rel) in parsed.playable() {
+            let Some(sample_path) = resolve_sample_path(&parsed.root_dir, props, sample_rel) else {
+                continue;
+            };
+            let Ok((sample, src_sr)) = load_sample_cached(&sample_path, sample_rate, sample_cache) else {
+                continue;
+            };
+            let len = sample.left.len();
+            if len == 0 {
+                continue;
+            }
+            let scale = if src_sr > 0 && sample_rate > 0 && src_sr != sample_rate {
+                sample_rate as f64 / src_sr as f64
+            } else {
+                1.0
+            };
+            let scale_idx = |v: usize| ((v as f64) * scale).round() as usize;
+            let mut loop_mode = props.loop_mode.unwrap_or_else(|| {
+                if sample.embedded_loop.is_some() {
+                    LoopMode::LoopContinuous
+                } else {
+                    LoopMode::NoLoop
+                }
+            });
+            let (loop_start, loop_end) = match loop_mode {
+                LoopMode::LoopContinuous | LoopMode::LoopSustain => {
+                    let explicit = match (props.loop_start, props.loop_end) {
+                        (Some(s), Some(e)) => {
+                            let ss = scale_idx(s).min(len.saturating_sub(2));
+                            let ee = scale_idx(e).min(len.saturating_sub(1));
+                            (ee > ss).then_some((ss, ee))
+                        }
+                        _ => None,
+                    };
+                    if let Some(bounds) = explicit.or(sample.embedded_loop) {
+                        bounds
+                    } else {
+                        loop_mode = LoopMode::NoLoop;
+                        (0, 0)
+                    }
+                }
+                _ => (0, 0),
+            };
+            let pitch_keycenter = props.pitch_keycenter.unwrap_or(props.lokey);
+            let default_rel = if loop_mode == LoopMode::OneShot { 0.03 } else { 0.12 };
+            regions.push(SfzRegion {
+                sample,
+                lokey: props.lokey.min(props.hikey),
+                hikey: props.hikey.max(props.lokey),
+                pitch_keycenter,
+                lovel: props.lovel.min(props.hivel),
+                hivel: props.hivel.max(props.lovel),
+                pitch_keytrack: props.pitch_keytrack,
+                tune_cents: props.tune_cents,
+                transpose: props.transpose,
+                volume_gain: 10.0f32.powf(props.volume_db / 20.0),
+                pan: (props.pan_pct / 100.0).clamp(-1.0, 1.0),
+                pan_oncc: props.pan_oncc.clone(),
+                amp_veltrack: props.amp_veltrack,
+                loop_mode,
+                loop_start,
+                loop_end,
+                offset: scale_idx(props.offset).min(len.saturating_sub(1)),
+                ampeg_attack: props.ampeg_attack,
+                ampeg_decay: props.ampeg_decay,
+                ampeg_sustain: props.ampeg_sustain / 100.0,
+                ampeg_release: props.ampeg_release.unwrap_or(default_rel),
+                group: props.group,
+                off_by: props.off_by,
+                off_mode: props.off_mode,
+                seq_length: props.seq_length,
+                seq_position: props.seq_position,
+                lorand: props.lorand,
+                hirand: props.hirand,
+                locc: props.locc.clone(),
+                hicc: props.hicc.clone(),
+            });
+        }
+
+        anyhow::ensure!(!regions.is_empty(), "SFZ {} produced 0 playable regions", path.display());
+        Ok(Self {
+            path: path.to_path_buf(),
+            initial_cc: parsed.initial_cc,
+            regions,
+        })
+    }
+}
+
+impl ParsedSfz {
+    fn read(path: &Path) -> Result<Self> {
         let root_dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let mut defines = Vec::new();
         let mut chunks = Vec::new();
-        preprocess_sfz(path, &mut defines, &mut chunks, 0)?;
+        let mut files = Vec::new();
+        preprocess_sfz(path, &mut defines, &mut chunks, &mut files, 0)?;
 
         let mut initial_cc = [0u8; 128];
         initial_cc[7] = 100;
@@ -834,98 +965,15 @@ impl SfzInstrument {
             raw_regions.push(reg);
         }
 
-        let mut regions = Vec::new();
-        for props in raw_regions {
-            if matches!(props.trigger, TriggerMode::Release | TriggerMode::Other) {
-                continue;
-            }
-            let Some(sample_rel) = props.sample.as_deref() else {
-                continue;
-            };
-            let Some(sample_path) = resolve_sample_path(&root_dir, &props, sample_rel) else {
-                continue;
-            };
-            let Ok((sample, src_sr)) = load_sample_cached(&sample_path, sample_rate, sample_cache) else {
-                continue;
-            };
-            let len = sample.left.len();
-            if len == 0 {
-                continue;
-            }
-            let scale = if src_sr > 0 && sample_rate > 0 && src_sr != sample_rate {
-                sample_rate as f64 / src_sr as f64
-            } else {
-                1.0
-            };
-            let scale_idx = |v: usize| ((v as f64) * scale).round() as usize;
-            let mut loop_mode = props.loop_mode.unwrap_or_else(|| {
-                if sample.embedded_loop.is_some() {
-                    LoopMode::LoopContinuous
-                } else {
-                    LoopMode::NoLoop
-                }
-            });
-            let (loop_start, loop_end) = match loop_mode {
-                LoopMode::LoopContinuous | LoopMode::LoopSustain => {
-                    let explicit = match (props.loop_start, props.loop_end) {
-                        (Some(s), Some(e)) => {
-                            let ss = scale_idx(s).min(len.saturating_sub(2));
-                            let ee = scale_idx(e).min(len.saturating_sub(1));
-                            (ee > ss).then_some((ss, ee))
-                        }
-                        _ => None,
-                    };
-                    if let Some(bounds) = explicit.or(sample.embedded_loop) {
-                        bounds
-                    } else {
-                        loop_mode = LoopMode::NoLoop;
-                        (0, 0)
-                    }
-                }
-                _ => (0, 0),
-            };
-            let pitch_keycenter = props.pitch_keycenter.unwrap_or(props.lokey);
-            let default_rel = if loop_mode == LoopMode::OneShot { 0.03 } else { 0.12 };
-            regions.push(SfzRegion {
-                sample,
-                lokey: props.lokey.min(props.hikey),
-                hikey: props.hikey.max(props.lokey),
-                pitch_keycenter,
-                lovel: props.lovel.min(props.hivel),
-                hivel: props.hivel.max(props.lovel),
-                pitch_keytrack: props.pitch_keytrack,
-                tune_cents: props.tune_cents,
-                transpose: props.transpose,
-                volume_gain: 10.0f32.powf(props.volume_db / 20.0),
-                pan: (props.pan_pct / 100.0).clamp(-1.0, 1.0),
-                pan_oncc: props.pan_oncc,
-                amp_veltrack: props.amp_veltrack,
-                loop_mode,
-                loop_start,
-                loop_end,
-                offset: scale_idx(props.offset).min(len.saturating_sub(1)),
-                ampeg_attack: props.ampeg_attack,
-                ampeg_decay: props.ampeg_decay,
-                ampeg_sustain: props.ampeg_sustain / 100.0,
-                ampeg_release: props.ampeg_release.unwrap_or(default_rel),
-                group: props.group,
-                off_by: props.off_by,
-                off_mode: props.off_mode,
-                seq_length: props.seq_length,
-                seq_position: props.seq_position,
-                lorand: props.lorand,
-                hirand: props.hirand,
-                locc: props.locc,
-                hicc: props.hicc,
-            });
-        }
+        Ok(Self { root_dir, files, initial_cc, regions: raw_regions })
+    }
 
-        anyhow::ensure!(!regions.is_empty(), "SFZ {} produced 0 playable regions", path.display());
-        Ok(Self {
-            path: path.to_path_buf(),
-            initial_cc,
-            regions,
-        })
+    /// Regions that can sound, with the sample each one names.
+    fn playable(&self) -> impl Iterator<Item = (&RegionProps, &str)> {
+        self.regions
+            .iter()
+            .filter(|props| !matches!(props.trigger, TriggerMode::Release | TriggerMode::Other))
+            .filter_map(|props| Some((props, props.sample.as_deref()?)))
     }
 }
 

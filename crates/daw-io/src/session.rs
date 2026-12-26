@@ -650,6 +650,27 @@ fn sanitize_checkpoint_id(base: &Path, label: &str, revision: u64) -> String {
     cleaned
 }
 
+/// Where a song keeps its recordings, exports and versions: beside its file.
+fn song_folder(project_path: Option<&Path>) -> Result<PathBuf> {
+    Ok(match project_path.and_then(Path::parent) {
+        Some(folder) => std::path::absolute(folder)?,
+        None => unsaved_song_folder(&std::env::current_dir()?, crate::config::music_folder()),
+    })
+}
+
+/// A song without a file uses the folder daw-ai runs in. An installed daw-ai runs
+/// in a system folder it cannot write to, so there the song uses `daw-ai` in the
+/// music folder.
+fn unsaved_song_folder(running_in: &Path, music: Option<PathBuf>) -> PathBuf {
+    if tempfile::tempfile_in(running_in).is_ok() {
+        return running_in.to_path_buf();
+    }
+    music
+        .map(|music| music.join("daw-ai"))
+        .filter(|folder| std::fs::create_dir_all(folder).is_ok())
+        .unwrap_or_else(|| running_in.to_path_buf())
+}
+
 /// Lightweight live-session status read without cloning or hashing the project.
 #[derive(Clone, Debug)]
 pub struct SessionStatus {
@@ -1685,10 +1706,33 @@ impl Service {
         Ok((response, false))
     }
 }
+/// The shared song as a frontend last saw it.
+#[derive(Clone)]
+struct Seen {
+    revision: u64,
+    hash: String,
+    project: Arc<Project>,
+}
+
+impl Seen {
+    fn new(state: &Response) -> Self {
+        Self {
+            revision: state.revision,
+            hash: state.project_hash.clone(),
+            project: Arc::new(state.project.clone()),
+        }
+    }
+
+    fn first(service: &Service, hash: String) -> Arc<Mutex<Self>> {
+        let project = Arc::new(service.session.lock().unwrap().project.clone());
+        Arc::new(Mutex::new(Self { revision: 0, hash, project }))
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveSession {
     service: Arc<Service>,
-    seen: Arc<Mutex<(u64, String)>>,
+    seen: Arc<Mutex<Seen>>,
     synced_generation: Arc<Mutex<Option<u64>>>,
     pub socket: PathBuf,
 }
@@ -1715,8 +1759,8 @@ impl LiveSession {
     pub fn local(project: Project, project_path: Option<&Path>, host: &crate::Host) -> Result<Self> {
         let (service, hash) = Self::host_service(project, project_path, host)?;
         Ok(Self {
+            seen: Seen::first(&service, hash),
             service,
-            seen: Arc::new(Mutex::new((0, hash))),
             synced_generation: Arc::new(Mutex::new(None)),
             socket: PathBuf::new(),
         })
@@ -1726,11 +1770,8 @@ impl LiveSession {
         -> Result<(Arc<Service>, String)> {
         let hash = format::project_revision(&project)?;
         let mut session = Session::new(project)?;
-        session.project_directory = Some(std::path::absolute(
-            project_path
-                .and_then(Path::parent)
-                .unwrap_or(Path::new(".")),
-        )?);
+        let base = song_folder(project_path)?;
+        session.project_directory = Some(base.clone());
         let disk_hash = project_path.and_then(|p| format::revision(p).ok().flatten());
         let service = Arc::new(Service {
             session: Mutex::new(session),
@@ -1744,11 +1785,7 @@ impl LiveSession {
             resources_pending_at: AtomicU64::new(0),
             error: host.engine_error.clone(),
             master_scope: host.vis_buf.clone(),
-            base: Mutex::new(std::path::absolute(
-                project_path
-                    .and_then(Path::parent)
-                    .unwrap_or(Path::new(".")),
-            )?),
+            base: Mutex::new(base),
             project_file: Mutex::new(
                 project_path
                     .and_then(Path::file_name)
@@ -1791,11 +1828,7 @@ impl LiveSession {
     fn headless_service(project: Project, project_path: Option<&Path>)
         -> Result<(Arc<Service>, String, crossbeam_channel::Receiver<SequencerCommand>)> {
         let hash = format::project_revision(&project)?;
-        let base_dir = std::path::absolute(
-            project_path
-                .and_then(Path::parent)
-                .unwrap_or(Path::new(".")),
-        )?;
+        let base_dir = song_folder(project_path)?;
         let mut session = Session::new(project)?;
         session.project_directory = Some(base_dir.clone());
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -1850,6 +1883,8 @@ impl LiveSession {
     }
     #[cfg(unix)]
     fn bind(service: Arc<Service>, hash: String, socket: PathBuf) -> Result<Self> {
+        // Before agents can connect and change the song.
+        let seen = Seen::first(&service, hash);
         let listener = UnixListener::bind(&socket)?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
@@ -1934,8 +1969,8 @@ impl LiveSession {
             let _ = std::fs::remove_file(cleanup);
         });
         Ok(Self {
+            seen,
             service,
-            seen: Arc::new(Mutex::new((0, hash))),
             synced_generation: Arc::new(Mutex::new(None)),
             socket,
         })
@@ -2257,7 +2292,7 @@ impl LiveSession {
         let resp = self.service.execute(&Request {
             version: 1,
             operation_id: operation_id(),
-            expected_revision: Some(seen.0),
+            expected_revision: Some(seen.revision),
             expected_document_generation: Some(doc_gen),
             command: Command::Batch {
                 label: format!("Restore version: {}", loaded.manifest.name),
@@ -2269,7 +2304,7 @@ impl LiveSession {
         if let Some(e) = &resp.error {
             anyhow::bail!("{}: {}", e.code, e.message);
         }
-        *self.seen.lock().unwrap() = (resp.revision, resp.project_hash.clone());
+        *self.seen.lock().unwrap() = Seen::new(&resp);
         Ok(resp)
     }
 
@@ -2643,7 +2678,7 @@ impl LiveSession {
             }
         }
         drop(song);
-        *self.seen.lock().unwrap() = (resp.revision, resp.project_hash.clone());
+        *self.seen.lock().unwrap() = Seen::new(&resp);
         Ok(resp)
     }
 
@@ -2704,7 +2739,7 @@ impl LiveSession {
         self.service.hash_count.fetch_add(1, Ordering::Relaxed);
         let hash = format::project_revision(project)?;
         let mut seen = self.seen.lock().unwrap();
-        if hash == seen.1 && path.is_none() && !replace_document {
+        if hash == seen.hash && path.is_none() && !replace_document {
             return Ok(());
         }
         // The file name says which saved versions belong to the song, so it changes
@@ -2719,7 +2754,7 @@ impl LiveSession {
             &Request {
                 version: 1,
                 operation_id: operation_id(),
-                expected_revision: Some(seen.0),
+                expected_revision: Some(seen.revision),
                 expected_document_generation: None,
                 command: Command::Batch {
                     label: if replace_document {
@@ -2746,10 +2781,14 @@ impl LiveSession {
                 .map(|n| n.to_string_lossy().into_owned());
         }
         drop(session);
-        *seen = (r.revision, r.project_hash);
+        *seen = Seen::new(&r);
         *self.synced_generation.lock().unwrap() = None;
         Ok(())
     }
+    /// Share local edits and take in everyone else's. Edits made at the same time
+    /// to different things are combined; returns whether `project` changed. When
+    /// both sides changed the same thing nothing is lost: `project` keeps the local
+    /// edit and the error says what clashed, until `reconcile` settles it.
     pub fn sync(&self, project: &mut Project) -> Result<bool> {
         self.sync_inner(project, None)
     }
@@ -2771,35 +2810,52 @@ impl LiveSession {
         if !skip_local_hash {
             self.service.hash_count.fetch_add(1, Ordering::Relaxed);
             let hash = format::project_revision(project)?;
-            if hash != seen.1 {
-                let r = self.service.execute(&Request {
-                    version: 1,
-                    operation_id: operation_id(),
-                    expected_revision: Some(seen.0),
-                    expected_document_generation: None,
-                    command: Command::Batch {
-                        label: "local edit".into(),
-                        edits: vec![Edit::Replace {
-                            project: project.clone(),
-                        }],
-                    },
-                })?;
-                if let Some(e) = r.error {
-                    anyhow::bail!("{}: {} (local changes retained)", e.code, e.message);
+            if hash != seen.hash {
+                let mut base = seen.clone();
+                let mut next = project.clone();
+                let mut combined = false;
+                // Someone else's edit can arrive again before ours is shared.
+                for _ in 0..4 {
+                    if format::project_revision(&next)? != base.hash {
+                        let r = self.service.execute(&Request {
+                            version: 1,
+                            operation_id: operation_id(),
+                            expected_revision: Some(base.revision),
+                            expected_document_generation: None,
+                            command: Command::Batch {
+                                label: "local edit".into(),
+                                edits: vec![Edit::Replace { project: next.clone() }],
+                            },
+                        })?;
+                        match &r.error {
+                            None => base = Seen::new(&r),
+                            Some(e) if e.code == "revision_conflict" => {
+                                next = daw_core::project::merge::merge(&base.project, &next, &r.project).map_err(|what| {
+                                    anyhow::anyhow!("You and an agent both changed {what}. Your version is kept here")
+                                })?;
+                                base = Seen::new(&r);
+                                combined = true;
+                                continue;
+                            }
+                            Some(e) => anyhow::bail!("{}: {} (local changes retained)", e.code, e.message),
+                        }
+                    }
+                    *project = next;
+                    *seen = base;
+                    *synced_gen = local_generation;
+                    return Ok(combined);
                 }
-                *seen = (r.revision, r.project_hash);
-                *synced_gen = local_generation;
-                return Ok(false);
+                anyhow::bail!("The song keeps changing. Your version is kept here");
             }
             *synced_gen = local_generation;
         }
-        if self.service.session.lock().unwrap().revision == seen.0 {
+        if self.service.session.lock().unwrap().revision == seen.revision {
             return Ok(false);
         }
         let r = self.inspect()?;
-        let changed = r.revision != seen.0;
+        let changed = r.revision != seen.revision;
+        *seen = Seen::new(&r);
         *project = r.project;
-        *seen = (r.revision, r.project_hash);
         *synced_gen = local_generation;
         Ok(changed)
     }
@@ -2816,8 +2872,8 @@ impl LiveSession {
             format::save_if_unchanged(&self.runtime_project(project), &path, None)?;
             backup = Some(path);
         }
+        *seen = Seen::new(&state);
         *project = state.project;
-        *seen = (state.revision, state.project_hash);
         *self.synced_generation.lock().unwrap() = None;
         Ok(backup)
     }
@@ -2827,15 +2883,15 @@ impl LiveSession {
         let r = self.service.execute(&Request {
             version: 1,
             operation_id: operation_id(),
-            expected_revision: Some(seen.0),
+            expected_revision: Some(seen.revision),
             expected_document_generation: None,
             command: if redo { Command::Redo } else { Command::Undo },
         })?;
         if let Some(e) = r.error {
             anyhow::bail!("{}", e.message);
         }
+        *seen = Seen::new(&r);
         *project = r.project;
-        *seen = (r.revision, r.project_hash);
         *self.synced_generation.lock().unwrap() = None;
         Ok(())
     }
@@ -2917,7 +2973,7 @@ impl LiveSession {
         let r = self.service.execute(&Request {
             version: daw_core::session::PROTOCOL_VERSION,
             operation_id: operation_id(),
-            expected_revision: Some(seen.0),
+            expected_revision: Some(seen.revision),
             expected_document_generation: Some(document_generation),
             command: Command::Batch {
                 label,
@@ -2958,8 +3014,8 @@ impl LiveSession {
         // Keep the live audio strip smoothly on the committed value immediately
         // without waiting for a bar-boundary UpdateRevision swap.
         self.service.emit_mix_param(track_id, param, clamped);
+        *seen = Seen::new(&r);
         *local_project = r.project;
-        *seen = (r.revision, r.project_hash);
         *self.synced_generation.lock().unwrap() = None;
         Ok(())
     }
@@ -3000,11 +3056,74 @@ mod tests {
     #[cfg(unix)]
     fn memory_session(base: Project, path: &Path) -> (LiveSession, crossbeam_channel::Receiver<SequencerCommand>) {
         let (service, hash, rx) = LiveSession::headless_service(base, Some(path)).unwrap();
-        (LiveSession { service, seen: Arc::new(Mutex::new((0, hash))),
+        (LiveSession { seen: Seen::first(&service, hash), service,
             synced_generation: Arc::new(Mutex::new(None)), socket: PathBuf::new() }, rx)
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_made_during_an_agents_edit_is_combined_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut song = Project::default_project();
+        let (live, _rx) = LiveSession::start_headless(song.clone(), Some(&dir.path().join("s.daw.json")), dir.path().join("s.sock")).unwrap();
+        let agent = |id: &str, edit: Edit| {
+            let revision = live.inspect().unwrap().revision;
+            let r = live.service.execute(&Request {
+                version: 1, operation_id: id.into(), expected_revision: Some(revision), expected_document_generation: None,
+                command: Command::Batch { label: "agent".into(), edits: vec![edit] },
+            }).unwrap();
+            assert!(r.error.is_none());
+        };
+        let shared = || live.inspect().unwrap().project;
+
+        // The window has an edit it has not shared yet when the agent's arrives.
+        song.tracks[0].volume = 0.33;
+        agent("a1", Edit::Tempo { bpm: 141.0 });
+        assert!(live.sync(&mut song).unwrap(), "the window redraws");
+        assert_eq!((song.project.bpm, song.tracks[0].volume), (141.0, 0.33));
+        assert_eq!(format::project_revision(&song).unwrap(), format::project_revision(&shared()).unwrap());
+        assert!(!live.sync(&mut song).unwrap(), "and is level with the session again");
+        // Undo takes back the user's own edit first.
+        live.history(false, &mut song).unwrap();
+        assert_eq!((song.project.bpm, song.tracks[0].volume), (141.0, 0.8));
+
+        // Both changed the tempo: nothing is lost, and Sync settles it.
+        song.project.bpm = 90.0;
+        agent("a2", Edit::Tempo { bpm: 150.0 });
+        let error = live.sync(&mut song).unwrap_err().to_string();
+        assert!(error.contains("the song's bpm"), "{error}");
+        assert_eq!((song.project.bpm, shared().project.bpm), (90.0, 150.0));
+        assert!(live.reconcile(&mut song).unwrap().is_some());
+        assert_eq!(song.project.bpm, 150.0);
+        assert!(!live.sync(&mut song).unwrap());
+
+        // A fader move the agent overtook gives way without leaving the window behind.
+        agent("a3", Edit::Track { id: "t2".into(), volume: Some(0.5), pan: None, muted: None });
+        let generation = live.document_generation();
+        assert!(live.commit_track_mix(generation, "t2", MixPreviewParam::Volume, 0.9, 1, &mut song).is_err());
+        live.sync(&mut song).unwrap();
+        assert_eq!(song.tracks[1].volume, 0.5);
+        agent("a4", Edit::Tempo { bpm: 101.0 });
+        assert!(live.sync(&mut song).unwrap());
+        assert_eq!(song.project.bpm, 101.0);
+    }
+
+    #[test]
+    fn an_unsaved_song_records_where_it_can_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("Music");
+        let system = dir.path().join("not-writable");
+        let folder = unsaved_song_folder(&system, Some(music.clone()));
+        assert_eq!(folder, music.join("daw-ai"));
+        std::fs::write(folder.join("take.wav"), b"").unwrap();
+        // Run from the source tree, a song keeps using that folder.
+        assert_eq!(unsaved_song_folder(dir.path(), Some(music.clone())), dir.path());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "checking leaves nothing behind");
+        // Nowhere to go: keep the folder, so the failure names it.
+        assert_eq!(unsaved_song_folder(&system, None), system);
+    }
+
     #[test]
     fn opening_another_song_never_imports_previous_versions() {
         let dir = tempfile::tempdir().unwrap();

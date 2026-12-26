@@ -288,6 +288,12 @@ impl DawView {
                 | daw_core::project::Instrument::Sfz { .. } => accent,
                 _ => theme.text_dim,
             };
+            let missing = self.missing_sounds.iter().find(|m| m.track_id == id);
+            let (instr, instr_color, instr_help) = match missing {
+                Some(m) => ("⚠ Sound not found".to_string(), METER_WARN, format!("Not on this computer: {}", m.files.join(", "))),
+                None => (instr.clone(), instr_color, instr),
+            };
+            let is_missing = missing.is_some();
             let tcolor = track_color(ti);
             let th = self.track_h(&id);
 
@@ -413,8 +419,12 @@ impl DawView {
                             .child(self.track_input_button(t, cx))
                             .children((t.track_type == daw_core::project::TrackType::Audio).then(|| self.track_monitor_button(t, cx)))
                             .child(div().id(SharedString::from(format!("instrument-{id}")))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("{}-{id}", if is_missing { "missing-sound" } else { "instrument" })
+                                })
                                 .tooltip({
-                                    let text = SharedString::from(instr.clone());
+                                    let text = SharedString::from(instr_help);
                                     move |_w, cx| cx.new(|_| TextTooltip { theme, text: text.clone() }).into()
                                 })
                                 .flex_1().min_w(px(0.)).truncate().text_color(rgb(instr_color)).child(instr))

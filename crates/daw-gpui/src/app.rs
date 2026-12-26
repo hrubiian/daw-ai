@@ -97,6 +97,13 @@ type BalanceResultSlot = std::sync::Arc<
     std::sync::Mutex<Option<(String, Result<Vec<daw_core::audio::balance::BalanceResult>, String>)>>,
 >;
 
+#[derive(Default)]
+struct ShareCopy {
+    progress: std::sync::Arc<daw_core::project::share::CopyProgress>,
+    /// Filled when the copy ends; the message inside is empty if no folder was chosen.
+    result: std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>,
+}
+
 /// GPUI root view: owns the headless state and the engine `Host`.
 pub struct DawView {
     st: HeadlessState,
@@ -107,6 +114,8 @@ pub struct DawView {
     /// Set by a background export thread; drained into `st.status` each frame.
     export_result: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     export_control: Option<std::sync::Arc<daw_core::render_control::RenderControl>>,
+    /// A running "Save Copy with Sounds".
+    share_copy: Option<ShareCopy>,
     /// Set by the background "Load" file dialog; the picked path is drained and
     /// opened each frame.
     load_result: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
@@ -157,6 +166,13 @@ pub struct DawView {
     confirm_then: ConfirmThen,
     /// Engine failure last drawn beside the status line.
     engine_error_shown: Option<String>,
+    /// Tracks whose sounds are not on this computer, and the revision they were
+    /// looked up for.
+    missing_sounds: Vec<daw_core::project::format::MissingSounds>,
+    missing_sounds_checked: Option<(u64, u64)>,
+    /// What to tell the musician while this window and the shared song disagree
+    /// about the same thing.
+    sync_clash: Option<String>,
     /// External file state already reported by JAM (conflict or parse error),
     /// so a broken or conflicting file is announced once, not every tick.
     jam_reported: Option<(Option<std::time::SystemTime>, JamIssue)>,
@@ -242,6 +258,7 @@ impl DawView {
             live_status,
             export_result: Default::default(),
             export_control: None,
+            share_copy: None,
             load_result: Default::default(),
             sample_import: None,
             pad_load_result: Default::default(),
@@ -274,6 +291,9 @@ impl DawView {
             close_after_save: false,
             confirm_then: ConfirmThen::Close,
             engine_error_shown: None,
+            missing_sounds: Vec::new(),
+            missing_sounds_checked: None,
+            sync_clash: None,
             jam_reported: None,
             armed_track: None,
             armed_input: None,
@@ -1825,17 +1845,7 @@ impl DawView {
             self.save_as_dialog();
             return;
         }
-        // Capture live plugin state into the project first (blob per slot).
-        if !self.st.clap_meta.is_empty() {
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD;
-            for (uid, blob) in self
-                .host
-                .collect_clap_state(std::time::Duration::from_millis(100))
-            {
-                self.st.project.set_clap_state(&uid, b64.encode(blob));
-            }
-        }
+        self.capture_plugin_state();
         let path = self.st.project_path.clone()
             .unwrap_or_else(|| std::path::PathBuf::from("untitled.daw.json"));
         let persisted = self.host.session.as_ref().filter(|s| Some(s.project_directory().as_path()) != path.parent()).map(|s| s.runtime_project(&self.st.project)).unwrap_or_else(|| self.st.project.clone());
@@ -1853,6 +1863,60 @@ impl DawView {
             }
             Err(e) => self.st.set_status(format!("save failed: {e}")),
         }
+    }
+
+    /// Ask where to put a folder with the song and its sounds. Choosing the menu
+    /// item again while it is copying cancels.
+    fn share_dialog(&mut self) {
+        if let Some(copy) = &self.share_copy {
+            copy.progress.cancelled.store(true, Ordering::Relaxed);
+            self.st.set_status("cancelling the copy…");
+            return;
+        }
+        self.start_share(|| rfd::FileDialog::new().set_title("Choose where to put the folder").pick_folder());
+    }
+
+    fn start_share(&mut self, pick: impl FnOnce() -> Option<PathBuf> + Send + 'static) {
+        self.capture_plugin_state();
+        let song = self.st.project.clone();
+        let name = self.st.project_path.as_deref().and_then(std::path::Path::file_name)
+            .map(|file| file.to_string_lossy().trim_end_matches(".json").trim_end_matches(".daw").to_owned())
+            .unwrap_or_else(|| song.project.name.clone());
+        let legacy = std::env::current_dir().unwrap_or_default();
+        let base = self.host.session.as_ref().map(|s| s.project_directory())
+            .or_else(|| self.st.project_path.as_deref().and_then(std::path::Path::parent).map(PathBuf::from))
+            .unwrap_or_else(|| legacy.clone());
+        let copy = ShareCopy::default();
+        let (progress, result) = (copy.progress.clone(), copy.result.clone());
+        self.share_copy = Some(copy);
+        std::thread::spawn(move || {
+            let message = pick().map(|into| {
+                match daw_core::project::share::save_copy_with_sounds(&song, &name, &base, &legacy, &into, &progress) {
+                    Ok(shared) if shared.missing.is_empty() => format!("saved a copy with its sounds: {}", shared.folder.display()),
+                    Ok(shared) => format!("⚠ saved a copy, but {} sounds are missing ({}): {}", shared.missing.len(), shared.missing.join(", "), shared.folder.display()),
+                    Err(_) if progress.cancelled.load(Ordering::Relaxed) => "copy cancelled".into(),
+                    Err(error) => format!("the copy failed: {error:#}"),
+                }
+            });
+            if let Ok(mut slot) = result.lock() { *slot = Some(message); }
+        });
+    }
+
+    /// Show how far the copy is, and what came of it.
+    fn poll_share(&mut self) -> bool {
+        let Some(copy) = &self.share_copy else { return false };
+        if let Some(message) = copy.result.lock().ok().and_then(|mut slot| slot.take()) {
+            if let Some(message) = message { self.st.set_status(message); }
+            self.share_copy = None;
+            return true;
+        }
+        let total = copy.progress.total.load(Ordering::Relaxed);
+        if total == 0 || copy.progress.cancelled.load(Ordering::Relaxed) { return false; }
+        let done = copy.progress.copied.load(Ordering::Relaxed);
+        let text = format!("copying sounds… {}% of {} MB (File menu to cancel)", done * 100 / total, total.div_ceil(1_000_000));
+        let changed = self.st.status != text;
+        if changed { self.st.set_status(text); }
+        changed
     }
 
     fn export_audio(&mut self, format: daw_core::audio::ExportFormat) {
@@ -1897,6 +1961,20 @@ impl DawView {
 
     /// Open a native "Save As" file dialog; the chosen path is drained in pump(),
     /// which sets project_path and calls save_project().
+    /// Capture live plugin state into the project (blob per slot).
+    fn capture_plugin_state(&mut self) {
+        if !self.st.clap_meta.is_empty() {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            for (uid, blob) in self
+                .host
+                .collect_clap_state(std::time::Duration::from_millis(100))
+            {
+                self.st.project.set_clap_state(&uid, b64.encode(blob));
+            }
+        }
+    }
+
     fn save_as_dialog(&mut self) {
         if self.save_as_pending { return; }
         self.save_as_pending = true;
@@ -2090,6 +2168,7 @@ impl DawView {
         self.st.remember_audio_clip();
         let mut changed = self.pump_ampforge();
         changed |= self.finish_transcription();
+        changed |= self.poll_share();
         changed |= self.jam_hud.poll_session(self.host.session.as_ref());
         if let Some(gesture) = &self.active_mix_gesture {
             if gesture.last_input.elapsed() >= std::time::Duration::from_millis(180) {
@@ -2099,7 +2178,9 @@ impl DawView {
         if let Some(session) = &self.host.session {
 
             let playing = session.playing();
-            if self.last_session_poll.elapsed() >= std::time::Duration::from_millis(50) {
+            // A clash waits for the musician, so there is no hurry to look again.
+            let every = std::time::Duration::from_millis(if self.sync_clash.is_some() { 500 } else { 50 });
+            if self.last_session_poll.elapsed() >= every {
             self.last_session_poll = std::time::Instant::now();
             let rows = session.cue_rows();
             if rows != self.ab_overlay.rows {
@@ -2120,20 +2201,37 @@ impl DawView {
                     d.reply_id == *r && d.compared && matches!(d.status, daw_core::session::CueStatus::Auditioning | daw_core::session::CueStatus::DraftReady)))) {
                 self.ab_overlay.last_heard_take = None;
             }
-            let live_status = Some(session.status_line());
+            // Dragging makes many revisions a second; the files change rarely.
+            let now = (session.document_generation(), session.status().revision);
+            let dragging = self.st.audio_drag.is_some();
+            if self.missing_sounds_checked != Some(now) && !dragging {
+                self.missing_sounds_checked = Some(now);
+                self.missing_sounds = daw_core::project::format::missing_sounds(&session.runtime_project(&self.st.project));
+            }
+            // Which tracks stay silent matters more than the paths that failed to load.
+            let live_status = Some(match daw_core::project::format::missing_sounds_summary(&self.missing_sounds) {
+                Some(missing) => format!("⚠ {missing} · Session r{}", now.1),
+                None => session.status_line(),
+            });
             changed |= self.live_status != live_status;
             self.live_status = live_status;
             if self.active_mix_gesture.is_none() {
                 match session.sync(&mut self.st.project) {
                     Ok(updated) => {
                         changed |= updated;
+                        if let Some(clash) = self.sync_clash.take() {
+                            if self.st.status == clash { self.st.set_status(""); }
+                            changed = true;
+                        }
                         // An agent's edit must not yank the musician's selection
                         // back to the first track; only repair what vanished.
                         if updated { self.validate_track_monitor(); self.reconcile_selection(); self.sync_midi_strip(); }
                     }
                     Err(e) => {
-                        let text = format!("{e} — press Sync session to accept the shared version");
-                        changed |= self.st.status != text; self.st.set_status(text);
+                        let text = format!("⚠ {e}. Press Sync to use the shared one; yours is saved as a copy");
+                        changed |= self.st.status != text;
+                        self.st.set_status(text.clone());
+                        self.sync_clash = Some(text);
                     }
                 }
             }
@@ -3174,6 +3272,12 @@ impl Render for DawView {
                 .child(if dirty { format!("{project_name} · unsaved") } else { project_name.to_string() })
                 .tooltip(move |_, cx| cx.new(|_| TextTooltip { theme, text: project_name.clone() }).into()))
             .child(theme.header_divider())
+            .children(self.sync_clash.is_some().then(|| {
+                div().id("sync-session").debug_selector(|| "sync-session".into())
+                    .flex_shrink_0().px_2().rounded_sm().cursor_pointer()
+                    .bg(rgb(METER_WARN)).text_color(rgb(ON_CLIP)).child("Sync")
+                    .on_click(cx.listener(|this, _, _, cx| { this.reconcile_session(); cx.notify(); }))
+            }))
             .child(div().flex_1().min_w_0().truncate().child(SharedString::from(status_text)))
             .child(header_group()
                 .child(div().whitespace_nowrap().child(match &self.host.midi_device {
@@ -3550,6 +3654,134 @@ mod tests {
             view.undo();
             assert!(view.st.project.audio_clips.is_empty());
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_clash_with_an_agent_offers_sync_in_the_status_bar(cx: &mut gpui::TestAppContext) {
+        use daw_core::session::{Command, Edit, Request};
+        let dir = std::env::temp_dir().join(format!("daw-gpui-clash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let (mut host, _commands, _audio) = Host::headless();
+        let song = Project::default_project();
+        let (live, _rx) = daw_io::session::LiveSession::start_headless(song.clone(), Some(&dir.join("s.daw.json")), socket.clone()).unwrap();
+        host.session = Some(live);
+        let agent = |id: &str, revision, edit| {
+            let r = daw_io::session::call(&socket, &Request {
+                version: 1, operation_id: id.into(), expected_revision: Some(revision), expected_document_generation: Some(1),
+                command: Command::Batch { label: "agent".into(), edits: vec![edit] },
+            }).unwrap();
+            assert!(r.error.is_none(), "{:?}", r.error);
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, song, None, String::new(), cx);
+            v.sf2_missing = false;
+            v
+        });
+        let poll = |v: &mut DawView, cx: &mut Context<DawView>| {
+            v.last_session_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            v.pump();
+            cx.notify();
+        };
+
+        // Different things: both edits show, with nothing to press.
+        view.update(cx, |v, cx| {
+            v.st.project.tracks[0].volume = 0.33;
+            agent("a1", 0, Edit::Tempo { bpm: 141.0 });
+            poll(v, cx);
+            assert_eq!((v.st.project.project.bpm, v.st.project.tracks[0].volume), (141.0, 0.33));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sync-session").is_none());
+
+        // The same thing: say what, and settle it with one click.
+        view.update(cx, |v, cx| {
+            v.st.project.project.bpm = 90.0;
+            agent("a2", 2, Edit::Tempo { bpm: 150.0 });
+            poll(v, cx);
+            assert_eq!(v.st.project.project.bpm, 90.0);
+            assert!(v.st.status.contains("the song's bpm"), "{}", v.st.status);
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("sync-session").expect("Sync is in the status bar");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        view.update(cx, |v, cx| {
+            assert_eq!(v.st.project.project.bpm, 150.0);
+            poll(v, cx);
+            assert!(!v.st.status.contains("both changed"), "{}", v.st.status);
+            assert!(v.sync_clash.is_none(), "the button goes away");
+        });
+        let copies = std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".daw.json")).count();
+        assert_eq!(copies, 1, "the window's version is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_track_that_cannot_find_its_sound_says_so(cx: &mut gpui::TestAppContext) {
+        let (mut host, _commands, _audio) = Host::headless();
+        let mut song = Project::default_project();
+        song.tracks[1].instrument = daw_core::project::Instrument::Sfz { path: "assets/sfz/gone/Harp.sfz".into() };
+        host.session = Some(daw_io::session::LiveSession::local(song.clone(), None, &host).unwrap());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, song, None, String::new(), cx);
+            v.sf2_missing = false;
+            v
+        });
+        view.update(cx, |v, cx| {
+            v.last_session_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            v.pump();
+            assert!(v.live_status.as_deref().unwrap().starts_with("⚠ Bass can't find its sound: Harp.sfz"), "{:?}", v.live_status);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("missing-sound-t2").is_some(), "the track is marked");
+        assert!(cx.debug_bounds("missing-sound-t1").is_none());
+    }
+
+    #[gpui::test]
+    fn a_copy_with_sounds_is_made_from_the_open_song(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("daw-gpui-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("song/recordings")).unwrap();
+        std::fs::write(dir.join("song/recordings/take.wav"), b"take").unwrap();
+        let (host, _commands, _audio) = Host::headless();
+        let mut song = Project::default_project();
+        let audio = song.add_track(daw_core::project::TrackType::Audio);
+        song.add_audio_clip(&audio, "recordings/take.wav", 0.0, 1.0);
+        let path = dir.join("song/night train.daw.json");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut v = DawView::new(host, song, Some(path), String::new(), cx);
+            v.st.open_menu = Some(TopMenu::File);
+            v.sf2_missing = false;
+            v
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("fm-share").is_some(), "it is in the File menu");
+        view.update(cx, |v, _| {
+            v.st.project.project.bpm = 77.0; // not saved
+            let finish = |v: &mut DawView| {
+                for _ in 0..500 {
+                    v.poll_share();
+                    if v.share_copy.is_none() { return }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("the copy never ended");
+            };
+            v.start_share(|| None);
+            finish(v);
+            let into = dir.clone();
+            v.start_share(move || Some(into));
+            finish(v);
+            let folder = dir.join("night train");
+            assert!(v.st.status.contains("night train"), "{}", v.st.status);
+            assert_eq!(std::fs::read(folder.join("recordings/take.wav")).unwrap(), b"take");
+            let copy = daw_core::project::format::load(folder.join("night train.daw.json")).unwrap();
+            assert_eq!(copy.project.bpm, 77.0, "the copy has the edits on screen");
+            assert!(!dir.join("song/night train.daw.json").exists(), "the open song is not saved or moved");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

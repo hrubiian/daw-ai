@@ -693,6 +693,20 @@ impl DawView {
                     },
                 )),
             )
+            .child(
+                row(
+                    "fm-share",
+                    if self.share_copy.is_some() { "Cancel the Copy" } else { "Save Copy with Sounds…" }.into(),
+                    "",
+                    true,
+                )
+                .debug_selector(|| "fm-share".into())
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.share_dialog();
+                    this.st.open_menu = None;
+                    cx.notify();
+                })),
+            )
             .child(sep())
             .child(
                 row("fm-export", "Export WAV".into(), "", true)

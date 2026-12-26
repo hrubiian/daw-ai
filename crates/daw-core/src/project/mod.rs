@@ -1,5 +1,7 @@
 pub mod format;
+pub mod merge;
 pub mod phrase;
+pub mod share;
 mod validation;
 mod spatial_presets;
 pub use spatial_presets::SpatialPreset;

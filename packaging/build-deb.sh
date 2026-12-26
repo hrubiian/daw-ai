@@ -7,7 +7,8 @@
 #
 # Layout: the program lives in /usr/lib/daw-ai with its soundfont link beside
 # it (daw-ai finds assets/GeneralUser.sf2 next to its install folder), and
-# /usr/bin/daw-ai points to it. The package also installs the launcher, icons
+# /usr/bin/daw-ai points to it. The agent server daw-mcp is installed the same
+# way. The package also installs the launcher, icons
 # and the .daw.json file type, so projects open in daw-ai by double-click.
 #
 # Usage: packaging/build-deb.sh [--nam]
@@ -18,9 +19,11 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 
 features=()
+mcp_features=()
 suffix=""
 if [[ ${1:-} == --nam ]]; then
   features=(--features nam)
+  mcp_features=(--features daw-mcp/nam)
   suffix="+nam"
 elif [[ -n ${1:-} ]]; then
   echo "usage: $0 [--nam]" >&2
@@ -46,13 +49,18 @@ CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$RUSTUP_HOME_DIR=/rustup --remap-path-prefix=$REPO=/daw-ai"
 cargo build --release --locked "${features[@]}"
+cargo build --release --locked -p daw-mcp "${mcp_features[@]}"
 
 mkdir -p "$OUT_DIR"
-install -Dm755 "$TARGET_DIR/release/daw-ai" "$STAGE/usr/lib/daw-ai/bin/daw-ai"
-strip --strip-unneeded "$STAGE/usr/lib/daw-ai/bin/daw-ai"
+# The agent server sits beside daw-ai, where Settings > MCP Configuration looks.
+for program in daw-ai daw-mcp; do
+  install -Dm755 "$TARGET_DIR/release/$program" "$STAGE/usr/lib/daw-ai/bin/$program"
+  strip --strip-unneeded "$STAGE/usr/lib/daw-ai/bin/$program"
+done
 mkdir -p "$STAGE/usr/lib/daw-ai/assets" "$STAGE/usr/bin"
 ln -s /usr/share/sounds/sf2/FluidR3_GM.sf2 "$STAGE/usr/lib/daw-ai/assets/GeneralUser.sf2"
 ln -s ../lib/daw-ai/bin/daw-ai "$STAGE/usr/bin/daw-ai"
+ln -s ../lib/daw-ai/bin/daw-mcp "$STAGE/usr/bin/daw-mcp"
 
 sed -e "s|__DAW_AI_BIN__|/usr/bin/daw-ai|g" packaging/daw-ai.desktop.in \
   | install -Dm644 /dev/stdin "$STAGE/usr/share/applications/daw-ai.desktop"
@@ -83,7 +91,7 @@ install -Dm644 README.md "$DOC/README.md"
 SHLIBS_DIR="$WORK/shlibs"
 mkdir -p "$SHLIBS_DIR/debian"
 printf 'Source: daw-ai\n\nPackage: daw-ai\nArchitecture: any\n' > "$SHLIBS_DIR/debian/control"
-LINKED="$(cd "$SHLIBS_DIR" && dpkg-shlibdeps -O "$STAGE/usr/lib/daw-ai/bin/daw-ai" 2>/dev/null \
+LINKED="$(cd "$SHLIBS_DIR" && dpkg-shlibdeps -O "$STAGE"/usr/lib/daw-ai/bin/* 2>/dev/null \
   | sed -n 's/^shlibs:Depends=//p')"
 DEPENDS="$LINKED, libvulkan1, libwayland-client0, libwayland-cursor0"
 INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"

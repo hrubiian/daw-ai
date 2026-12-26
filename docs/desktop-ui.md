@@ -70,6 +70,20 @@ Click an audio clip to select it, or double-click it to open the **Clip** dock:
   duplicate, and **Delete / Backspace** to remove. Right-click any audio clip for
   the full action menu.
 
+## Sharing a song
+
+A song file names its sounds but does not contain them. To send a song to someone,
+choose **File → Save Copy with Sounds…** and pick a place. daw-ai makes a new folder
+with the song, the sounds it uses and a `READ ME.txt`. Send that folder, or a zip of
+it. The open song stays where it is.
+
+- Sampled instruments bring only the samples they play, and the license files that
+  come with them. Check a library's license before you publish its sounds.
+- Plugins cannot be included. `READ ME.txt` lists the ones to install. Tracks on the
+  default SoundFont can sound different on another computer.
+- Missing sounds, and files that are not sounds, are left out and named in the
+  status bar and `READ ME.txt`.
+
 ## Laptop keys in the Piano Roll
 
 Open an instrument pattern in **Piano Roll** and click **Laptop keys** or press

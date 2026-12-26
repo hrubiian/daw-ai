@@ -58,7 +58,8 @@ One session with an AI agent, from an empty idea to an exported file.
    cargo run --release --locked -- --gui examples/quickstart.daw.json
    ```
 
-2. **Connect your agent.** Build the MCP server, then open
+2. **Connect your agent.** The Ubuntu package includes the MCP server. From
+   source, build it as shown below. Then open
    **Settings (`Ctrl+,`) → MCP Configuration → Copy MCP Configuration** and add
    it to your MCP client (Antigravity, Claude Desktop, Claude Code / Codex, or
    ChatGPT). In this repository, `.mcp.json` already registers it for Claude
@@ -87,7 +88,8 @@ One session with an AI agent, from an empty idea to an exported file.
    change, in your own words. **Ctrl+Z** undoes the agent's last edit as well
    as yours.
 
-6. **Export the result.** Use **Export WAV** or **Export MP3** in the app, or
+6. **Export the result.** Use **Export WAV** or **Export MP3** in the app (or
+   **Save Copy with Sounds…** to share the editable song with everything it uses), or
    render from the command line:
 
    ```bash

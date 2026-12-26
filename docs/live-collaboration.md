@@ -73,8 +73,13 @@ Commands also include `undo`, `redo`, `play`, `pause`, `stop`, and `seek` with a
 An accepted edit can still be `pending`. While playing, note and arrangement
 swaps occur at the next bar. `applied_revision` advances when the audio callback
 consumes the acknowledgement. Pausing flushes a pending edit. Initialization,
-asset, plugin, stream and queue failures are reported separately. “Sync session”
-(TUI Ctrl+U) preserves differing local work in a uniquely named recovery project
+asset, plugin, stream and queue failures are reported separately.
+
+When you and an agent edit the open song at the same moment, daw-ai combines the
+two edits: for example, you drag an audio clip while the agent rewrites the bass.
+If both changed the same setting, pattern or clips on one track, the status bar
+says which, and your window keeps your version until you press **Sync** beside it
+(TUI Ctrl+U). Sync preserves differing local work in a uniquely named recovery project
 before refreshing from the authoritative session.
 
 Agent edits that rebuild audio resources return `resources_require_pause`
@@ -90,7 +95,7 @@ Loading, session batches and saves share semantic validation. Invalid IDs, refer
 
 External editors that ignore the advisory lock cannot participate in the atomic compare-and-swap protocol. Changes detected before a save are rejected. JAM imports reject conflicts with unsaved work; use Save As to retain local work before explicitly loading the external file. Backups are recoverable by opening the `.bak` file. Do not delete a `.lock` while any editor is running.
 
-Save As resolves asset paths before moving to the new project directory. Relative asset paths resolve against the project directory, with a repository-relative fallback for legacy example files. The launch project path is made absolute before changing the working directory.
+Save As resolves asset paths before moving to the new project directory. Relative asset paths are looked up beside the song, then in each folder above it, then in the app's own folder. The launch project path is made absolute before changing the working directory.
 
 ## Listening jobs and experiments
 

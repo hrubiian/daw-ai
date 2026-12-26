@@ -234,7 +234,7 @@ The exporter peak-normalizes the master to −1 dBFS. `examples/demo.daw.json` i
 5. Press `^R` again to punch out — the take is saved to `recordings/<track_id>-<time>-p<N>.wav` and placed on the track as an audio clip where the take started
 6. Press `Space` to play back — the clip plays at its position alongside your MIDI tracks
 
-This is the same capture flow as the desktop app: input device, channels, count-in and latency trim come from `~/.config/daw-ai/config.json`, and each loop pass becomes its own take (earlier passes are kept, muted, for comping). Recordings are 32-bit float WAV.
+This is the same capture flow as the desktop app: input device, channels, count-in and latency trim come from `~/.config/daw-ai/config.json`, and each loop pass becomes its own take (earlier passes are kept, muted, for comping). Recordings are 32-bit float WAV. The `recordings` folder is beside the song file. The installed app keeps recordings of a song you have not saved yet in `daw-ai/recordings` in your music folder.
 
 ## Saving & Exporting
 

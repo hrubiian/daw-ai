@@ -6,7 +6,7 @@
 # moves or is rebuilt. It then adds:
 #   - a launcher in the applications menu (Activities on GNOME), which can be
 #     pinned to the dash;
-#   - a `daw-ai` command in ~/.local/bin;
+#   - `daw-ai` and `daw-mcp` (the agent server) commands in ~/.local/bin;
 #   - the daw-ai project file type, so double-clicking a .daw.json file opens it
 #     in daw-ai.
 #
@@ -26,6 +26,7 @@ APP_DIR="$DATA_HOME/applications"
 ICON_DIR="$DATA_HOME/icons/hicolor"
 MIME_DIR="$DATA_HOME/mime"
 BIN_LINK="$HOME/.local/bin/daw-ai"
+MCP_LINK="$HOME/.local/bin/daw-mcp"
 MIME_TYPE="application/x-daw-ai-project"
 
 refresh_caches() {
@@ -41,6 +42,7 @@ if [[ ${1:-} == --uninstall ]]; then
   rmdir "$PREFIX" 2>/dev/null || true
   rm -f "$APP_DIR/daw-ai.desktop" "$MIME_DIR/packages/daw-ai.xml"
   [[ -L $BIN_LINK ]] && rm -f "$BIN_LINK"
+  [[ -L $MCP_LINK ]] && rm -f "$MCP_LINK"
   for sz in 256 128 64 48 32; do rm -f "$ICON_DIR/${sz}x${sz}/apps/daw-ai.png"; done
   rm -f "$ICON_DIR/scalable/apps/daw-ai.svg"
   refresh_caches
@@ -49,8 +51,10 @@ if [[ ${1:-} == --uninstall ]]; then
 fi
 
 features=()
+mcp_features=()
 if [[ ${1:-} == --nam ]]; then
   features=(--features nam)
+  mcp_features=(--features daw-mcp/nam)
 elif [[ -n ${1:-} ]]; then
   echo "usage: $0 [--nam | --uninstall]" >&2
   exit 2
@@ -58,6 +62,7 @@ fi
 
 echo "Building the release binary…"
 cargo build --release --locked "${features[@]}"
+cargo build --release --locked -p daw-mcp "${mcp_features[@]}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
 BUILT="$TARGET_DIR/release/daw-ai"
 [[ -x $BUILT ]] || { echo "error: the build did not produce $BUILT" >&2; exit 1; }
@@ -66,6 +71,9 @@ echo "Installing into $PREFIX…"
 mkdir -p "$PREFIX/bin" "$PREFIX/assets"
 install -m755 "$BUILT" "$PREFIX/bin/daw-ai.new"
 mv -f "$PREFIX/bin/daw-ai.new" "$PREFIX/bin/daw-ai"
+# Settings > MCP Configuration looks for the agent server beside daw-ai.
+install -m755 "$TARGET_DIR/release/daw-mcp" "$PREFIX/bin/daw-mcp.new"
+mv -f "$PREFIX/bin/daw-mcp.new" "$PREFIX/bin/daw-mcp"
 
 # daw-ai looks for assets/GeneralUser.sf2 next to its install folder. Prefer
 # the distribution's FluidR3 GM package (shared, no extra disk space).
@@ -83,6 +91,8 @@ fi
 
 mkdir -p "$(dirname "$BIN_LINK")"
 ln -sfn "$PREFIX/bin/daw-ai" "$BIN_LINK"
+# Leave a daw-mcp that someone put there themselves.
+if [[ -L $MCP_LINK || ! -e $MCP_LINK ]]; then ln -sfn "$PREFIX/bin/daw-mcp" "$MCP_LINK"; fi
 
 echo "Installing icons, the launcher and the project file type…"
 for sz in 256 128 64 48 32; do
