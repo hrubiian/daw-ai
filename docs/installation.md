@@ -45,7 +45,7 @@ It builds a release binary and installs it for your user, without `sudo`:
 - the app, in `~/.local/share/daw-ai` (it keeps working if you move or rebuild
   the repository);
 - a **daw-ai** launcher in the applications menu, which you can pin to the dash;
-- a `daw-ai` command in `~/.local/bin`;
+- `daw-ai` and `daw-mcp` (the server that agents use) commands in `~/.local/bin`;
 - the `.daw.json` file type, with daw-ai as its default app, so double-clicking
   a project opens it.
 
@@ -62,11 +62,11 @@ without a Rust toolchain, build a package:
 
 ```bash
 packaging/build-deb.sh
-sudo apt install ./target/debian/daw-ai_0.2.5_amd64.deb
+sudo apt install ./target/debian/daw-ai_0.2.6_amd64.deb
 ```
 
-The package is about 8 MB (27 MB installed). It provides the same launcher,
-`daw-ai` command and `.daw.json` file type as `install-desktop.sh`, and `apt`
+The package is about 13 MB (45 MB installed). It provides the same launcher,
+`daw-ai` and `daw-mcp` commands and `.daw.json` file type as `install-desktop.sh`, and `apt`
 pulls in the libraries and the recommended General MIDI soundfont. Remove it
 with `sudo apt remove daw-ai`. Use either the package or `install-desktop.sh`,
 not both: a per-user install takes precedence over the package's launcher, so
