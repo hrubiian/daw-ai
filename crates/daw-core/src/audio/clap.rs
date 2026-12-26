@@ -36,6 +36,10 @@ use super::flow;
 
 /// Max frames per process call — matches the mixer's block cap.
 const CLAP_MAX_FRAMES: u32 = 8192;
+/// Most channels accepted on one plugin audio port.
+const MAX_PORT_CHANNELS: usize = 64;
+/// Most audio ports accepted on one side of a plugin.
+const MAX_AUDIO_PORTS: u32 = 64;
 
 pub static DROPPED_CLAP_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CLAP_PROCESS_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -541,11 +545,13 @@ pub struct ClapProcessor {
     events_in: EventBuffer,
     ports_in: AudioPorts,
     ports_out: AudioPorts,
-    buf_in: [Vec<f32>; 2],
-    buf_out: [Vec<f32>; 2],
+    /// One buffer per channel of every declared port, because plugins may read any
+    /// of them (LSP's sidechain plugins crash on a missing one). Port 0 is the main
+    /// bus; other inputs stay silent and other outputs are not used.
+    buf_in: Vec<Vec<Vec<f32>>>,
+    buf_out: Vec<Vec<Vec<f32>>>,
+    frames: usize,
     steady: u64,
-    input_channels: usize,
-    output_channels: usize,
     dirty: Arc<AtomicBool>,
     gesture_depth: Arc<AtomicU32>,
     tempo: Option<f64>,
@@ -612,23 +618,24 @@ impl ClapInstance {
         )
         .map_err(|e| format!("instantiate {plugin_id}: {e}"))?;
 
-        let (input_channels, output_channels) = {
+        let (input_ports, output_ports) = {
             let mut plugin = instance.plugin_handle();
             if let Some(ports) = plugin.get_extension::<PluginAudioPorts>() {
-                let mut channels = |input| -> Result<usize, String> {
+                let mut channels = |input| -> Result<Vec<usize>, String> {
                     let count = ports.count(&mut plugin, input);
-                    if count == 0 { return Ok(0); }
-                    // Route the main bus, preserving the existing host's
-                    // behavior for instruments with optional auxiliary outputs.
-                    let mut buffer = AudioPortInfoBuffer::new();
-                    let n = ports.get(&mut plugin, 0, input, &mut buffer).ok_or("missing CLAP audio port")?.channel_count as usize;
-                    if !(1..=2).contains(&n) { return Err(format!("unsupported CLAP channel count: {n}")); }
-                    Ok(n)
+                    if count > MAX_AUDIO_PORTS { return Err(format!("unsupported CLAP audio port count: {count}")); }
+                    (0..count).map(|index| {
+                        let mut buffer = AudioPortInfoBuffer::new();
+                        let n = ports.get(&mut plugin, index, input, &mut buffer).ok_or("missing CLAP audio port")?.channel_count as usize;
+                        let supported = if index == 0 { 1..=2 } else { 0..=MAX_PORT_CHANNELS };
+                        if !supported.contains(&n) { return Err(format!("unsupported CLAP channel count: {n}")); }
+                        Ok(n)
+                    }).collect()
                 };
                 (channels(true)?, channels(false)?)
-            } else { (2, 2) }
+            } else { (vec![2], vec![2]) }
         };
-        if output_channels == 0 { return Err("CLAP plugin has no audio output".into()); }
+        if output_ports.is_empty() { return Err("CLAP plugin has no audio output".into()); }
 
         let config = PluginAudioConfiguration {
             sample_rate: sample_rate as f64,
@@ -675,13 +682,13 @@ impl ClapInstance {
             processor: Some(ClapProcessor {
                 started: Some(started),
                 events_in: EventBuffer::with_capacity(MAX_INPUT_EVENTS as usize),
-                ports_in: AudioPorts::with_capacity(2, 1),
-                ports_out: AudioPorts::with_capacity(2, 1),
-                buf_in: [vec![0.0; frames], vec![0.0; frames]],
-                buf_out: [vec![0.0; frames], vec![0.0; frames]],
+                // Never empty: some instruments look at an input they do not declare.
+                ports_in: AudioPorts::with_capacity(input_ports.iter().sum::<usize>().max(2), input_ports.len().max(1)),
+                ports_out: AudioPorts::with_capacity(output_ports.iter().sum(), output_ports.len()),
+                buf_in: port_buffers(&input_ports, frames),
+                buf_out: port_buffers(&output_ports, frames),
+                frames,
                 steady: 0,
-                input_channels,
-                output_channels,
                 dirty,
                 gesture_depth,
                 tempo: None,
@@ -1125,14 +1132,19 @@ impl ClapProcessor {
     /// Process one block in place (effect: filters `l`/`r`; instrument:
     /// overwrites them). `l.len() == r.len()` and both fit `max_frames`.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
-        let frames = l.len().min(r.len()).min(self.buf_in[0].len());
-        self.buf_in[0][..frames].copy_from_slice(&l[..frames]);
-        self.buf_in[1][..frames].copy_from_slice(&r[..frames]);
-        if self.input_channels == 1 {
-            for i in 0..frames { self.buf_in[0][i] = 0.5 * (l[i] + r[i]); }
+        let frames = l.len().min(r.len()).min(self.frames);
+        // A plugin may write to its inputs, so silence the other ports every time.
+        for channel in self.buf_in.iter_mut().skip(1).flatten().chain(self.buf_out.iter_mut().flatten()) {
+            channel[..frames].fill(0.0);
         }
-        self.buf_out[0][..frames].fill(0.0);
-        self.buf_out[1][..frames].fill(0.0);
+        match self.buf_in.first_mut().map(Vec::as_mut_slice) {
+            Some([mono]) => for i in 0..frames { mono[i] = 0.5 * (l[i] + r[i]); },
+            Some([left, right, ..]) => {
+                left[..frames].copy_from_slice(&l[..frames]);
+                right[..frames].copy_from_slice(&r[..frames]);
+            }
+            _ => {}
+        }
 
         {
             let input_events = InputEvents::from_buffer(&self.events_in);
@@ -1142,20 +1154,16 @@ impl ClapProcessor {
             };
             let mut output_events = OutputEvents::from_buffer(&mut notice);
 
-            let input_audio = self.ports_in.with_input_buffers([AudioPortBuffer {
+            let input_audio = self.ports_in.with_input_buffers(self.buf_in.iter_mut().map(|port| AudioPortBuffer {
                 latency: 0,
                 channels: AudioPortBufferType::f32_input_only(
-                    self.buf_in
-                        .iter_mut().take(self.input_channels)
-                        .map(|b| InputChannel::variable(&mut b[..frames])),
+                    port.iter_mut().map(|b| InputChannel::variable(&mut b[..frames])),
                 ),
-            }].into_iter().take(usize::from(self.input_channels > 0)));
-            let mut output_audio = self.ports_out.with_output_buffers([AudioPortBuffer {
+            }));
+            let mut output_audio = self.ports_out.with_output_buffers(self.buf_out.iter_mut().map(|port| AudioPortBuffer {
                 latency: 0,
-                channels: AudioPortBufferType::f32_output_only(
-                    self.buf_out.iter_mut().take(self.output_channels).map(|b| &mut b[..frames]),
-                ),
-            }]);
+                channels: AudioPortBufferType::f32_output_only(port.iter_mut().map(|b| &mut b[..frames])),
+            }));
 
             let transport = self.tempo.map(|tempo| {
                 let seconds = self.steady as f64 / self.sample_rate;
@@ -1188,16 +1196,20 @@ impl ClapProcessor {
             ).is_err() {
                 self.process_failed = true;
                 CLAP_PROCESS_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.buf_out[0][..frames].fill(0.0);
-                self.buf_out[1][..frames].fill(0.0);
+                for channel in &mut self.buf_out[0] { channel[..frames].fill(0.0); }
             }
         }
 
         self.events_in.clear();
         self.steady = self.steady.wrapping_add(frames as u64);
-        l[..frames].copy_from_slice(&self.buf_out[0][..frames]);
-        r[..frames].copy_from_slice(&self.buf_out[if self.output_channels == 1 { 0 } else { 1 }][..frames]);
+        let main = &self.buf_out[0];
+        l[..frames].copy_from_slice(&main[0][..frames]);
+        r[..frames].copy_from_slice(&main[main.len() - 1][..frames]);
     }
+}
+
+fn port_buffers(channels: &[usize], frames: usize) -> Vec<Vec<Vec<f32>>> {
+    channels.iter().map(|&n| vec![vec![0.0; frames]; n]).collect()
 }
 
 #[cfg(test)]
@@ -1258,6 +1270,20 @@ mod tests {
             assert!(std::env::var_os("DAW_REQUIRE_TEST_ASSETS").is_none(), "required audio test assets missing"); eprintln!("skip: {name} not built (cargo build --workspace)");
             None
         }
+    }
+
+    #[test]
+    fn plugins_get_a_buffer_for_every_declared_port() {
+        // test.gain declares a sidechain input, like the real plugins that crash the
+        // app when its buffer is missing.
+        let Some(p) = testplug("libdaw_clap_testplug_gain.so") else { return };
+        let mut inst = ClapInstance::load(p.to_str().unwrap(), "test.gain", 48_000, 256).unwrap();
+        let processor = inst.processor.as_mut().unwrap();
+        let (mut l, mut r) = ([0.5f32; 64], [0.25f32; 64]);
+        processor.process(&mut l, &mut r);
+        assert!(!processor.process_failed, "the sidechain input has no buffer");
+        assert!((l[0] - 0.5).abs() < 1e-6 && (r[0] - 0.25).abs() < 1e-6, "{} {}", l[0], r[0]);
+        inst.shutdown();
     }
 
     #[test]

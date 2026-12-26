@@ -1,4 +1,7 @@
 //! Hermetic CLAP test plugin: stereo gain with one param + state.
+//! Like many real effects (LSP's sidechain compressors), it also declares a
+//! stereo sidechain input and refuses to process unless the host passes a
+//! buffer for every declared port.
 //! Adapted from clack's gain example (MIT/Apache-2.0). Used only by
 //! daw-core's CLAP host tests — never shipped.
 
@@ -96,6 +99,9 @@ impl<'a> PluginAudioProcessor<'a, GainShared, GainMainThread<'a>> for GainProces
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
+        if audio.input_port_count() < 2 {
+            return Err(PluginError::Message("no sidechain port"));
+        }
         let mut port_pair = audio
             .port_pair(0)
             .ok_or(PluginError::Message("no port pair"))?;
@@ -132,19 +138,28 @@ impl<'a> PluginAudioProcessor<'a, GainShared, GainMainThread<'a>> for GainProces
 }
 
 impl PluginAudioPortsImpl for GainMainThread<'_> {
-    fn count(&mut self, _is_input: bool) -> u32 {
-        1
+    fn count(&mut self, is_input: bool) -> u32 {
+        if is_input { 2 } else { 1 }
     }
-    fn get(&mut self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
-        if index == 0 {
-            writer.set(&AudioPortInfo {
+    fn get(&mut self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        match (index, is_input) {
+            (0, _) => writer.set(&AudioPortInfo {
                 id: ClapId::new(0),
                 name: b"main",
                 channel_count: 2,
                 flags: AudioPortFlags::IS_MAIN,
                 port_type: Some(AudioPortType::STEREO),
                 in_place_pair: None,
-            });
+            }),
+            (1, true) => writer.set(&AudioPortInfo {
+                id: ClapId::new(1),
+                name: b"sidechain",
+                channel_count: 2,
+                flags: AudioPortFlags::empty(),
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: None,
+            }),
+            _ => {}
         }
     }
 }
