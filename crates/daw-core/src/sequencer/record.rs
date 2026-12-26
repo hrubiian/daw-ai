@@ -10,7 +10,7 @@ use crate::musical_time::{seconds_to_tick_f64, tick_to_seconds, TempoPoint};
 use crate::project::{
     CcPoint, Note, Pattern, PitchBendPoint, Project, VolumePoint, MAX_VOLUME_POINTS,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Minimum duration (ticks) for a recorded note, so an instant tap is still audible.
 const MIN_NOTE_TICKS: u32 = 30;
@@ -528,9 +528,10 @@ pub fn commit_take_to_project(
 /// Pure, I/O-free recorder for mixer volume fader automation passes (K3).
 ///
 /// Captures fader gestures only on armed tracks during an active pass, merges
-/// duplicate ticks (latest gesture wins across loop wraps), preserves the
-/// existing curve beyond the punch window with edge points, and commits via
-/// `Project::set_volume_automation` as one atomic pass.
+/// duplicate ticks (latest gesture wins across loop wraps), and commits via
+/// `Project::set_volume_automation` as one atomic pass. The mixer plays the
+/// existing curve under the fader, so a pass scales that curve, holding each
+/// level until the next move. Where the pass stopped, the old curve returns.
 #[derive(Debug, Default)]
 pub struct VolumeAutomationRecorder {
     armed_tracks: HashSet<String>,
@@ -539,7 +540,14 @@ pub struct VolumeAutomationRecorder {
     pre_pass_curves: HashMap<String, Vec<VolumePoint>>,
     gestures: HashMap<String, BTreeMap<u32, f32>>,
     last_tick: HashMap<String, u32>,
+    /// How far the song played on after each track's last move, and whether it
+    /// is still playing on from there.
+    reached: HashMap<String, (u32, bool)>,
 }
+
+/// The playhead is seen every few ticks, so a loop or song that ends on a bar
+/// line is last seen a little before it.
+const PLAYHEAD_GAP_TICKS: u32 = 24;
 
 impl VolumeAutomationRecorder {
     pub fn new() -> Self {
@@ -578,6 +586,7 @@ impl VolumeAutomationRecorder {
         self.punch_window = punch_window;
         self.gestures.clear();
         self.last_tick.clear();
+        self.reached.clear();
         self.pre_pass_curves.clear();
         for tr in &project.tracks {
             if self.armed_tracks.contains(&tr.id) {
@@ -608,7 +617,19 @@ impl VolumeAutomationRecorder {
         }
         map.insert(tick, clamped);
         self.last_tick.insert(track_id.to_string(), tick);
+        self.reached.insert(track_id.to_string(), (tick, true));
         true
+    }
+
+    /// Follow the song while a pass runs. A fader keeps its level until the song
+    /// stops or loops, so that is how far its last move reaches.
+    pub fn follow_playhead(&mut self, tick: u32) {
+        for (reached, playing_on) in self.reached.values_mut() {
+            *playing_on &= tick >= *reached;
+            if *playing_on {
+                *reached = tick;
+            }
+        }
     }
 
     /// The latest gain written for a track in this pass.
@@ -625,6 +646,7 @@ impl VolumeAutomationRecorder {
     /// ends when no armed track is left in it.
     pub fn forget_track(&mut self, track_id: &str) -> bool {
         self.last_tick.remove(track_id);
+        self.reached.remove(track_id);
         let written = self.gestures.remove(track_id).is_some();
         if self.armed_tracks.is_empty() {
             self.cancel_pass();
@@ -633,12 +655,64 @@ impl VolumeAutomationRecorder {
     }
 
     /// Cancel the in-progress pass, discarding all gestures without touching the project.
+    /// Its tracks are disarmed: an armed fader always means that moves are being recorded.
     pub fn cancel_pass(&mut self) {
         self.active = false;
+        self.armed_tracks.clear();
         self.punch_window = None;
         self.gestures.clear();
         self.pre_pass_curves.clear();
         self.last_tick.clear();
+        self.reached.clear();
+    }
+
+    /// The curve that was heard while `moves` were made over `existing`: the old
+    /// curve times the fader, from the first move through `end`. A track without a
+    /// curve keeps its last level instead.
+    fn heard_curve(
+        existing: &[VolumePoint],
+        moves: &BTreeMap<u32, f32>,
+        end: u32,
+    ) -> Result<Vec<VolumePoint>, String> {
+        let end = if existing.is_empty() { u32::MAX } else { end };
+        let heard = |tick: u32| {
+            let fader = if tick > end { None } else { moves.range(..=tick).next_back() };
+            let gain = VolumePoint::segment_at(existing, tick).0 * fader.map_or(1.0, |(_, gain)| *gain);
+            VolumePoint { tick, gain: gain.clamp(0.0, 2.0) }
+        };
+        // Each move is a step: a point where it lands and one just before it.
+        let mut ticks: BTreeSet<u32> = existing.iter().map(|point| point.tick).collect();
+        for &tick in moves.keys().chain(end.checked_add(1).iter()) {
+            ticks.extend([tick.saturating_sub(1), tick]);
+        }
+        // A step in the middle of a slope bends the curve on both sides of it, so
+        // add points until it follows the sound again.
+        loop {
+            let points: Vec<VolumePoint> = ticks.iter().map(|&tick| heard(tick)).collect();
+            if points.len() > MAX_VOLUME_POINTS {
+                return Err(format!(
+                    "too many volume points ({}, max {MAX_VOLUME_POINTS})",
+                    points.len()
+                ));
+            }
+            let mut start = 0;
+            let mut missing = Vec::new();
+            for &VolumePoint { tick: stop, .. } in &points {
+                let off = |tick: u32| (VolumePoint::segment_at(&points, tick).0 - heard(tick).gain).abs();
+                let quarter = (stop - start) / 4;
+                missing.extend(
+                    [start + quarter, start + 2 * quarter, start + 3 * quarter]
+                        .into_iter()
+                        .filter(|&tick| quarter > 0 && off(tick) > 0.005)
+                        .max_by(|a, b| off(*a).total_cmp(&off(*b))),
+                );
+                start = stop;
+            }
+            if missing.is_empty() {
+                return Ok(points);
+            }
+            ticks.extend(missing);
+        }
     }
 
     /// Merge recorded gestures with an existing curve, preserving the curve
@@ -698,7 +772,8 @@ impl VolumeAutomationRecorder {
             .collect())
     }
 
-    /// Commit all captured armed-track gestures atomically via `Project::set_volume_automation`.
+    /// Commit all captured armed-track gestures atomically via `Project::set_volume_automation`,
+    /// then end the pass and disarm its tracks.
     /// On a point-limit or validation error, leaves `project` completely untouched.
     pub fn commit_pass(&mut self, project: &mut Project) -> Result<Vec<String>, String> {
         if !self.active {
@@ -722,7 +797,16 @@ impl VolumeAutomationRecorder {
                 .or_else(|| project.tracks.iter().find(|t| t.id == tid).map(|t| &t.volume_automation))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let merged = Self::build_merged_curve(existing, rec, self.punch_window)?;
+            let mut end = self.reached.get(&tid).map_or(0, |(tick, _)| *tick);
+            let bar = project.ticks_per_bar().max(1);
+            let next_bar = end.div_ceil(bar).saturating_mul(bar);
+            if (1..=PLAYHEAD_GAP_TICKS).contains(&next_bar.saturating_sub(end)) {
+                end = next_bar - 1;
+            }
+            if let Some((_, punch_out)) = self.punch_window {
+                end = end.min(punch_out.saturating_sub(1));
+            }
+            let merged = Self::heard_curve(existing, rec, end)?;
             staged.push((tid, merged));
         }
 
@@ -985,7 +1069,113 @@ mod tests {
         rec.commit_pass(&mut p).unwrap();
         let points = &p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation;
         assert_eq!((points.first(), points.last()), (curve.first(), curve.last()), "{points:?}");
-        assert!(points.iter().any(|pt| pt.tick == 1000 && pt.gain == 0.5));
+        let heard = 0.5 * VolumePoint::segment_at(&curve, 1000).0;
+        assert!(points.iter().any(|pt| pt.tick == 1000 && pt.gain == heard));
+    }
+
+    #[test]
+    fn a_still_fader_holds_its_level_until_the_next_move() {
+        let mut p = Project::default_project();
+        let mut rec = VolumeAutomationRecorder::new();
+        rec.arm("t2");
+        rec.start_pass(&p, None);
+        for (tick, gain) in [(480, 0.6), (960, 0.3), (961, 0.2), (1440, 0.9)] {
+            assert!(rec.record_fader("t2", tick, gain));
+        }
+        rec.commit_pass(&mut p).unwrap();
+        let points = &p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation;
+        for (tick, heard) in [
+            (0, 1.0), (240, 1.0), (479, 1.0), // untouched before the first move
+            (480, 0.6), (700, 0.6), (959, 0.6),
+            (960, 0.3), (961, 0.2), (1200, 0.2), (1439, 0.2),
+            (1440, 0.9), (4000, 0.9),
+        ] {
+            let saved = VolumePoint::segment_at(points, tick).0;
+            assert!((saved - heard).abs() < 1e-6, "tick {tick}: saved {saved}, heard {heard}");
+        }
+    }
+
+    /// Saved gain of `t2` at a tick.
+    fn saved(p: &Project, tick: u32) -> f32 {
+        VolumePoint::segment_at(&p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation, tick).0
+    }
+
+    #[test]
+    fn a_second_pass_scales_the_curve_that_was_playing() {
+        let mut p = Project::default_project();
+        let old = vec![
+            VolumePoint { tick: 0, gain: 1.0 },
+            VolumePoint { tick: 1000, gain: 0.4 },
+            VolumePoint { tick: 3000, gain: 1.2 },
+            VolumePoint { tick: 6000, gain: 0.7 },
+        ];
+        p.set_volume_automation("t2", old.clone()).unwrap();
+        let mut rec = VolumeAutomationRecorder::new();
+        rec.arm("t2");
+        rec.start_pass(&p, None);
+        assert!(rec.record_fader("t2", 500, 0.8));
+        assert!(rec.record_fader("t2", 2000, 0.5));
+        for tick in [2004, 3300, 4100] { rec.follow_playhead(tick); }
+        rec.follow_playhead(0); // Stop returns to the start
+        rec.commit_pass(&mut p).unwrap();
+        for tick in 0..7000 {
+            let fader = match tick { 500..=1999 => 0.8, 2000..=4100 => 0.5, _ => 1.0 };
+            let heard = VolumePoint::segment_at(&old, tick).0 * fader;
+            assert!((saved(&p, tick) - heard).abs() < 0.01, "tick {tick}: saved {}, heard {heard}", saved(&p, tick));
+        }
+        let points = &p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation;
+        assert!(points.len() < 40, "stays editable: {} points", points.len());
+        assert_eq!(points.last(), old.last());
+    }
+
+    #[test]
+    fn a_pass_that_plays_to_a_bar_line_leaves_no_gap_before_it() {
+        for (last_seen, back_at_old_level) in [(1916, 1920), (1700, 1701)] {
+            let mut p = Project::default_project();
+            p.set_volume_automation("t2", vec![VolumePoint { tick: 0, gain: 0.8 }]).unwrap();
+            let mut rec = VolumeAutomationRecorder::new();
+            rec.arm("t2");
+            rec.start_pass(&p, None);
+            assert!(rec.record_fader("t2", 960, 0.5));
+            // The app sees the position a few ticks apart, so a loop turns over unseen.
+            for tick in [964, last_seen, 3, 700, 1916] { rec.follow_playhead(tick); }
+            rec.commit_pass(&mut p).unwrap();
+            assert!((saved(&p, back_at_old_level - 1) - 0.4).abs() < 1e-6);
+            assert!((saved(&p, back_at_old_level) - 0.8).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn combining_recorded_points_keeps_their_slopes() {
+        let recorded = BTreeMap::from([(0, 0.8), (480, 0.4)]);
+        let merged = VolumeAutomationRecorder::build_merged_curve(&[], &recorded, None).unwrap();
+        assert!((VolumePoint::segment_at(&merged, 240).0 - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn finishing_a_pass_disarms_its_tracks() {
+        let mut p = Project::default_project();
+        let mut rec = VolumeAutomationRecorder::new();
+        for commit in [true, false] {
+            rec.arm("t1");
+            rec.arm("t2");
+            rec.start_pass(&p, None);
+            assert!(rec.record_fader("t2", 480, 0.6));
+            if commit {
+                rec.commit_pass(&mut p).unwrap();
+            } else {
+                rec.cancel_pass();
+            }
+            assert!(!rec.is_active());
+            assert!(!rec.is_armed("t1") && !rec.is_armed("t2"), "commit: {commit}");
+        }
+
+        // A pass that could not be saved is still running, so its track stays armed.
+        rec.arm("gone");
+        rec.start_pass(&p, None);
+        assert!(rec.record_fader("gone", 480, 0.6));
+        assert!(rec.commit_pass(&mut p).is_err());
+        assert!(rec.is_active() && rec.is_armed("gone"));
     }
 
     #[test]
@@ -1000,6 +1190,8 @@ mod tests {
         )
         .unwrap();
 
+        let old = p.tracks.iter().find(|t| t.id == "t2").unwrap().volume_automation.clone();
+        let heard = |tick, fader: f32| VolumePoint::segment_at(&old, tick).0 * fader;
         let mut rec = VolumeAutomationRecorder::new();
         // Unarmed playback never writes automation.
         rec.start_pass(&p, Some((240, 720)));
@@ -1017,6 +1209,7 @@ mod tests {
         );
 
         // Armed pass with duplicate ticks, out-of-punch ignored, loop wrap overwrite, and edge preservation.
+        rec.arm("t2");
         rec.start_pass(&p, Some((240, 720)));
         assert!(!rec.record_fader("t2", 100, 0.1), "before punch ignored");
         assert!(rec.record_fader("t2", 360, 0.25));
@@ -1032,12 +1225,14 @@ mod tests {
         assert_eq!(pts.first().unwrap().tick, 0);
         assert_eq!(pts.last().unwrap().tick, 960);
         // Duplicate merged and loop-wrapped tick 600 replaced.
-        assert!(pts.iter().any(|pt| pt.tick == 360 && (pt.gain - 0.5).abs() < 1e-6));
-        assert!(pts.iter().any(|pt| pt.tick == 480 && (pt.gain - 1.2).abs() < 1e-6));
-        assert!(!pts.iter().any(|pt| pt.tick == 600));
-        // Edge preservation beyond punch window (720 returns smoothly toward pre-pass curve).
-        assert!(pts.iter().any(|pt| pt.tick == 239));
-        assert!(pts.iter().any(|pt| pt.tick == 720));
+        assert!(pts.iter().any(|pt| pt.tick == 360 && (pt.gain - heard(360, 0.5)).abs() < 1e-6));
+        assert!(pts.iter().any(|pt| pt.tick == 480 && (pt.gain - heard(480, 1.2)).abs() < 1e-6));
+        assert!((VolumePoint::segment_at(pts, 600).0 - heard(600, 0.9)).abs() > 0.05);
+        // The curve before the first move and after the pass is the one that was there.
+        for tick in [100, 239, 359, 481, 600, 720, 900] {
+            let now = VolumePoint::segment_at(pts, tick).0;
+            assert!((now - heard(tick, 1.0)).abs() < 0.01, "tick {tick}: {now}");
+        }
 
         // Point-limit error leaves project untouched.
         let mut overflow = BTreeMap::new();

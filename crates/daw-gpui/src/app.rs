@@ -1675,6 +1675,11 @@ impl DawView {
         }
     }
 
+    fn playhead_moved(&mut self, tick: u32) {
+        self.st.set_playhead(tick);
+        self.volume_auto_recorder.follow_playhead(tick);
+    }
+
     /// Set the level that is heard without editing the song.
     fn play_track_volume(&self, id: &str, volume: f32) {
         let _ = self.host.cmd_tx.try_send(SequencerCommand::SetTrackVolume { track_id: id.to_string(), volume });
@@ -3470,7 +3475,7 @@ pub fn run(host: Host, project: Project, path: Option<PathBuf>, sf2_path: String
                             }
                             let tick = v.host.playback_tick.load(Ordering::Relaxed);
                             if tick != last_tick {
-                                v.st.set_playhead(tick);
+                                v.playhead_moved(tick);
                                 last_tick = tick;
                                 repaint = true;
                             }

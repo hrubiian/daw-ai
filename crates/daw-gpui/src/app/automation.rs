@@ -364,6 +364,7 @@ mod tests {
             assert!(v.st.project.tracks[1].volume_automation.is_empty());
 
             // Start second pass, write gestures, COMMIT -> one undoable pass!
+            v.toggle_volume_automation_arm("t2", cx);
             v.start_volume_automation_pass(Some((0, 960)));
             v.volume_auto_recorder.record_fader("t2", 120, 0.6);
             v.volume_auto_recorder.record_fader("t2", 480, 1.2);
@@ -413,8 +414,10 @@ mod tests {
                 assert_eq!(heard(), Some(base));
                 assert_eq!(shown(v), base);
                 assert!(same(v));
+                assert!(!v.volume_auto_recorder.is_armed("t2"), "the button no longer says armed");
 
                 // Fader and curve multiply, so the saved curve must give the level that was heard.
+                v.toggle_volume_automation_arm("t2", cx);
                 v.start_volume_automation_pass(None);
                 v.nudge_volume("t2", -0.3);
                 v.commit_volume_automation_pass(cx);
@@ -424,7 +427,34 @@ mod tests {
                 v.undo();
                 assert!(same(v));
 
+                assert!(!v.volume_auto_recorder.is_armed("t2"));
+
+                // A second pass turns down the curve that is playing, as far as the song played.
+                v.st.project.set_volume_automation("t2", vec![VolumePoint { tick: 0, gain: 0.5 }]).unwrap();
+                v.playhead_moved(480);
+                v.toggle_volume_automation_arm("t2", cx);
+                v.start_volume_automation_pass(None);
+                v.nudge_volume("t2", -base / 2.0);
+                assert!((heard().unwrap() - base / 2.0).abs() < 1e-5);
+                v.playhead_moved(700);
+                v.playhead_moved(0);
+                v.commit_volume_automation_pass(cx);
+                let level = |v: &DawView, tick| VolumePoint::segment_at(&v.st.project.tracks[1].volume_automation, tick).0;
+                for (tick, gain) in [(479, 0.5), (480, 0.25), (700, 0.25), (701, 0.5)] {
+                    assert!((level(v, tick) - gain).abs() < 1e-5, "tick {tick}: {}", level(v, tick));
+                }
+                v.undo();
+                v.st.project.set_volume_automation("t2", Vec::new()).unwrap();
+                assert!(same(v));
+
+                // Another song starts with nothing armed.
+                v.toggle_volume_automation_arm("t2", cx);
+                v.start_volume_automation_pass(None);
+                v.reset_studio_room_for_document_switch();
+                assert!(!v.volume_auto_recorder.is_armed("t2"));
+
                 // Leaving the pass by disarming puts the fader back as well.
+                v.toggle_volume_automation_arm("t2", cx);
                 v.start_volume_automation_pass(None);
                 v.nudge_volume("t2", -0.3);
                 heard();
