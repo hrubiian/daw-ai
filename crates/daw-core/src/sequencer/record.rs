@@ -611,6 +611,27 @@ impl VolumeAutomationRecorder {
         true
     }
 
+    /// The latest gain written for a track in this pass.
+    pub fn last_gain(&self, track_id: &str) -> Option<f32> {
+        self.gestures.get(track_id)?.last_key_value().map(|(_, gain)| *gain)
+    }
+
+    /// Tracks with moves in this pass.
+    pub fn written_tracks(&self) -> Vec<String> {
+        self.gestures.keys().cloned().collect()
+    }
+
+    /// Drop one track's moves from the pass. Returns whether it had any. The pass
+    /// ends when no armed track is left in it.
+    pub fn forget_track(&mut self, track_id: &str) -> bool {
+        self.last_tick.remove(track_id);
+        let written = self.gestures.remove(track_id).is_some();
+        if self.armed_tracks.is_empty() {
+            self.cancel_pass();
+        }
+        written
+    }
+
     /// Cancel the in-progress pass, discarding all gestures without touching the project.
     pub fn cancel_pass(&mut self) {
         self.active = false;

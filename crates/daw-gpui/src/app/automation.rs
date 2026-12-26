@@ -280,6 +280,9 @@ impl DawView {
     /// Arm/disarm a track's volume fader for live automation pass writing (K3).
     pub(super) fn toggle_volume_automation_arm(&mut self, track_id: &str, cx: &mut Context<Self>) {
         let armed = self.volume_auto_recorder.toggle_arm(track_id);
+        if !armed && self.volume_auto_recorder.forget_track(track_id) {
+            self.release_faders([track_id.to_owned()]);
+        }
         self.st.set_status(if armed {
             format!("Volume automation armed on {track_id}")
         } else {
@@ -294,11 +297,21 @@ impl DawView {
             .start_pass(&self.st.project, punch_window);
     }
 
+    /// Put faders that were writing automation back to the song's own volumes.
+    fn release_faders(&self, tracks: impl IntoIterator<Item = String>) {
+        for id in tracks {
+            if let Some(t) = self.st.project.tracks.iter().find(|t| t.id == id) {
+                self.play_track_volume(&id, t.volume);
+            }
+        }
+    }
+
     /// Commit captured armed volume fader gestures as one undoable pass (K3).
     pub(super) fn commit_volume_automation_pass(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.st.project.clone();
         match self.volume_auto_recorder.commit_pass(&mut self.st.project) {
             Ok(tracks) if !tracks.is_empty() => {
+                self.release_faders(tracks.iter().cloned());
                 self.undo.record("volume automation pass", &snapshot);
                 self.push_live();
                 self.st.set_status(format!(
@@ -316,6 +329,7 @@ impl DawView {
 
     /// Cancel an active volume automation pass without altering the project (K3).
     pub(super) fn cancel_volume_automation_pass(&mut self, cx: &mut Context<Self>) {
+        self.release_faders(self.volume_auto_recorder.written_tracks());
         self.volume_auto_recorder.cancel_pass();
         self.st.set_status("Volume automation pass cancelled");
         cx.notify();
@@ -360,5 +374,66 @@ mod tests {
             v.undo();
             assert!(v.st.project.tracks[1].volume_automation.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn automation_moves_the_fader_only_while_recording_and_plays_back_as_heard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for with_session in [false, true] {
+            let (mut host, commands, _a) = Host::headless();
+            let song = Project::default_project();
+            if with_session {
+                host.session = Some(daw_io::session::LiveSession::local(song.clone(), None, &host).unwrap());
+            }
+            let (view, cx) = cx.add_window_view(|_, cx| {
+                let mut v = DawView::new(host, song, None, String::new(), cx);
+                v.sf2_missing = false;
+                v
+            });
+            view.update(cx, |v, cx| {
+                let heard = || commands.try_iter().filter_map(|c| match c {
+                    daw_core::sequencer::SequencerCommand::SetTrackVolume { track_id, volume } if track_id == "t2" => Some(volume),
+                    _ => None,
+                }).last();
+                let base = v.st.project.tracks[1].volume;
+                let untouched = daw_core::project::format::project_revision(&v.st.project).unwrap();
+                let same = |v: &DawView| daw_core::project::format::project_revision(&v.st.project).unwrap() == untouched;
+                let shown = |v: &DawView| v.shown_volume(&v.st.project.tracks[1]);
+                heard();
+
+                v.toggle_volume_automation_arm("t2", cx);
+                v.start_volume_automation_pass(None);
+                v.nudge_volume("t2", -0.2);
+                v.nudge_volume("t2", -0.1);
+                assert!((heard().unwrap() - (base - 0.3)).abs() < 1e-5, "the move is audible");
+                assert!((shown(v) - (base - 0.3)).abs() < 1e-5, "and visible");
+                assert!(same(v), "but not saved yet");
+                v.cancel_volume_automation_pass(cx);
+                assert_eq!(heard(), Some(base));
+                assert_eq!(shown(v), base);
+                assert!(same(v));
+
+                // Fader and curve multiply, so the saved curve must give the level that was heard.
+                v.start_volume_automation_pass(None);
+                v.nudge_volume("t2", -0.3);
+                v.commit_volume_automation_pass(cx);
+                let track = &v.st.project.tracks[1];
+                assert_eq!(track.volume, base);
+                assert!((track.volume * track.volume_automation[0].gain - (base - 0.3)).abs() < 1e-5);
+                v.undo();
+                assert!(same(v));
+
+                // Leaving the pass by disarming puts the fader back as well.
+                v.start_volume_automation_pass(None);
+                v.nudge_volume("t2", -0.3);
+                heard();
+                v.toggle_volume_automation_arm("t2", cx);
+                assert_eq!(heard(), Some(base));
+                assert_eq!(shown(v), base);
+                v.nudge_volume("t2", 0.05);
+                assert!((v.st.project.tracks[1].volume - base - 0.05).abs() < 1e-5, "an ordinary fader move again");
+            });
+        }
     }
 }

@@ -1652,7 +1652,39 @@ impl DawView {
         let _ = self.send_command(cmd);
     }
 
+    /// Where the fader stands. While automation is being recorded that is the level
+    /// being written, and the track's own volume waits underneath.
+    fn shown_volume(&self, track: &daw_core::project::Track) -> f32 {
+        if !self.volume_auto_recorder.is_armed(&track.id) { return track.volume; }
+        self.volume_auto_recorder.last_gain(&track.id).map_or(track.volume, |gain| track.volume * gain)
+    }
+
+    /// Record a fader move into the automation pass. The mixer multiplies the curve
+    /// by the track's volume, so the curve gets the move relative to that volume.
+    fn write_volume_automation(&mut self, id: &str, delta: f32) {
+        let Some(track) = self.st.project.tracks.iter().find(|t| t.id == id) else { return };
+        let base = track.volume;
+        if base <= 0.001 {
+            self.st.set_status("Raise this track's volume before recording automation on it");
+            return;
+        }
+        let gain = (self.shown_volume(track) + delta).clamp(0.0, 2.0) / base;
+        let playhead = self.st.playhead();
+        if self.volume_auto_recorder.record_fader(id, playhead, gain) {
+            self.play_track_volume(id, base * gain.min(2.0));
+        }
+    }
+
+    /// Set the level that is heard without editing the song.
+    fn play_track_volume(&self, id: &str, volume: f32) {
+        let _ = self.host.cmd_tx.try_send(SequencerCommand::SetTrackVolume { track_id: id.to_string(), volume });
+    }
+
     fn nudge_volume(&mut self, id: &str, delta: f32) {
+        if self.volume_auto_recorder.is_active() && self.volume_auto_recorder.is_armed(id) {
+            self.write_volume_automation(id, delta);
+            return;
+        }
         // Suppress redundant local UndoStack copies when shared session history owns the edit.
         if self.host.session.is_none() {
             self.undo.record("volume", &self.st.project);
@@ -1667,10 +1699,6 @@ impl DawView {
             .unwrap_or(0.0);
         let v = (cur + delta).clamp(0.0, 2.0); // 1.0 = unity, up to +6 dB
         self.st.project.set_track_volume(id, v);
-        if self.volume_auto_recorder.is_active() && self.volume_auto_recorder.is_armed(id) {
-            let ph = self.st.playhead();
-            self.volume_auto_recorder.record_fader(id, ph, v);
-        }
         self.preview_or_apply_mix(id, daw_io::session::MixPreviewParam::Volume, v);
     }
 

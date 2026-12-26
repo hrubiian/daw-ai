@@ -289,6 +289,7 @@ fn type_into(text: &mut String, ev: &KeyDownEvent, max: usize, cx: &mut Context<
 impl DawView {
     /// Reset transient Studio Room composer / overlay state on New / Open / Save As.
     pub(super) fn reset_studio_room_for_document_switch(&mut self) {
+        self.volume_auto_recorder.cancel_pass();
         self.cue_composer = None;
         self.ab_overlay = AbOverlayState::default();
     }
@@ -382,11 +383,23 @@ impl DawView {
             track_id: track_id.to_string(),
             volume: preview.preview_volume,
         });
+        self.preview_reverb(track_id, preview.preview_reverb);
         self.st.set_status(format!(
             "Spatial preview {}: pan {:+.2} · vol {:.2} · rev {:.2} (click Keep to commit)",
             preview.track_name, preview.preview_pan, preview.preview_volume, preview.preview_reverb
         ));
         self.ab_overlay.spatial_preview = Some(preview);
+    }
+
+    /// Play `track_id` with another reverb send. The saved song keeps its own.
+    fn preview_reverb(&self, track_id: &str, reverb: f32) {
+        let Some(track) = self.st.project.tracks.iter().find(|t| t.id == track_id) else { return };
+        let mut effects = track.effects.clone();
+        effects.reverb = reverb;
+        let _ = self.host.cmd_tx.send(daw_core::sequencer::SequencerCommand::SetTrackEffects {
+            track_id: track_id.to_string(),
+            effects,
+        });
     }
 
     /// SR8 · Commit the active spatial preview as one undoable mix edit.
@@ -396,9 +409,11 @@ impl DawView {
         };
         self.undo.record("spatial mix edit", &self.st.project);
         if let Some(t) = self.st.project.tracks.iter_mut().find(|t| t.id == preview.track_id) {
-            t.pan = preview.preview_pan;
-            t.volume = preview.preview_volume;
-            t.effects.reverb = preview.preview_reverb;
+            // Save what the preview moved and nothing else, so an edit made
+            // meanwhile (by an agent, say) is kept.
+            if preview.preview_pan != preview.orig_pan { t.pan = preview.preview_pan; }
+            if preview.preview_volume != preview.orig_volume { t.volume = preview.preview_volume; }
+            if preview.preview_reverb != preview.orig_reverb { t.effects.reverb = preview.preview_reverb; }
         }
         self.push_live();
         self.st.set_status(format!(
@@ -413,17 +428,29 @@ impl DawView {
         let Some(preview) = self.ab_overlay.spatial_preview.take() else {
             return;
         };
+        // Back to the song as it is now; it may have changed during the preview.
+        let Some((pan, volume, reverb)) = self
+            .st
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == preview.track_id)
+            .map(|t| (t.pan, t.volume, t.effects.reverb))
+        else {
+            return;
+        };
         if let Some(pos) = self.ab_overlay.stage_positions.get_mut(&preview.track_id) {
-            pos.0 = preview.orig_pan;
+            pos.0 = pan;
         }
         let _ = self.host.cmd_tx.send(daw_core::sequencer::SequencerCommand::SetTrackPan {
             track_id: preview.track_id.clone(),
-            pan: preview.orig_pan,
+            pan,
         });
         let _ = self.host.cmd_tx.send(daw_core::sequencer::SequencerCommand::SetTrackVolume {
-            track_id: preview.track_id,
-            volume: preview.orig_volume,
+            track_id: preview.track_id.clone(),
+            volume,
         });
+        self.preview_reverb(&preview.track_id, reverb);
         self.st.set_status(format!("Discarded spatial preview for {}", preview.track_name));
     }
 
@@ -529,59 +556,6 @@ impl DawView {
             end_bar
         ));
         Ok(cue_id)
-    }
-
-    /// K6 · Extract groove from `guide_track_id` and apply independent timing & velocity strengths to `target_track_id`.
-    pub(super) fn apply_groove_from_ui(
-        &mut self,
-        guide_track_id: &str,
-        target_track_id: &str,
-        start_bar: u32,
-        end_bar: u32,
-        timing_strength: f32,
-        velocity_strength: f32,
-    ) -> Result<String, String> {
-        let groove = daw_core::project::phrase::extract_groove_template(
-            &self.st.project,
-            guide_track_id,
-            start_bar,
-            end_bar,
-            16,
-        )
-        .map_err(|e| e.to_string())?;
-        let protected: Vec<String> = self
-            .st
-            .project
-            .tracks
-            .iter()
-            .filter(|t| t.id != target_track_id)
-            .map(|t| t.id.clone())
-            .collect();
-        let res = daw_core::project::phrase::isolate_and_transform_phrase(
-            &self.st.project,
-            target_track_id,
-            start_bar,
-            end_bar,
-            &protected,
-            true,
-            &daw_core::project::phrase::PhraseTransform::ApplyGroove {
-                template: groove,
-                timing_strength: timing_strength.clamp(0.0, 1.0),
-                velocity_strength: velocity_strength.clamp(0.0, 1.0),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let before = self.st.project.clone();
-        let isolated_pattern = res.isolated_pattern_id;
-        self.st.project = res.project;
-        self.undo.record("apply groove", &before);
-        self.push_live();
-        self.st.set_status(format!(
-            "Applied groove from {guide_track_id} -> {target_track_id} (timing {:.0}%, vel {:.0}%)",
-            timing_strength * 100.0,
-            velocity_strength * 100.0
-        ));
-        Ok(isolated_pattern)
     }
 
     /// K7 · Transcribe the selected audio clip on a worker. The clip and its file
@@ -695,20 +669,40 @@ impl DawView {
         let tpb = self.st.project.ticks_per_bar();
         let shift_ticks = shift_beats.saturating_mul(self.st.project.ticks_per_meter_beat() as i32);
 
-        let before = self.st.project.clone();
+        // Prepare every follower on a copy, so one that cannot follow changes nothing.
+        let before = &self.st.project;
+        let mut next = before.clone();
+        let groove = daw_core::project::phrase::extract_groove_template(before, &guide_id, start_bar, end_bar, 16)
+            .map_err(|e| e.to_string())?;
         let guide_events_before = daw_core::project::phrase::capture_track_scheduled_events(
-            &before,
+            before,
             &guide_id,
             end_bar * tpb,
         );
-        let mut applied = 0usize;
         for fid in &followers {
+            let protected: Vec<String> =
+                before.tracks.iter().filter(|t| t.id != *fid).map(|t| t.id.clone()).collect();
+            let result = daw_core::project::phrase::isolate_and_transform_phrase(
+                &next,
+                fid,
+                start_bar,
+                end_bar,
+                &protected,
+                true,
+                &daw_core::project::phrase::PhraseTransform::ApplyGroove {
+                    template: groove.clone(),
+                    timing_strength: timing,
+                    velocity_strength: vel,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            next = result.project;
             // The pattern holding exactly the selected bars; a continuation may follow it.
-            let pid = self.apply_groove_from_ui(&guide_id, fid, start_bar, end_bar, timing, vel)?;
+            let pid = result.isolated_pattern_id;
             if shift_ticks != 0 {
                 let win_len = (end_bar - start_bar) * tpb;
                 if let Some(daw_core::project::Pattern::PianoRoll(pr)) =
-                    self.st.project.patterns.iter_mut().find(|p| p.id() == pid)
+                    next.patterns.iter_mut().find(|p| p.id() == pid)
                 {
                     for note in &mut pr.notes {
                         let shifted = (note.tick as i64 + shift_ticks as i64).clamp(0, win_len.saturating_sub(1) as i64) as u32;
@@ -717,18 +711,19 @@ impl DawView {
                     pr.notes.sort_by_key(|n| (n.tick, n.pitch));
                 }
             }
-            applied += 1;
         }
         // Guarantee guide remained bit-for-bit intact!
         let guide_events_after = daw_core::project::phrase::capture_track_scheduled_events(
-            &self.st.project,
+            &next,
             &guide_id,
             end_bar * tpb,
         );
         if guide_events_after != guide_events_before {
-            self.st.project = before;
             return Err("Follow Me aborted: guide events would have changed".into());
         }
+        let applied = followers.len();
+        self.undo.record("follow me", &self.st.project);
+        self.st.project = next;
         self.push_live();
         self.st.set_status(format!(
             "Follow Me: {applied} follower(s) locked to {guide_id} (timing {:.0}%, vel {:.0}%, downbeat {:+} beat)",
@@ -1381,7 +1376,7 @@ impl DawView {
             let (meter_peak, meter_clipped) = meters.get(idx).copied().unwrap_or_default();
             let meter_peak = meter_peak.clamp(0.0, 1.0);
             let inst_label = track_instrument_summary(track);
-            let vol_pct = (track.volume * 100.0).round() as i32;
+            let vol_pct = (self.shown_volume(track) * 100.0).round() as i32;
             let is_audio = track.track_type == TrackType::Audio;
 
             let card = div()
@@ -2568,13 +2563,17 @@ mod tests {
     fn sr8_stage_layout_has_zero_audible_effect_unless_spatial_edit_mode_is_enabled(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (host, _c, _a) = Host::headless();
+        let (host, commands, _a) = Host::headless();
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut v = DawView::new(host, Project::default_project(), None, String::new(), cx);
             v.sf2_missing = false;
             v
         });
         view.update(cx, |v, _| {
+            let reverb_heard = || commands.try_iter().filter_map(|c| match c {
+                daw_core::sequencer::SequencerCommand::SetTrackEffects { track_id, effects } if track_id == "t2" => Some(effects.reverb),
+                _ => None,
+            }).last();
             let pan0 = v.st.project.tracks[1].pan;
             let vol0 = v.st.project.tracks[1].volume;
             let rev0 = v.st.project.tracks[1].effects.reverb;
@@ -2603,8 +2602,20 @@ mod tests {
             assert_eq!(v.st.project.tracks[1].pan, pan0);
 
             // Depth change previews volume + reverb; Keep commits once with 1 undo step.
+            // The preview plays the reverb that Keep saves, and Discard takes it back.
+            reverb_heard();
             v.move_room_player_position("t2", 0.5, 0.5);
+            let previewed = v.ab_overlay.spatial_preview.as_ref().unwrap().preview_reverb;
+            assert_eq!(reverb_heard(), Some(previewed));
+            v.discard_spatial_preview();
+            assert_eq!(reverb_heard(), Some(rev0));
+            v.move_room_player_position("t2", 0.5, 0.6);
+            v.move_room_player_position("t2", 0.5, 0.5);
+            // Someone else's edit during the preview survives Keep.
+            v.st.project.tracks[1].effects.send_delay = 0.33;
             assert!(v.keep_spatial_preview());
+            assert_eq!(v.st.project.tracks[1].effects.send_delay, 0.33);
+            assert_eq!(v.st.project.tracks[1].effects.reverb, previewed);
             assert!((v.st.project.tracks[1].pan - 0.5).abs() < 1e-6);
             assert!(v.st.project.tracks[1].effects.reverb > rev0);
             v.undo();
@@ -2703,6 +2714,31 @@ mod tests {
                 phrase::capture_track_scheduled_events(&v.st.project, "t1", 960),
                 guide_before
             );
+
+            // Two followers are one undo step, and a follower that cannot follow
+            // leaves the other one unchanged too.
+            let undone = format::project_revision(&v.st.project).unwrap();
+            let third = v.st.project.add_track(TrackType::Melodic);
+            let mut clip = v.st.project.arrangement.iter().find(|s| s.track == "t2" && s.bar == 0).unwrap().clone();
+            clip.track = third.clone();
+            v.st.project.tracks.last_mut().unwrap().patterns.push(clip.pattern.clone());
+            v.st.project.arrangement.push(clip);
+            v.push_live();
+            let two_players = format::project_revision(&v.st.project).unwrap();
+            assert_ne!(undone, two_players);
+            v.ab_overlay.follow_me.timing_strength = 1.0;
+            v.ab_overlay.follow_me.velocity_strength = 1.0;
+            v.ab_overlay.follow_me.follower_track_ids = vec!["t2".into(), "missing".into()];
+            assert!(v.run_follow_me_from_ui(0, 2).is_err());
+            assert_eq!(format::project_revision(&v.st.project).unwrap(), two_players);
+            v.ab_overlay.follow_me.follower_track_ids = vec!["t2".into(), third.clone()];
+            assert_eq!(v.run_follow_me_from_ui(0, 2).unwrap(), 2);
+            assert_ne!(format::project_revision(&v.st.project).unwrap(), two_players);
+            v.undo();
+            assert_eq!(format::project_revision(&v.st.project).unwrap(), two_players);
+            v.st.project.remove_track(&third);
+            v.push_live();
+            v.ab_overlay.follow_me.follower_track_ids = vec!["t2".into()];
 
             // A downbeat offset moves the selected bars only, also when the pattern
             // continues after them.

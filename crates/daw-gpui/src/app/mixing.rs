@@ -369,7 +369,7 @@ impl DawView {
             )
             .child(self.mix_level_control(
                 MixLevel::Track(t.id.clone()),
-                t.volume,
+                self.shown_volume(t),
                 2.,
                 peak,
                 clipped,

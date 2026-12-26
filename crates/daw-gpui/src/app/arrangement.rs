@@ -276,7 +276,7 @@ impl DawView {
             let is_sel = selected.as_deref() == Some(id.as_str());
             let muted = t.muted;
             let soloed = self.st.soloed.contains(&id);
-            let vol = t.volume;
+            let vol = self.shown_volume(t);
             let pan = t.pan;
             let name = t.name.clone();
             let badge = track_type_badge(t);
